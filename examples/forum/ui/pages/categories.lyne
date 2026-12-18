@@ -1,0 +1,103 @@
+-module(forum_categories).
+
+-page("/categories").
+categories(_ReqParams) ->
+    lyn_page:title(forum_format:page_title(<<"Categories">>)),
+    <div class="content-wide">
+        <div class="page-head"><h1>Categories</h1></div>
+        {forum_sidebar:category_grid(#{<<"tree">> => forum_store:category_tree(forum_store:current_user())})}
+    </div>.
+
+-page("/c/:slug").
+category_page(ReqParams) ->
+    Viewer = forum_store:current_user(),
+    Slug = forum_format:to_bin(maps:get(<<"slug">>, ReqParams, <<>>)),
+    Sort0 = forum_format:to_bin(maps:get(<<"sort">>, ReqParams, <<"hot">>)),
+    Sort = case lists:member(Sort0, [<<"hot">>, <<"active">>, <<"new">>, <<"top">>, <<"views">>]) of
+        true -> Sort0;
+        false -> <<"hot">>
+    end,
+    Filter = forum_format:to_bin(maps:get(<<"filter">>, ReqParams, <<>>)),
+    Page = max(1, forum_format:to_int(maps:get(<<"page">>, ReqParams, 1), 1)),
+    case forum_store:category_by_slug(Slug) of
+        undefined ->
+            forum_not_found:not_found_body();
+        Cat ->
+            case forum_store:can_see_category(Viewer, Cat) of
+                false ->
+                    forum_not_found:not_found_body();
+                true ->
+                    CatId = maps:get(<<"id">>, Cat),
+                    Tree = forum_store:category_tree(Viewer),
+                    Children = case [maps:get(<<"children">>, C, []) || C <- Tree, maps:get(<<"id">>, C) =:= CatId] of
+                        [Cs | _] -> Cs;
+                        [] -> []
+                    end,
+                    Ids = [CatId | [maps:get(<<"id">>, C) || C <- Children]],
+                    Parent = forum_store:category_parent(maps:get(<<"parentId">>, Cat, undefined)),
+                    Feed = forum_store:thread_feed(Viewer, #{
+                        <<"sort">> => Sort,
+                        <<"filter">> => Filter,
+                        <<"page">> => Page,
+                        <<"categoryIds">> => Ids
+                    }),
+                    CatName = maps:get(<<"name">>, Cat),
+                    lyn_page:title(forum_format:page_title(CatName)),
+                    Base = case Filter of
+                        <<>> -> <<"/c/", Slug/binary, "?sort=", Sort/binary>>;
+                        _ -> <<"/c/", Slug/binary, "?sort=", Sort/binary, "&filter=", Filter/binary>>
+                    end,
+                    MinTrust = maps:get(<<"minTrust">>, Cat, 0),
+                    <div class="with-sidebar">
+                        <div class="content">
+                            <div class="category-hero" style={<<"--c: ", (maps:get(<<"color">>, Cat))/binary>>}>
+                                {case Parent of
+                                    undefined -> undefined;
+                                    P -> <a class="crumb" href={<<"/c/", (maps:get(<<"slug">>, P))/binary>>}>{maps:get(<<"name">>, P)} ›</a>
+                                end}
+                                <h1>{CatName}</h1>
+                                <p>{maps:get(<<"description">>, Cat)}</p>
+                                <div class="category-hero-meta">
+                                    <span>{forum_format:short_num(maps:get(<<"threadCount">>, Cat))} threads</span>
+                                    {case maps:get(<<"qa">>, Cat, false) of
+                                        true -> <span class="chip">Q&A: answers can be accepted</span>;
+                                        false -> undefined
+                                    end}
+                                    {case MinTrust > 0 of
+                                        true -> <span class="chip">Starting threads needs trust level {MinTrust}</span>;
+                                        false -> undefined
+                                    end}
+                                    {case Viewer =/= undefined of
+                                        true -> <a class="btn btn-primary btn-sm" href={<<"/new?category=", (integer_to_binary(CatId))/binary>>}>+ New thread here</a>;
+                                        false -> undefined
+                                    end}
+                                </div>
+                                {case length(Children) > 0 of
+                                    true ->
+                                        <div class="subcat-strip">
+                                            {[forum_ui:category_chip(#{<<"category">> => C}) || C <- Children]}
+                                        </div>;
+                                    false -> undefined
+                                end}
+                            </div>
+                            {forum_thread:feed_tabs(#{
+                                <<"base">> => <<"/c/", Slug/binary>>,
+                                <<"sort">> => Sort,
+                                <<"filter">> => Filter,
+                                <<"signedIn">> => Viewer =/= undefined
+                            })}
+                            {forum_thread:thread_list(#{
+                                <<"threads">> => maps:get(<<"threads">>, Feed),
+                                <<"showCategory">> => length(Children) > 0,
+                                <<"empty">> => <<"No threads in this category yet. Start one!">>
+                            })}
+                            {forum_ui:pagination(#{
+                                <<"page">> => Page,
+                                <<"pages">> => maps:get(<<"pages">>, Feed),
+                                <<"base">> => Base
+                            })}
+                        </div>
+                        {forum_sidebar:sidebar(#{<<"viewer">> => Viewer})}
+                    </div>
+            end
+    end.

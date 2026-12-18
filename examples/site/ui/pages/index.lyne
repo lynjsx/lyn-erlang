@@ -1,0 +1,12 @@
+-module(site_index).
+-page("/").
+
+index() ->
+    lyn_page:title(<<"Tea shop">>),
+    Query = state(<<>>),
+    <section>
+        <h1>Welcome</h1>
+        <p>Tea, and things to make it in.</p>
+        <input value={Query} onInput={fun(E) -> Query := E.target.value end} placeholder="Search products" />
+        <button onClick={fun() -> navigate(<<"/products?q=", (rawurlencode(Query))/binary>>) end}>Search</button>
+    </section>.

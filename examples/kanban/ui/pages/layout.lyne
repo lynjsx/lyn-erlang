@@ -1,0 +1,166 @@
+-module(kanban_layout).
+-layout.
+
+layout(Props) ->
+    Children = maps:get(<<"children">>, Props, undefined),
+    User = kanban_actions:current_user(),
+    Accounts = kanban_actions:demo_users(),
+    Projects = kanban_actions:list_projects(),
+
+    Theme = context(<<"theme">>, <<"light">>),
+    Toast = context(<<"toast">>, <<>>),
+    SwitcherOpen = state(false),
+
+    case lyn_page:title() of
+        undefined -> lyn_page:title(<<"SprintFlow — Zero-JS Lyn Kanban & Project Management">>);
+        _ -> ok
+    end,
+    lyn_page:head(<<"<link rel=\"stylesheet\" href=\"/style.css\">">>),
+    lyn_page:head(<<"<style>.theme-dark{--bg:#0b1120;--surface:#111827;--surface-2:#1e293b;--surface-3:#243247;--border:#26344d;--text:#f1f5f9;--muted:#94a3b8;--accent:#818cf8;--accent-soft:rgba(129,140,248,.16);--shadow:0 12px 32px rgba(0,0,0,.48);background:var(--bg);color:var(--text)}</style>">>),
+
+    CurPath = lyn_page:path(),
+    IsLogin = CurPath =:= <<"/login">>,
+    ToastZ = lyn_ui:z_index(<<"toast">>),
+    CloseX = unicode:characters_to_binary([215]),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+
+    <div class={classes([<<"app-shell">>, {<<"auth-shell">>, IsLogin}, {<<"theme-dark">>, Theme =:= <<"dark">>}])}>
+        {case not IsLogin of
+            true ->
+                <aside class="sidebar">
+                    <div class="brand">
+                        <span class="brand-mark">SF</span>
+                        <div>
+                            <div class="brand-name">SprintFlow</div>
+                            <div class="brand-sub">Zero-JS Lyn Kanban</div>
+                        </div>
+                    </div>
+
+                    <div class="nav-section">Workspace</div>
+                    <nav class="nav-list">
+                        <a href="/" class={classes([<<"nav-item">>, {<<"active">>, CurPath =:= <<"/">>}])}>
+                            <span class="nav-ic">◫</span>
+                            <span>Kanban Board</span>
+                        </a>
+                        <a href="/sprints" class={classes([<<"nav-item">>, {<<"active">>, CurPath =:= <<"/sprints">>}])}>
+                            <span class="nav-ic">⟳</span>
+                            <span>Sprints & Backlog</span>
+                        </a>
+                        <a href="/team" class={classes([<<"nav-item">>, {<<"active">>, CurPath =:= <<"/team">>}])}>
+                            <span class="nav-ic">◎</span>
+                            <span>Team & Digest</span>
+                        </a>
+                        <a href="/insights" class={classes([<<"nav-item">>, {<<"active">>, CurPath =:= <<"/insights">>}])}>
+                            <span class="nav-ic">◩</span>
+                            <span>Insights & Cron</span>
+                        </a>
+                    </nav>
+
+                    <div class="nav-section">Projects</div>
+                    <div class="proj-list">
+                        {[
+                            <a
+                                key={maps:get(<<"id">>, P)}
+                                href={<<"/?project=", (maps:get(<<"code">>, P))/binary>>}
+                                class="proj-item"
+                            >
+                                <span class="dot" style={#{<<"background">> => maps:get(<<"color">>, P)}}></span>
+                                <span class="proj-name">{maps:get(<<"name">>, P)}</span>
+                                <span class="proj-badge">{maps:get(<<"open_count">>, P, 0)}</span>
+                            </a>
+                            || P <- Projects
+                        ]}
+                    </div>
+
+                    <div class="sidebar-spacer"></div>
+
+                    <div class="sidebar-tools">
+                        <button
+                            type="button"
+                            class="btn btn-ghost btn-block"
+                            onClick={fun() ->
+                                Theme := case Theme =:= <<"dark">> of true -> <<"light">>; false -> <<"dark">> end
+                            end}
+                        >
+                            {case Theme =:= <<"dark">> of true -> <<"☀ Light Theme">>; false -> <<"☾ Dark Theme">> end}
+                        </button>
+                        <a href="/_lyn/studio" class="btn btn-ghost btn-block" data-reload>
+                            ⚙ Lyn Studio
+                        </a>
+                    </div>
+
+                    <div class="persona-box">
+                        {case User =/= undefined of
+                            true ->
+                                <div>
+                                    <div class="persona-row">
+                                        <div class="avatar" style={#{<<"background">> => maps:get(<<"avatar_color">>, User, <<"#6366f1">>)}}>
+                                            {string:uppercase(string:slice(maps:get(<<"name">>, User, <<"?">>), 0, 2))}
+                                        </div>
+                                        <div class="persona-meta">
+                                            <div class="persona-name">{maps:get(<<"name">>, User)}</div>
+                                            <div class="persona-role">{string:uppercase(maps:get(<<"role">>, User, <<>>))}{DotSep}{maps:get(<<"title">>, User, <<>>)}</div>
+                                        </div>
+                                    </div>
+                                    <div class="persona-actions">
+                                        <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> SwitcherOpen := not SwitcherOpen end}>
+                                            {case SwitcherOpen of true -> <<"Hide">>; false -> <<"Switch Role">> end}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm btn-ghost"
+                                            onClick={fun() ->
+                                                kanban_actions:sign_out_user(),
+                                                location:assign(<<"/login">>)
+                                            end}
+                                        >
+                                            Sign Out
+                                        </button>
+                                    </div>
+                                    {case SwitcherOpen of
+                                        true ->
+                                            <div class="persona-list">
+                                                {[
+                                                    <button
+                                                        key={maps:get(<<"id">>, Acc)}
+                                                        type="button"
+                                                        class={classes([<<"persona-opt">>, {<<"current">>, maps:get(<<"id">>, Acc) =:= maps:get(<<"id">>, User)}])}
+                                                        onClick={fun() ->
+                                                            kanban_actions:switch_user(maps:get(<<"id">>, Acc)),
+                                                            SwitcherOpen := false,
+                                                            location:reload()
+                                                        end}
+                                                    >
+                                                        <span>{maps:get(<<"name">>, Acc)}</span>
+                                                        <span class="pill pill-subtle">{maps:get(<<"role">>, Acc)}</span>
+                                                    </button>
+                                                    || Acc <- Accounts
+                                                ]}
+                                            </div>;
+                                        false ->
+                                            undefined
+                                    end}
+                                </div>;
+                            false ->
+                                <a href="/login" class="btn btn-primary btn-block">Sign In</a>
+                        end}
+                    </div>
+                </aside>;
+            false ->
+                undefined
+        end}
+
+        <main class={classes([<<"main-area">>, {<<"auth-main">>, IsLogin}])}>
+            {Children}
+        </main>
+
+        {case Toast =/= <<>> of
+            true ->
+                <div class="toast" style={#{<<"z-index">> => ToastZ}}>
+                    <span>{Toast}</span>
+                    <button type="button" class="toast-close" onClick={fun() -> Toast := <<>> end}>{CloseX}</button>
+                </div>;
+            false ->
+                undefined
+        end}
+    </div>.

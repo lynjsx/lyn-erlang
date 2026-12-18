@@ -1,0 +1,555 @@
+-module(forum_composer).
+
+-component.
+composer(Props) ->
+    ThreadId = maps:get(<<"threadId">>, Props),
+    SignedIn = maps:get(<<"signedIn">>, Props, false),
+    Locked = maps:get(<<"locked">>, Props, false),
+    Staff = maps:get(<<"staff">>, Props, false),
+    Suspended = maps:get(<<"suspended">>, Props, false),
+    if
+        not SignedIn ->
+            <div class="composer composer-guest" id="reply">
+                <p><strong>Join the conversation.</strong> <a href={<<"/login?next=/t/", (integer_to_binary(ThreadId))/binary>>}>Sign in</a> or <a href="/signup">create an account</a> to reply.</p>
+            </div>;
+        Locked andalso (not Staff) ->
+            <div class="composer composer-locked" id="reply">🔒 This thread is locked. New replies are closed.</div>;
+        Suspended ->
+            <div class="composer composer-locked" id="reply">Your account is suspended, so you can’t reply right now.</div>;
+        true ->
+            composer_active(Props)
+    end.
+
+-component.
+composer_active(Props) ->
+    ThreadId = maps:get(<<"threadId">>, Props),
+    Trust = maps:get(<<"trust">>, Props, 0),
+    Title = maps:get(<<"title">>, Props, <<>>),
+    DraftKey = <<"agora:draft:", (integer_to_binary(ThreadId))/binary>>,
+
+    Body = context(<<"draft">>, <<>>),
+    ReplyTo = context(<<"replyTo">>, #{<<"id">> => 0, <<"number">> => 0, <<"username">> => <<>>}),
+    Tab = state(<<"write">>),
+    PreviewHtml = state(<<>>),
+    Busy = state(false),
+    Error = state(<<>>),
+    Mentions = state([]),
+    MentionAt = state(-1),
+    Restorable = state(<<>>),
+
+    Length = string:length(Body),
+    ReplyToId = maps:get(<<"id">>, ReplyTo, 0),
+
+    WrapSel = fun(Text, Start, End, Before, After, Ph) ->
+        Sel = string:slice(Text, Start, max(0, End - Start)),
+        Mid = case Sel =/= <<>> of true -> Sel; false -> Ph end,
+        <<(string:slice(Text, 0, Start))/binary, Before/binary, Mid/binary, After/binary, (string:slice(Text, End))/binary>>
+    end,
+
+    PrefixLines = fun(Text, Start, End, Prefix) ->
+        Head = string:slice(Text, 0, Start),
+        Block = string:slice(Text, Start, max(0, End - Start)),
+        Lines = binary:split(Block, <<"\n">>, [global]),
+        Prefixed = iolist_to_binary(lists:join(<<"\n">>, [<<Prefix/binary, L/binary>> || L <- Lines])),
+        <<Head/binary, Prefixed/binary, (string:slice(Text, max(End, Start)))/binary>>
+    end,
+
+    MentionTok = fun(Text, Caret) ->
+        Before = string:slice(Text, 0, Caret),
+        Parts = binary:split(Before, <<"@">>, [global]),
+        case length(Parts) < 2 of
+            true -> <<"-">>;
+            false ->
+                Tok = lists:last(Parts),
+                PrevPart = lists:nth(length(Parts) - 1, Parts),
+                PrevChar = case string:length(PrevPart) > 0 of
+                    true -> string:slice(PrevPart, string:length(PrevPart) - 1, 1);
+                    false -> <<>>
+                end,
+                OkPrev = PrevPart =:= <<>> orelse PrevChar =:= <<" ">> orelse PrevChar =:= <<"\n">> orelse PrevChar =:= <<"(">>,
+                case OkPrev andalso string:length(Tok) =< 20 andalso (binary:match(Tok, <<" ">>) =:= nomatch) andalso (binary:match(Tok, <<"\n">>) =:= nomatch) of
+                    true -> Tok;
+                    false -> <<"-">>
+                end
+        end
+    end,
+
+    CompleteMention = fun(Text, Caret, TokLen, Un) ->
+        AtPos = max(0, Caret - TokLen - 1),
+        <<(string:slice(Text, 0, AtPos))/binary, "@", Un/binary, " ", (string:slice(Text, Caret))/binary>>
+    end,
+
+    <form class="composer" id="reply" onSubmit={fun(E) ->
+        e_prevent(E),
+        Busy := true,
+        Error := <<>>,
+        R = forum_actions:reply_to_thread(ThreadId, Body, maps:get(<<"id">>, ReplyTo, 0)),
+        case maps:get(<<"ok">>, R, false) of
+            true ->
+                try localStorage:removeItem(DraftKey) catch _:_ -> ok end,
+                Body := <<>>,
+                ReplyTo := #{<<"id">> => 0, <<"number">> => 0, <<"username">> => <<>>},
+                Tab := <<"write">>,
+                navigate(maps:get(<<"url">>, R, <<"/">>));
+            false ->
+                Error := maps:get(<<"error">>, R, <<"Could not post reply.">>)
+        end,
+        Busy := false
+    end}>
+        <div class="composer-head">
+            <h2 class="composer-title">Reply to “{Title}”</h2>
+            {case ReplyToId > 0 of
+                true ->
+                    <span class="replying-to">
+                        ↩ replying to @{maps:get(<<"username">>, ReplyTo, <<>>)} #{maps:get(<<"number">>, ReplyTo, 0)}
+                        <button type="button" class="link-btn" aria-label="Reply to the thread instead"
+                            onClick={fun() -> ReplyTo := #{<<"id">> => 0, <<"number">> => 0, <<"username">> => <<>>} end}>✕</button>
+                    </span>;
+                false -> undefined
+            end}
+        </div>
+
+        {case Restorable =/= <<>> of
+            true ->
+                <div class="flash flash-info">
+                    You have an unsent draft here.
+                    <button type="button" class="link-btn" onClick={fun() -> Body := Restorable, Restorable := <<>> end}>Restore it</button>
+                    <button type="button" class="link-btn" onClick={fun() -> try localStorage:removeItem(DraftKey) catch _:_ -> ok end, Restorable := <<>> end}>Discard</button>
+                </div>;
+            false -> undefined
+        end}
+
+        <div class="editor">
+            <div class="editor-tabs" role="tablist">
+                <button type="button" role="tab"
+                    aria-selected={case Tab =:= <<"write">> of true -> <<"true">>; false -> <<"false">> end}
+                    class={case Tab =:= <<"write">> of true -> <<"tab on">>; false -> <<"tab">> end}
+                    onClick={fun() -> Tab := <<"write">> end}>Write</button>
+                <button type="button" role="tab"
+                    aria-selected={case Tab =:= <<"preview">> of true -> <<"true">>; false -> <<"false">> end}
+                    class={case Tab =:= <<"preview">> of true -> <<"tab on">>; false -> <<"tab">> end}
+                    onClick={fun() ->
+                        Tab := <<"preview">>,
+                        PreviewHtml := <<"<p class=\"muted\">Rendering…</p>">>,
+                        R = forum_actions:preview_markdown(Body),
+                        case maps:get(<<"ok">>, R, false) of
+                            true -> PreviewHtml := maps:get(<<"html">>, R, <<>>);
+                            false -> PreviewHtml := <<"<p class=\"muted\">Could not preview.</p>">>
+                        end
+                    end}>Preview</button>
+                <div class="toolbar" role="toolbar" aria-label="Formatting" hidden={Tab =/= <<"write">>}>
+                    <button type="button" title="Bold (wraps the selection)" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"**">>, <<"**">>, <<"bold text">>) end}><b>B</b></button>
+                    <button type="button" title="Italic" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"*">>, <<"*">>, <<"italic text">>) end}><i>I</i></button>
+                    <button type="button" title="Strikethrough" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"~~">>, <<"~~">>, <<"struck">>) end}><s>S</s></button>
+                    <button type="button" title="Inline code" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"`">>, <<"`">>, <<"code">>) end}>{<<"</>">>}</button>
+                    <button type="button" title="Code block" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"\n```erlang\n">>, <<"\n```\n">>, <<"% code">>) end}>{<<"{ }">>}</button>
+                    <button type="button" title="Link" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"[">>, <<"](https://)">>, <<"link text">>) end}>🔗</button>
+                    <button type="button" title="Quote the selected lines" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := PrefixLines(Body, Ta.selectionStart, Ta.selectionEnd, <<"> ">>) end}>❝</button>
+                    <button type="button" title="Bulleted list" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := PrefixLines(Body, Ta.selectionStart, Ta.selectionEnd, <<"- ">>) end}>•</button>
+                    <button type="button" title="Spoiler" onClick={fun() -> Ta = document.getElementById(<<"composer-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"||">>, <<"||">>, <<"hidden text">>) end}>▒</button>
+                </div>
+            </div>
+
+            <div class="editor-surface" hidden={Tab =/= <<"write">>}>
+                <label class="sr-only" for="composer-body">Your reply</label>
+                <textarea id="composer-body" class="editor-textarea" rows="7"
+                    placeholder="Write a reply… Markdown works. @ to mention, Ctrl+Enter to send."
+                    value={Body}
+                    onFocus={fun() ->
+                        case Body =:= <<>> andalso Restorable =:= <<>> of
+                            true ->
+                                Saved = try localStorage:getItem(DraftKey) catch _:_ -> undefined end,
+                                case Saved =/= undefined andalso Saved =/= <<>> of
+                                    true -> Restorable := Saved;
+                                    false -> ok
+                                end;
+                            false -> ok
+                        end
+                    end}
+                    onInput={fun(E) ->
+                        Val = E.target.value,
+                        Body := Val,
+                        try localStorage:setItem(DraftKey, Val) catch _:_ -> ok end,
+                        Caret = case E.target.selectionStart of undefined -> string:length(Val); C -> C end,
+                        Tok = MentionTok(Val, Caret),
+                        case Tok of
+                            <<"-">> -> Mentions := [];
+                            _ ->
+                                try
+                                    R = forum_actions:mention_suggestions(Tok),
+                                    case maps:get(<<"ok">>, R, false) of
+                                        true ->
+                                            Mentions := maps:get(<<"users">>, R, []),
+                                            MentionAt := 0;
+                                        false -> ok
+                                    end
+                                catch _:_ -> ok end
+                        end
+                    end}
+                    onKeyDown={fun(E) ->
+                        Key = e_key(E),
+                        HasM = length(Mentions) > 0,
+                        case HasM andalso (Key =:= <<"ArrowDown">> orelse Key =:= <<"ArrowUp">>) of
+                            true ->
+                                e_prevent(E),
+                                MentionAt := case Key =:= <<"ArrowDown">> of true -> min(length(Mentions) - 1, MentionAt + 1); false -> max(0, MentionAt - 1) end;
+                            false ->
+                                case HasM andalso (Key =:= <<"Enter">> orelse Key =:= <<"Tab">>) of
+                                    true ->
+                                        e_prevent(E),
+                                        Idx = max(0, MentionAt) + 1,
+                                        Picked = lists:nth(Idx, Mentions),
+                                        Caret = E.target.selectionStart,
+                                        Tok = MentionTok(Body, Caret),
+                                        Body := CompleteMention(Body, Caret, string:length(Tok), maps:get(<<"username">>, Picked)),
+                                        Mentions := [];
+                                    false ->
+                                        case HasM andalso Key =:= <<"Escape">> of
+                                            true -> Mentions := [];
+                                            false ->
+                                                case (E.ctrlKey orelse E.metaKey) andalso Key =:= <<"Enter">> of
+                                                    true ->
+                                                        e_prevent(E),
+                                                        try document.getElementById(<<"composer-submit">>).click() catch _:_ -> ok end;
+                                                    false -> ok
+                                                end
+                                        end
+                                end
+                        end
+                    end}></textarea>
+                {case length(Mentions) > 0 of
+                    true ->
+                        <ul class="mention-list" role="listbox" aria-label="People">
+                            {[
+                                <li key={maps:get(<<"username">>, M)} role="option"
+                                    aria-selected={case I =:= MentionAt of true -> <<"true">>; false -> <<"false">> end}
+                                    class={case I =:= MentionAt of true -> <<"active">>; false -> <<>> end}
+                                    onMouseDown={fun(E) ->
+                                        e_prevent(E),
+                                        Ta = document.getElementById(<<"composer-body">>),
+                                        Caret = Ta.selectionStart,
+                                        Tok = MentionTok(Body, Caret),
+                                        Body := CompleteMention(Body, Caret, string:length(Tok), maps:get(<<"username">>, M)),
+                                        Mentions := []
+                                    end}>
+                                    <span class="avatar avatar-xs" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, M, 200)))/binary>>}>{maps:get(<<"initials">>, M, <<"?">>)}</span>
+                                    <strong>@{maps:get(<<"username">>, M)}</strong> <span class="muted">{maps:get(<<"name">>, M)}</span>
+                                </li>
+                                || {I, M} <- lists:enumerate(0, Mentions)
+                            ]}
+                        </ul>;
+                    false -> undefined
+                end}
+            </div>
+            <div id="composer-preview" class="editor-preview md" hidden={Tab =/= <<"preview">>} aria-live="polite" html={PreviewHtml}></div>
+        </div>
+
+        {case Error =/= <<>> of true -> <div class="flash flash-danger" role="alert">{Error}</div>; false -> undefined end}
+
+        <div class="composer-foot">
+            <span class={case Length > 19000 of true -> <<"counter warn">>; false -> <<"counter">> end}>{Length} / 20000</span>
+            {case Trust =:= 0 of true -> <span class="hint">New members wait 30 s between posts and can add 2 links.</span>; false -> undefined end}
+            <span class="spacer"></span>
+            {case Body =/= <<>> of
+                true ->
+                    <button type="button" class="btn btn-ghost btn-sm" onClick={fun() ->
+                        case window.confirm(<<"Discard this reply?">>) of
+                            true ->
+                                Body := <<>>,
+                                try localStorage:removeItem(DraftKey) catch _:_ -> ok end,
+                                ReplyTo := #{<<"id">> => 0, <<"number">> => 0, <<"username">> => <<>>};
+                            false -> ok
+                        end
+                    end}>Discard</button>;
+                false -> undefined
+            end}
+            <button id="composer-submit" type="submit" class="btn btn-primary" disabled={Busy orelse string:length(string:trim(Body)) < 8}>
+                {case Busy of true -> <<"Posting…">>; false -> <<"Post reply">> end}
+            </button>
+        </div>
+    </form>.
+
+-component.
+new_thread_form(Props) ->
+    Categories = maps:get(<<"categories">>, Props, []),
+    InitialCategory = maps:get(<<"initialCategory">>, Props, 0),
+    Trust = maps:get(<<"trust">>, Props, 0),
+    KnownTags = maps:get(<<"knownTags">>, Props, []),
+    Sep = forum_format:sep(),
+    Times = forum_format:times(),
+
+    Title = state(<<>>),
+    CategoryId = state(InitialCategory),
+    Tags = state([]),
+    TagInput = state(<<>>),
+    Body = state(<<>>),
+    Tab = state(<<"write">>),
+    PreviewHtml = state(<<>>),
+    Similar = state([]),
+    PollOn = state(false),
+    PollQ = state(<<>>),
+    Opt0 = state(<<>>),
+    Opt1 = state(<<>>),
+    Opt2 = state(<<>>),
+    Opt3 = state(<<>>),
+    Opt4 = state(<<>>),
+    Opt5 = state(<<>>),
+    OptCount = state(2),
+    PollMultiple = state(false),
+    PollDays = state(0),
+    Error = state(<<>>),
+    Busy = state(false),
+    Restorable = state(false),
+
+    TagPrefix = string:lowercase(string:trim(TagInput)),
+    TagMatches = lists:sublist([T || T <- KnownTags, TagPrefix =/= <<>>, string:prefix(T, TagPrefix) =/= nomatch, not lists:member(T, Tags)], 6),
+    SelCats = [C || C <- Categories, maps:get(<<"id">>, C) =:= CategoryId],
+    IsQa = case SelCats of [SelCat | _] -> maps:get(<<"qa">>, SelCat, false); [] -> false end,
+    TitleLen = string:length(string:trim(Title)),
+
+    WrapSel = fun(Text, Start, End, Before, After, Ph) ->
+        Sel = string:slice(Text, Start, max(0, End - Start)),
+        Mid = case Sel =/= <<>> of true -> Sel; false -> Ph end,
+        <<(string:slice(Text, 0, Start))/binary, Before/binary, Mid/binary, After/binary, (string:slice(Text, End))/binary>>
+    end,
+
+    PrefixLines = fun(Text, Start, End, Prefix) ->
+        Head = string:slice(Text, 0, Start),
+        Block = string:slice(Text, Start, max(0, End - Start)),
+        Lines = binary:split(Block, <<"\n">>, [global]),
+        Prefixed = iolist_to_binary(lists:join(<<"\n">>, [<<Prefix/binary, L/binary>> || L <- Lines])),
+        <<Head/binary, Prefixed/binary, (string:slice(Text, max(End, Start)))/binary>>
+    end,
+
+    <form class="new-thread" onSubmit={fun(E) ->
+        e_prevent(E),
+        Busy := true,
+        Error := <<>>,
+        AllOpts = lists:sublist([Opt0, Opt1, Opt2, Opt3, Opt4, Opt5], OptCount),
+        PollMap = #{<<"enabled">> => PollOn, <<"question">> => PollQ, <<"options">> => AllOpts, <<"multiple">> => PollMultiple, <<"days">> => PollDays},
+        R = forum_actions:start_thread(CategoryId, Title, Body, Tags, PollMap),
+        case maps:get(<<"ok">>, R, false) of
+            true ->
+                try localStorage:removeItem(<<"agora:draft:new">>) catch _:_ -> ok end,
+                navigate(maps:get(<<"url">>, R, <<"/">>));
+            false ->
+                Error := maps:get(<<"error">>, R, <<"Could not create thread.">>),
+                Busy := false
+        end
+    end}>
+        {case Restorable of
+            true ->
+                <div class="flash flash-info">
+                    You have an unsent thread draft.
+                    <button type="button" class="link-btn" onClick={fun() ->
+                        Raw = try localStorage:getItem(<<"agora:draft:new">>) catch _:_ -> <<>> end,
+                        D = json_decode(to_string(Raw)),
+                        case is_map(D) of
+                            true ->
+                                Title := maps:get(<<"title">>, D, <<>>),
+                                Body := maps:get(<<"body">>, D, <<>>);
+                            false -> ok
+                        end,
+                        Restorable := false
+                    end}>Restore it</button>
+                    <button type="button" class="link-btn" onClick={fun() -> try localStorage:removeItem(<<"agora:draft:new">>) catch _:_ -> ok end, Restorable := false end}>Discard</button>
+                </div>;
+            false -> undefined
+        end}
+
+        <div class="field">
+            <label for="nt-title">Title</label>
+            <input id="nt-title" class="input input-lg" maxlength="120" placeholder="What is your question or topic? Be specific." value={Title}
+                onFocus={fun() ->
+                    case Title =:= <<>> andalso Body =:= <<>> of
+                        true ->
+                            Saved = try localStorage:getItem(<<"agora:draft:new">>) catch _:_ -> undefined end,
+                            Restorable := Saved =/= undefined andalso Saved =/= <<>>;
+                        false -> ok
+                    end
+                end}
+                onInput={fun(E) ->
+                    Val = E.target.value,
+                    Title := Val,
+                    try localStorage:setItem(<<"agora:draft:new">>, json_encode(#{<<"title">> => Val, <<"body">> => Body})) catch _:_ -> ok end,
+                    case string:length(string:trim(Val)) >= 8 of
+                        true ->
+                            try
+                                R = forum_actions:similar_to(Val),
+                                case maps:get(<<"ok">>, R, false) of
+                                    true -> Similar := maps:get(<<"threads">>, R, []);
+                                    false -> ok
+                                end
+                            catch _:_ -> ok end;
+                        false -> Similar := []
+                    end
+                end} />
+            <div class="field-foot">
+                <span class={case TitleLen > 0 andalso TitleLen < 10 of true -> <<"hint warn">>; false -> <<"hint">> end}>
+                    {case TitleLen > 0 andalso TitleLen < 10 of true -> <<"At least 10 characters">>; false -> <<"A good title is a question someone would search for.">> end}
+                </span>
+                <span class="counter">{TitleLen} / 120</span>
+            </div>
+            {case length(Similar) > 0 of
+                true ->
+                    <div class="similar">
+                        <div class="similar-head">Similar threads. Your answer may already be here:</div>
+                        <ul>
+                            {[
+                                <li key={maps:get(<<"id">>, S)}>
+                                    <a href={<<"/t/", (integer_to_binary(maps:get(<<"id">>, S)))/binary>>} target="_blank">{maps:get(<<"title">>, S)}</a>
+                                    <span class="muted"> {maps:get(<<"replies">>, S)} replies{case maps:get(<<"solved">>, S, false) of true -> <<Sep/binary, "✓ solved">>; false -> <<>> end}</span>
+                                </li>
+                                || S <- Similar
+                            ]}
+                        </ul>
+                    </div>;
+                false -> undefined
+            end}
+        </div>
+
+        <div class="field-row">
+            <div class="field">
+                <label for="nt-cat">Category</label>
+                <select id="nt-cat" class="input" value={integer_to_binary(CategoryId)} onChange={fun(E) -> CategoryId := binary_to_integer(E.target.value) end}>
+                    <option value="0">Choose a category…</option>
+                    {[
+                        <option key={maps:get(<<"id">>, C)} value={integer_to_binary(maps:get(<<"id">>, C))} disabled={not maps:get(<<"allowed">>, C)}>
+                            {maps:get(<<"label">>, C)}{case maps:get(<<"allowed">>, C) of true -> <<>>; false -> <<" (trust level ", (integer_to_binary(maps:get(<<"minTrust">>, C)))/binary, ")">> end}
+                        </option>
+                        || C <- Categories
+                    ]}
+                </select>
+                {case IsQa of true -> <div class="hint">Question category: you can mark the reply that solves it.</div>; false -> undefined end}
+            </div>
+            <div class="field">
+                <label for="nt-tags">Tags <span class="muted">(up to 5)</span></label>
+                <div class="tag-input">
+                    {[
+                        <span key={T} class="tag tag-removable">
+                            #{T}<button type="button" aria-label={<<"Remove tag ", T/binary>>} onClick={fun() -> Tags := lists:filter(fun(X) -> X =/= T end, Tags) end}>{Times}</button>
+                        </span>
+                        || T <- Tags
+                    ]}
+                    <input id="nt-tags" placeholder={case length(Tags) < 5 of true -> <<"type, then Enter">>; false -> <<>> end}
+                        disabled={length(Tags) >= 5} value={TagInput}
+                        onInput={fun(E) -> TagInput := E.target.value end}
+                        onKeyDown={fun(E) ->
+                            Key = e_key(E),
+                            Clean0 = string:replace(string:replace(string:replace(string:lowercase(string:trim(TagInput)), <<",">>, <<>>, all), <<"#">>, <<>>, all), <<" ">>, <<"-">>, all),
+                            case (Key =:= <<"Enter">> orelse Key =:= <<",">>) andalso Clean0 =/= <<>> of
+                                true ->
+                                    e_prevent(E),
+                                    case (not lists:member(Clean0, Tags)) andalso length(Tags) < 5 of
+                                        true -> Tags := Tags ++ [Clean0];
+                                        false -> ok
+                                    end,
+                                    TagInput := <<>>;
+                                false ->
+                                    case Key =:= <<"Backspace">> andalso TagInput =:= <<>> andalso length(Tags) > 0 of
+                                        true -> Tags := lists:droplast(Tags);
+                                        false -> ok
+                                    end
+                            end
+                        end} />
+                </div>
+                {case length(TagMatches) > 0 of
+                    true ->
+                        <div class="tag-suggest">
+                            {[<button key={T} type="button" class="tag" onClick={fun() -> Tags := Tags ++ [T], TagInput := <<>> end}>#{T}</button> || T <- TagMatches]}
+                        </div>;
+                    false -> undefined
+                end}
+            </div>
+        </div>
+
+        <div class="editor">
+            <div class="editor-tabs" role="tablist">
+                <button type="button" role="tab"
+                    aria-selected={case Tab =:= <<"write">> of true -> <<"true">>; false -> <<"false">> end}
+                    class={case Tab =:= <<"write">> of true -> <<"tab on">>; false -> <<"tab">> end}
+                    onClick={fun() -> Tab := <<"write">> end}>Write</button>
+                <button type="button" role="tab"
+                    aria-selected={case Tab =:= <<"preview">> of true -> <<"true">>; false -> <<"false">> end}
+                    class={case Tab =:= <<"preview">> of true -> <<"tab on">>; false -> <<"tab">> end}
+                    onClick={fun() ->
+                        Tab := <<"preview">>,
+                        R = forum_actions:preview_markdown(Body),
+                        case maps:get(<<"ok">>, R, false) of
+                            true -> PreviewHtml := maps:get(<<"html">>, R, <<>>);
+                            false -> ok
+                        end
+                    end}>Preview</button>
+                <div class="toolbar" role="toolbar" aria-label="Formatting" hidden={Tab =/= <<"write">>}>
+                    <button type="button" title="Bold" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"**">>, <<"**">>, <<"bold text">>) end}><b>B</b></button>
+                    <button type="button" title="Italic" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"*">>, <<"*">>, <<"italic text">>) end}><i>I</i></button>
+                    <button type="button" title="Inline code" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"`">>, <<"`">>, <<"code">>) end}>{<<"</>">>}</button>
+                    <button type="button" title="Code block" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"\n```\n">>, <<"\n```\n">>, <<"code">>) end}>{<<"{ }">>}</button>
+                    <button type="button" title="Link" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"[">>, <<"](https://)">>, <<"link text">>) end}>🔗</button>
+                    <button type="button" title="Quote" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := PrefixLines(Body, Ta.selectionStart, Ta.selectionEnd, <<"> ">>) end}>❝</button>
+                    <button type="button" title="List" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := PrefixLines(Body, Ta.selectionStart, Ta.selectionEnd, <<"- ">>) end}>•</button>
+                    <button type="button" title="Table" onClick={fun() -> Ta = document.getElementById(<<"nt-body">>), Body := WrapSel(Body, Ta.selectionStart, Ta.selectionEnd, <<"\n| Column | Column |\n| --- | --- |\n| ">>, <<" | |\n">>, <<"cell">>) end}>▦</button>
+                </div>
+            </div>
+            <div class="editor-surface" hidden={Tab =/= <<"write">>}>
+                <label class="sr-only" for="nt-body">Body</label>
+                <textarea id="nt-body" class="editor-textarea" rows="12"
+                    placeholder="Describe it. What did you try? What happened? What did you expect? Code blocks help a lot."
+                    value={Body}
+                    onInput={fun(E) ->
+                        Val = E.target.value,
+                        Body := Val,
+                        try localStorage:setItem(<<"agora:draft:new">>, json_encode(#{<<"title">> => Title, <<"body">> => Val})) catch _:_ -> ok end
+                    end}
+                    onKeyDown={fun(E) ->
+                        case (E.ctrlKey orelse E.metaKey) andalso e_key(E) =:= <<"Enter">> of
+                            true ->
+                                e_prevent(E),
+                                try document.getElementById(<<"nt-submit">>).click() catch _:_ -> ok end;
+                            false -> ok
+                        end
+                    end}></textarea>
+            </div>
+            <div id="nt-preview" class="editor-preview md" hidden={Tab =/= <<"preview">>} html={PreviewHtml}></div>
+        </div>
+
+        <div class="poll-builder">
+            <label class="check">
+                <input type="checkbox" checked={PollOn} disabled={Trust < 1} onChange={fun(E) -> PollOn := e_checked(E) end} />
+                Add a poll {case Trust < 1 of true -> <span class="muted">(unlocks at trust level 1)</span>; false -> undefined end}
+            </label>
+            <div class="poll-fields" hidden={not PollOn}>
+                <input class="input" placeholder="Poll question" value={PollQ} onInput={fun(E) -> PollQ := E.target.value end} />
+                <input class="input" placeholder="Option 1" value={Opt0} onInput={fun(E) -> Opt0 := E.target.value end} />
+                <input class="input" placeholder="Option 2" value={Opt1} onInput={fun(E) -> Opt1 := E.target.value end} />
+                <input class="input" placeholder="Option 3" hidden={OptCount < 3} value={Opt2} onInput={fun(E) -> Opt2 := E.target.value end} />
+                <input class="input" placeholder="Option 4" hidden={OptCount < 4} value={Opt3} onInput={fun(E) -> Opt3 := E.target.value end} />
+                <input class="input" placeholder="Option 5" hidden={OptCount < 5} value={Opt4} onInput={fun(E) -> Opt4 := E.target.value end} />
+                <input class="input" placeholder="Option 6" hidden={OptCount < 6} value={Opt5} onInput={fun(E) -> Opt5 := E.target.value end} />
+                <div class="poll-builder-row">
+                    <button type="button" class="btn btn-sm" disabled={OptCount >= 6} onClick={fun() -> OptCount := OptCount + 1 end}>+ Option</button>
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={OptCount =< 2} onClick={fun() -> OptCount := OptCount - 1 end}>− Option</button>
+                    <label class="check"><input type="checkbox" checked={PollMultiple} onChange={fun(E) -> PollMultiple := e_checked(E) end} /> Allow several choices</label>
+                    <label>Closes
+                        <select class="input input-sm" value={integer_to_binary(PollDays)} onChange={fun(E) -> PollDays := binary_to_integer(E.target.value) end}>
+                            <option value="0">never</option>
+                            <option value="1">in 1 day</option>
+                            <option value="3">in 3 days</option>
+                            <option value="7">in a week</option>
+                            <option value="30">in a month</option>
+                        </select>
+                    </label>
+                </div>
+            </div>
+        </div>
+
+        {case Error =/= <<>> of true -> <div class="flash flash-danger" role="alert">{Error}</div>; false -> undefined end}
+
+        <div class="composer-foot">
+            <span class="hint">Markdown works. Ctrl+Enter to post.</span>
+            <span class="spacer"></span>
+            <button id="nt-submit" type="submit" class="btn btn-primary" disabled={Busy orelse TitleLen < 10 orelse CategoryId =:= 0 orelse string:length(string:trim(Body)) < 8}>
+                {case Busy of true -> <<"Posting…">>; false -> <<"Start thread">> end}
+            </button>
+        </div>
+    </form>.

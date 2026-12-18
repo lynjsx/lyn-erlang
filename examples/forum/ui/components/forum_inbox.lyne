@@ -1,0 +1,336 @@
+-module(forum_inbox).
+
+-component.
+notification_center(Props) ->
+    Initial = maps:get(<<"initial">>, Props, []),
+    Items = state(Initial),
+    Filter = state(<<"all">>),
+    Unread = context(<<"unread">>, #{<<"notifications">> => 0, <<"messages">> => 0}),
+    Busy = state(false),
+    NCount = maps:get(<<"notifications">>, Unread, 0),
+    Filters = [
+        #{<<"k">> => <<"all">>, <<"label">> => <<"All">>},
+        #{<<"k">> => <<"unread">>, <<"label">> => <<"Unread">>},
+        #{<<"k">> => <<"replies">>, <<"label">> => <<"Replies">>},
+        #{<<"k">> => <<"mentions">>, <<"label">> => <<"Mentions">>},
+        #{<<"k">> => <<"other">>, <<"label">> => <<"Reactions & badges">>}
+    ],
+    <div class="notification-center">
+        <div class="nc-bar">
+            <nav class="filters" aria-label="Filter notifications">
+                {[
+                    <button key={maps:get(<<"k">>, F)} type="button"
+                        class={case Filter =:= maps:get(<<"k">>, F) of true -> <<"chip on">>; false -> <<"chip">> end}
+                        onClick={fun() ->
+                            FK = maps:get(<<"k">>, F),
+                            Filter := FK,
+                            Busy := true,
+                            try
+                                R = forum_actions:load_notifications(FK, 60),
+                                case maps:get(<<"ok">>, R, false) of
+                                    true ->
+                                        Items := maps:get(<<"items">>, R, []),
+                                        Unread := maps:get(<<"unread">>, R, Unread);
+                                    false -> ok
+                                end
+                            catch _:_ -> ok end,
+                            Busy := false
+                        end}>{maps:get(<<"label">>, F)}</button>
+                    || F <- Filters
+                ]}
+            </nav>
+            <button type="button" class="btn btn-sm" disabled={NCount =:= 0} onClick={fun() ->
+                R = forum_actions:read_notifications([]),
+                case maps:get(<<"ok">>, R, false) of
+                    true ->
+                        Unread := maps:get(<<"unread">>, R, Unread),
+                        Items := [maps:put(<<"read">>, true, N) || N <- Items];
+                    false -> ok
+                end
+            end}>Mark all read ({NCount})</button>
+        </div>
+        {case length(Items) =:= 0 of
+            true -> <div class="empty"><div class="empty-title">{case Busy of true -> <<"Loading…">>; false -> <<"Nothing here.">> end}</div></div>;
+            false -> undefined
+        end}
+        <ol class="nc-list">
+            {[
+                <li key={maps:get(<<"id">>, N)} class={case maps:get(<<"read">>, N, false) of true -> <<"nc-item">>; false -> <<"nc-item unread">> end}>
+                    <span class={<<"notif-icon notif-", (maps:get(<<"type">>, N, <<"mod">>))/binary>>} aria-hidden="true">{maps:get(<<"icon">>, N, <<"•">>)}</span>
+                    {case maps:get(<<"actor">>, N, undefined) of
+                        undefined -> <span class="avatar avatar-sm system">A</span>;
+                        Actor -> <span class="avatar avatar-sm" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, Actor, 200)))/binary>>}>{maps:get(<<"initials">>, Actor, <<"?">>)}</span>
+                    end}
+                    <a class="nc-main" href={maps:get(<<"href">>, N, <<"/notifications">>)} onClick={fun() ->
+                        case maps:get(<<"read">>, N, false) of
+                            false ->
+                                R = forum_actions:read_notifications([maps:get(<<"id">>, N)]),
+                                case maps:get(<<"ok">>, R, false) of
+                                    true -> Unread := maps:get(<<"unread">>, R, Unread);
+                                    false -> ok
+                                end;
+                            true -> ok
+                        end
+                    end}>
+                        <span class="notif-text">{maps:get(<<"text">>, N, <<>>)}</span>
+                        {case maps:get(<<"title">>, N, <<>>) of <<>> -> undefined; T -> <span class="notif-title">{T}</span> end}
+                    </a>
+                    <span class="notif-time">{maps:get(<<"ago">>, N, <<>>)}</span>
+                    {case maps:get(<<"read">>, N, false) of
+                        false ->
+                            <button type="button" class="link-btn" aria-label="Mark read" onClick={fun() ->
+                                Nid = maps:get(<<"id">>, N),
+                                R = forum_actions:read_notifications([Nid]),
+                                case maps:get(<<"ok">>, R, false) of
+                                    true ->
+                                        Unread := maps:get(<<"unread">>, R, Unread),
+                                        Items := [case maps:get(<<"id">>, X) =:= Nid of true -> maps:put(<<"read">>, true, X); false -> X end || X <- Items];
+                                    false -> ok
+                                end
+                            end}>✓</button>;
+                        true -> undefined
+                    end}
+                </li>
+                || N <- Items
+            ]}
+        </ol>
+    </div>.
+
+-component.
+message_history(Props) ->
+    Messages = maps:get(<<"messages">>, Props, []),
+    ViewerId = maps:get(<<"viewerId">>, Props, 0),
+    LastReadId = maps:get(<<"lastReadId">>, Props, 0),
+    <ol class="messages">
+        {[
+            begin
+                Author = maps:get(<<"author">>, M),
+                Mine = maps:get(<<"userId">>, M) =:= ViewerId,
+                IsNew = maps:get(<<"id">>, M) > LastReadId andalso (not Mine),
+                Cls = classes([<<"msg">>, {<<"mine">>, Mine}, {<<"new">>, IsNew}]),
+                <li class={Cls}>
+                    <span class="avatar avatar-sm" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, Author)))/binary>>}>{maps:get(<<"initials">>, Author)}</span>
+                    <div class="msg-bubble">
+                        <div class="msg-head"><strong>{maps:get(<<"name">>, Author)}</strong> {forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, M)})}</div>
+                        <div class="msg-body md">{lyn:raw(maps:get(<<"html">>, M))}</div>
+                    </div>
+                </li>
+            end
+            || M <- Messages
+        ]}
+    </ol>.
+
+-component.
+chat_thread(Props) ->
+    ConversationId = maps:get(<<"conversationId">>, Props),
+    LastId = maps:get(<<"lastId">>, Props, 0),
+    ViewerId = maps:get(<<"viewerId">>, Props, 0),
+    Messages = state([]),
+    Text = state(<<>>),
+    Busy = state(false),
+    Error = state(<<>>),
+    Live = state(false),
+    Timer = state(0),
+    Newest = case length(Messages) > 0 of
+        true -> maps:get(<<"id">>, lists:last(Messages), LastId);
+        false -> LastId
+    end,
+    <div class="conversation">
+        <ol class="messages" aria-live="polite">
+            {[
+                <li key={maps:get(<<"id">>, M)} class={case maps:get(<<"userId">>, M) =:= ViewerId of true -> <<"msg mine">>; false -> <<"msg new">> end}>
+                    <span class="avatar avatar-sm" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, maps:get(<<"author">>, M), 200)))/binary>>}>{maps:get(<<"initials">>, maps:get(<<"author">>, M), <<"?">>)}</span>
+                    <div class="msg-bubble">
+                        <div class="msg-head"><strong>{maps:get(<<"name">>, maps:get(<<"author">>, M), <<>>)}</strong> <span class="muted">{maps:get(<<"ago">>, M, <<"just now">>)}</span></div>
+                        <div class="msg-body">{maps:get(<<"body">>, M, <<>>)}</div>
+                    </div>
+                </li>
+                || M <- Messages
+            ]}
+        </ol>
+        <form class="send-box" onSubmit={fun(E) ->
+            e_prevent(E),
+            Busy := true,
+            Error := <<>>,
+            R = forum_actions:send_message(ConversationId, Text),
+            case maps:get(<<"ok">>, R, false) of
+                true ->
+                    Messages := Messages ++ [maps:get(<<"message">>, R)],
+                    Text := <<>>;
+                false ->
+                    Error := maps:get(<<"error">>, R, <<"Could not send message.">>)
+            end,
+            Busy := false
+        end}>
+            <button id="chat-poll-btn" type="button" hidden onClick={fun() ->
+                R = forum_actions:poll_messages(ConversationId, Newest),
+                case maps:get(<<"ok">>, R, false) of
+                    true ->
+                        Fresh = maps:get(<<"messages">>, R, []),
+                        MineIds = [maps:get(<<"id">>, X) || X <- Messages],
+                        Added = [F || F <- Fresh, not lists:member(maps:get(<<"id">>, F), MineIds)],
+                        case length(Added) > 0 of
+                            true -> Messages := Messages ++ Added;
+                            false -> ok
+                        end;
+                    false -> ok
+                end
+            end}>Poll</button>
+            <label class="sr-only" for="msg-text">Message</label>
+            <textarea id="msg-text" class="input" rows="3" placeholder="Write a message… (Ctrl+Enter to send)" value={Text}
+                onInput={fun(E) -> Text := E.target.value end}
+                onKeyDown={fun(E) ->
+                    case (E.ctrlKey orelse E.metaKey) andalso e_key(E) =:= <<"Enter">> of
+                        true ->
+                            e_prevent(E),
+                            try document.getElementById(<<"msg-send">>).click() catch _:_ -> ok end;
+                        false -> ok
+                    end
+                end}></textarea>
+            {case Error =/= <<>> of true -> <div class="flash flash-danger">{Error}</div>; false -> undefined end}
+            <div class="send-row">
+                <button type="button"
+                    class={case Live of true -> <<"live-toggle on">>; false -> <<"live-toggle">> end}
+                    aria-pressed={case Live of true -> <<"true">>; false -> <<"false">> end}
+                    onClick={fun() ->
+                        Next = not Live,
+                        Live := Next,
+                        clearInterval(Timer),
+                        case Next of
+                            true ->
+                                Timer := setInterval(fun() ->
+                                    Btn = document.getElementById(<<"chat-poll-btn">>),
+                                    case Btn of undefined -> ok; _ -> Btn.click() end
+                                end, 4000);
+                            false -> ok
+                        end
+                    end}>
+                    <span class="live-dot" aria-hidden="true"></span>{case Live of true -> <<"Live: checking every 4 s">>; false -> <<"Go live">> end}
+                </button>
+                <button id="msg-send" type="submit" class="btn btn-primary" disabled={Busy orelse string:trim(Text) =:= <<>>}>Send</button>
+            </div>
+        </form>
+    </div>.
+
+-component.
+new_conversation_form(Props) ->
+    To = maps:get(<<"to">>, Props, <<>>),
+    Recipients = state(To),
+    Subject = state(<<>>),
+    Body = state(<<>>),
+    Error = state(<<>>),
+    Busy = state(false),
+    <form class="stack" onSubmit={fun(E) ->
+        e_prevent(E),
+        Busy := true,
+        Error := <<>>,
+        R = forum_actions:new_conversation(Recipients, Subject, Body),
+        case maps:get(<<"ok">>, R, false) of
+            true -> navigate(maps:get(<<"url">>, R, <<"/messages">>));
+            false ->
+                Error := maps:get(<<"error">>, R, <<"Could not send message.">>),
+                Busy := false
+        end
+    end}>
+        <label class="field">To <span class="muted">(usernames, separated by commas)</span>
+            <input class="input" placeholder="tomas, priya" value={Recipients} onInput={fun(E) -> Recipients := E.target.value end} />
+        </label>
+        <label class="field">Subject
+            <input class="input" maxlength="100" value={Subject} onInput={fun(E) -> Subject := E.target.value end} />
+        </label>
+        <label class="field">Message
+            <textarea class="input" rows="6" value={Body} onInput={fun(E) -> Body := E.target.value end}></textarea>
+        </label>
+        {case Error =/= <<>> of true -> <div class="flash flash-danger" role="alert">{Error}</div>; false -> undefined end}
+        <button type="submit" class="btn btn-primary" disabled={Busy}>Send message</button>
+    </form>.
+
+-component.
+profile_form(Props) ->
+    Initial = maps:get(<<"initial">>, Props),
+    Name = state(maps:get(<<"name">>, Initial, <<>>)),
+    Bio = state(maps:get(<<"bio">>, Initial, <<>>)),
+    Location = state(maps:get(<<"location">>, Initial, <<>>)),
+    Hue = state(maps:get(<<"hue">>, Initial, 200)),
+    NotifyMentions = state(maps:get(<<"notifyMentions">>, Initial, true)),
+    NotifyReactions = state(maps:get(<<"notifyReactions">>, Initial, true)),
+    Msg = state(<<>>),
+    Tone = state(<<"success">>),
+    Busy = state(false),
+    Words = binary:split(string:trim(Name), <<" ">>, [global, trim_all]),
+    AvInit = case Words of
+        [] -> <<"?">>;
+        [One] -> string:uppercase(string:slice(One, 0, 1));
+        [First | _] -> string:uppercase(<<(string:slice(First, 0, 1))/binary, (string:slice(lists:last(Words), 0, 1))/binary>>)
+    end,
+    BioLen = string:length(Bio),
+    <form class="stack settings-form" onSubmit={fun(E) ->
+        e_prevent(E),
+        Busy := true,
+        R = forum_actions:save_profile(Name, Bio, Location, Hue, NotifyMentions, NotifyReactions),
+        case maps:get(<<"ok">>, R, false) of
+            true ->
+                Saved = maps:get(<<"user">>, R, #{}),
+                Tone := <<"success">>,
+                SavedMsg = <<"Saved. Your profile now shows “", (maps:get(<<"name">>, Saved, Name))/binary, "”.">>,
+                Msg := SavedMsg;
+            false ->
+                Tone := <<"danger">>,
+                Msg := maps:get(<<"error">>, R, <<"Could not save profile.">>)
+        end,
+        Busy := false
+    end}>
+        <div class="avatar-preview">
+            <span class="avatar avatar-xl" style={<<"--h: ", (integer_to_binary(Hue))/binary>>}>{AvInit}</span>
+            <label class="field grow">Avatar color
+                <input type="range" min="0" max="359" value={integer_to_binary(Hue)} onInput={fun(E) -> Hue := binary_to_integer(E.target.value) end} />
+            </label>
+        </div>
+        <label class="field">Display name
+            <input class="input" maxlength="40" value={Name} onInput={fun(E) -> Name := E.target.value end} />
+        </label>
+        <label class="field">Location
+            <input class="input" maxlength="60" value={Location} onInput={fun(E) -> Location := E.target.value end} />
+        </label>
+        <label class="field">Bio <span class="muted">({BioLen} / 600)</span>
+            <textarea class="input" rows="4" value={Bio} onInput={fun(E) -> Bio := E.target.value end}></textarea>
+        </label>
+        <fieldset class="field">
+            <legend>Notify me about</legend>
+            <label class="check"><input type="checkbox" checked={NotifyMentions} onChange={fun(E) -> NotifyMentions := e_checked(E) end} /> @mentions</label>
+            <label class="check"><input type="checkbox" checked={NotifyReactions} onChange={fun(E) -> NotifyReactions := e_checked(E) end} /> Reactions to my posts</label>
+        </fieldset>
+        {case Msg =/= <<>> of true -> <div class={<<"flash flash-", Tone/binary>>} role="status">{Msg}</div>; false -> undefined end}
+        <button type="submit" class="btn btn-primary" disabled={Busy orelse BioLen > 600}>Save profile</button>
+    </form>.
+
+-component.
+password_form() ->
+    Current = state(<<>>),
+    Next = state(<<>>),
+    Confirm = state(<<>>),
+    Msg = state(<<>>),
+    Tone = state(<<"success">>),
+    <form class="stack settings-form" onSubmit={fun(E) ->
+        e_prevent(E),
+        R = forum_actions:save_password(Current, Next, Confirm),
+        case maps:get(<<"ok">>, R, false) of
+            true ->
+                Msg := maps:get(<<"message">>, R, <<"Password changed.">>),
+                Tone := <<"success">>,
+                Current := <<>>,
+                Next := <<>>,
+                Confirm := <<>>;
+            false ->
+                Tone := <<"danger">>,
+                Msg := maps:get(<<"error">>, R, <<"Could not change password.">>)
+        end
+    end}>
+        <label class="field">Current password <input class="input" type="password" autocomplete="current-password" value={Current} onInput={fun(E) -> Current := E.target.value end} /></label>
+        <label class="field">New password <input class="input" type="password" autocomplete="new-password" value={Next} onInput={fun(E) -> Next := E.target.value end} /></label>
+        <label class="field">Confirm <input class="input" type="password" autocomplete="new-password" value={Confirm} onInput={fun(E) -> Confirm := E.target.value end} />
+            {case Confirm =/= <<>> andalso Confirm =/= Next of true -> <span class="hint warn">Doesn’t match</span>; false -> undefined end}
+        </label>
+        {case Msg =/= <<>> of true -> <div class={<<"flash flash-", Tone/binary>>} role="status">{Msg}</div>; false -> undefined end}
+        <button type="submit" class="btn" disabled={Current =:= <<>> orelse string:length(Next) < 8 orelse Next =/= Confirm}>Change password</button>
+    </form>.

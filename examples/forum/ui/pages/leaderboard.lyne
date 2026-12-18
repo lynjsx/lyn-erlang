@@ -1,0 +1,70 @@
+-module(forum_leaderboard).
+
+-page("/leaderboard").
+leaderboard(ReqParams) ->
+    Period0 = forum_format:to_bin(maps:get(<<"period">>, ReqParams, <<"week">>)),
+    Period = case lists:member(Period0, [<<"week">>, <<"month">>, <<"all">>]) of
+        true -> Period0;
+        false -> <<"week">>
+    end,
+    Rows = forum_store:leaderboard(Period, 50),
+    lyn_page:title(forum_format:page_title(<<"Leaderboard">>)),
+    Podium = lists:zip(lists:seq(1, min(3, length(Rows))), lists:sublist(Rows, 3)),
+    Indexed = lists:zip(lists:seq(1, length(Rows)), Rows),
+    Periods = [{<<"week">>, <<"This week">>}, {<<"month">>, <<"This month">>}, {<<"all">>, <<"All time">>}],
+    <div class="content-narrow">
+        <div class="page-head">
+            <h1>Leaderboard</h1>
+            <nav class="tabs small" aria-label="Period">
+                {[
+                    <a class={case Period =:= K of true -> <<"tab on">>; false -> <<"tab">> end} href={<<"/leaderboard?period=", K/binary>>}>{L}</a>
+                    || {K, L} <- Periods
+                ]}
+            </nav>
+        </div>
+        <div class="podium">
+            {[
+                <a class={<<"podium-step step-", (integer_to_binary(Idx))/binary>>} href={<<"/u/", (string:lowercase(maps:get(<<"username">>, R)))/binary>>}>
+                    <span class="podium-medal">{medal(Idx)}</span>
+                    {forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, R), <<"hue">> => maps:get(<<"hue">>, R), <<"size">> => <<"lg">>})}
+                    <strong>{maps:get(<<"name">>, R)}</strong>
+                    <span class="gain">+{forum_format:short_num(maps:get(<<"gained">>, R))}</span>
+                </a>
+                || {Idx, R} <- Podium
+            ]}
+        </div>
+        <table class="table board">
+            <thead>
+                <tr>
+                    <th class="num">#</th>
+                    <th>Member</th>
+                    <th>Trust</th>
+                    <th class="num">{case Period of <<"all">> -> <<"Reputation">>; _ -> <<"Gained">> end}</th>
+                    <th class="num">Posts</th>
+                    <th class="num">Solutions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {[
+                    <tr>
+                        <td class="num">{Idx}</td>
+                        <td>
+                            <a class="user-link" href={<<"/u/", (string:lowercase(maps:get(<<"username">>, R)))/binary>>}>
+                                {forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, R), <<"hue">> => maps:get(<<"hue">>, R), <<"size">> => <<"sm">>})} {maps:get(<<"name">>, R)}
+                            </a>
+                            {<<" ">>}{forum_ui:role_badge(#{<<"role">> => maps:get(<<"role">>, R)})}
+                        </td>
+                        <td>{forum_ui:trust_badge(#{<<"trust">> => maps:get(<<"trust">>, R)})}</td>
+                        <td class="num pos">+{forum_format:short_num(maps:get(<<"gained">>, R))}</td>
+                        <td class="num">{maps:get(<<"postCount">>, R)}</td>
+                        <td class="num">{maps:get(<<"solutionCount">>, R)}</td>
+                    </tr>
+                    || {Idx, R} <- Indexed
+                ]}
+            </tbody>
+        </table>
+    </div>.
+
+medal(1) -> <<"🥇">>;
+medal(2) -> <<"🥈">>;
+medal(_) -> <<"🥉">>.

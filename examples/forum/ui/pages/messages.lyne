@@ -1,0 +1,108 @@
+-module(forum_messages).
+
+-page("/messages").
+messages_index(_ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fmessages">>),
+            <div />;
+        User ->
+            List = forum_store:conversation_list(maps:get(<<"id">>, User)),
+            lyn_page:title(forum_format:page_title(<<"Messages">>)),
+            <div class="content-narrow">
+                <div class="page-head">
+                    <h1>Messages</h1>
+                    <a class="btn btn-primary btn-sm" href="/messages/new">+ New message</a>
+                </div>
+                {case length(List) =:= 0 of
+                    true ->
+                        forum_ui:empty_state(#{
+                            <<"title">> => <<"No conversations yet">>,
+                            <<"text">> => <<"Start one from someone’s profile, or with New message.">>
+                        });
+                    false ->
+                        <ol class="conv-list">
+                            {[
+                                begin
+                                    Unread = maps:get(<<"unread">>, C, 0),
+                                    Members = maps:get(<<"members">>, C, []),
+                                    Names = iolist_to_binary(lists:join(<<", ">>, [maps:get(<<"name">>, M) || M <- Members])),
+                                    <li class={case Unread > 0 of true -> <<"conv-row unread">>; false -> <<"conv-row">> end}>
+                                        <div class="conv-avatars">
+                                            {[forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, M), <<"hue">> => maps:get(<<"hue">>, M), <<"size">> => <<"sm">>}) || M <- lists:sublist(Members, 3)]}
+                                        </div>
+                                        <a class="conv-main" href={<<"/messages/", (integer_to_binary(maps:get(<<"id">>, C)))/binary>>}>
+                                            <strong>{maps:get(<<"subject">>, C)}</strong>
+                                            <span class="muted">with {Names}</span>
+                                            <span class="conv-preview">{maps:get(<<"lastAuthor">>, C)}: {maps:get(<<"preview">>, C)}</span>
+                                        </a>
+                                        <div class="conv-side">
+                                            {forum_ui:when_time(#{<<"ts">> => maps:get(<<"lastMessageAt">>, C)})}
+                                            {case Unread > 0 of true -> <span class="count-pill static">{Unread}</span>; false -> undefined end}
+                                        </div>
+                                    </li>
+                                end
+                                || C <- List
+                            ]}
+                        </ol>
+                end}
+            </div>
+    end.
+
+-page("/messages/new").
+messages_new(ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fmessages%2Fnew">>),
+            <div />;
+        _User ->
+            To = forum_format:to_bin(maps:get(<<"to">>, ReqParams, <<>>)),
+            lyn_page:title(forum_format:page_title(<<"New message">>)),
+            <div class="content-narrow">
+                <div class="page-head"><h1>New message</h1></div>
+                <section class="card">{forum_inbox:new_conversation_form(#{<<"to">> => To})}</section>
+            </div>
+    end.
+
+-page("/messages/:id").
+messages_conversation(ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fmessages">>),
+            <div />;
+        User ->
+            Id = forum_format:to_int(maps:get(<<"id">>, ReqParams, 0), 0),
+            Uid = maps:get(<<"id">>, User),
+            case forum_store:conversation_view(Id, Uid) of
+                undefined ->
+                    forum_not_found:not_found_body();
+                C ->
+                    forum_store:mark_conversation_read(Id, Uid),
+                    Subject = maps:get(<<"subject">>, C),
+                    Members = maps:get(<<"members">>, C, []),
+                    Names = iolist_to_binary(lists:join(<<", ">>, [maps:get(<<"name">>, M) || M <- Members])),
+                    Msgs = maps:get(<<"messages">>, C, []),
+                    LastId = case Msgs of
+                        [] -> 0;
+                        _ -> maps:get(<<"id">>, lists:last(Msgs), 0)
+                    end,
+                    lyn_page:title(forum_format:page_title(<<Subject/binary, (forum_format:sep())/binary, "Messages">>)),
+                    <div class="content-narrow">
+                        <nav class="crumbs"><a href="/messages">Messages</a> ›</nav>
+                        <div class="page-head">
+                            <h1>{Subject}</h1>
+                            <span class="muted">with {Names}</span>
+                        </div>
+                        {forum_inbox:message_history(#{
+                            <<"messages">> => Msgs,
+                            <<"viewerId">> => Uid,
+                            <<"lastReadId">> => maps:get(<<"lastReadId">>, C, 0)
+                        })}
+                        {forum_inbox:chat_thread(#{
+                            <<"conversationId">> => Id,
+                            <<"lastId">> => LastId,
+                            <<"viewerId">> => Uid
+                        })}
+                    </div>
+            end
+    end.

@@ -1,0 +1,13 @@
+-module(kanban_not_found).
+-not_found.
+
+not_found() ->
+    lyn_page:title(<<"404 Not Found — SprintFlow">>),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+    <div class="page">
+        <div class="panel" style="text-align:center; padding: 48px 24px">
+            <h1>404{DotSep}Board Not Found</h1>
+            <p class="muted" style="margin: 12px 0 20px">That project route does not exist in SprintFlow.</p>
+            <a href="/" class="btn btn-primary">Return to Kanban Board</a>
+        </div>
+    </div>.

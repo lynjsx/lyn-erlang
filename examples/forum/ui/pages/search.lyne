@@ -1,0 +1,126 @@
+-module(forum_search).
+
+-page("/search").
+search(ReqParams) ->
+    Viewer = forum_store:current_user(),
+    Q = string:trim(forum_format:to_bin(maps:get(<<"q">>, ReqParams, <<>>))),
+    Sort0 = forum_format:to_bin(maps:get(<<"sort">>, ReqParams, <<"relevance">>)),
+    Sort = case lists:member(Sort0, [<<"relevance">>, <<"new">>, <<"top">>]) of
+        true -> Sort0;
+        false -> <<"relevance">>
+    end,
+    Page = max(1, forum_format:to_int(maps:get(<<"page">>, ReqParams, 1), 1)),
+    In = forum_format:to_bin(maps:get(<<"in">>, ReqParams, <<>>)),
+    Res = case Q =:= <<>> andalso In =:= <<>> of
+        true -> undefined;
+        false -> forum_store:search_forum(Q, forum_store:visible_category_ids(Viewer), Sort, Page, 15, In, <<>>, <<>>)
+    end,
+    Cats = forum_store:category_tree(Viewer),
+    TitlePrefix = case Q of
+        <<>> -> <<>>;
+        _ -> <<"“", Q/binary, "”", (forum_format:sep())/binary>>
+    end,
+    lyn_page:title(forum_format:page_title(<<TitlePrefix/binary, "Search">>)),
+    Base = case In of
+        <<>> -> <<"/search?q=", (forum_format:urlencode(Q))/binary>>;
+        _ -> <<"/search?q=", (forum_format:urlencode(Q))/binary, "&in=", (forum_format:urlencode(In))/binary>>
+    end,
+    SortOpts = [{<<"relevance">>, <<"Best match">>}, {<<"new">>, <<"Newest">>}, {<<"top">>, <<"Top">>}],
+    <div class="content-narrow search-page">
+        <form class="search-hero" action="/search" method="get">
+            <label class="sr-only" for="q">Search</label>
+            <input id="q" class="input input-lg" name="q" value={Q} placeholder="Search threads and posts" autofocus />
+            <select class="input" name="in" aria-label="Category">
+                <option value="">All categories</option>
+                {[
+                    <option value={maps:get(<<"slug">>, C)} selected={In =:= maps:get(<<"slug">>, C)}>{maps:get(<<"name">>, C)}</option>
+                    || C <- Cats
+                ]}
+            </select>
+            <button class="btn btn-primary" type="submit">Search</button>
+        </form>
+        <details class="search-help">
+            <summary>Search tips</summary>
+            <table class="help-table">
+                <tbody>
+                    <tr><td><code>sqlite index</code></td><td>posts with both words (stemmed: “indexes” matches)</td></tr>
+                    <tr><td><code>"partial index"</code></td><td>the exact phrase</td></tr>
+                    <tr><td><code>docker -compose</code></td><td>without a word</td></tr>
+                    <tr><td><code>postgr*</code></td><td>words starting with</td></tr>
+                    <tr><td><code>author:tomas</code> <code>tag:css</code> <code>in:frontend</code></td><td>by person, tag, category</td></tr>
+                    <tr><td><code>is:solved</code> <code>is:unsolved</code> <code>is:unanswered</code> <code>is:thread</code></td><td>by state; is:thread searches opening posts only</td></tr>
+                    <tr><td><code>after:2026-11-01</code></td><td>posted since a date</td></tr>
+                </tbody>
+            </table>
+        </details>
+
+        {case Res of
+            undefined ->
+                forum_ui:empty_state(#{
+                    <<"title">> => <<"Search Agora">>,
+                    <<"text">> => <<"Type a few words. Operators like author:, tag:, is:solved narrow it down.">>
+                });
+            _ ->
+                Parsed = maps:get(<<"parsed">>, Res, #{}),
+                Total = maps:get(<<"total">>, Res, 0),
+                Results = maps:get(<<"results">>, Res, []),
+                TotalPages = max(1, (Total + 14) div 15),
+                <>
+                    <div class="search-summary">
+                        <span>
+                            <strong>{Total}</strong> {case Total =:= 1 of true -> <<"result">>; false -> <<"results">> end}{<<" ">>}
+                            <span class="muted">in {maps:get(<<"tookMs">>, Res, 0)} ms</span>
+                        </span>
+                        {case maps:get(<<"author">>, Parsed, <<>>) of <<>> -> undefined; Au -> <span class="chip">by @{Au}</span> end}
+                        {case maps:get(<<"tag">>, Parsed, <<>>) of <<>> -> undefined; Tg -> <span class="chip">#{Tg}</span> end}
+                        {case maps:get(<<"category">>, Parsed, <<>>) of <<>> -> undefined; Ct -> <span class="chip">in {Ct}</span> end}
+                        {[<span class="chip">is:{Is}</span> || Is <- maps:get(<<"is">>, Parsed, [])]}
+                        <nav class="tabs small" aria-label="Sort results">
+                            {[
+                                <a class={case Sort =:= K of true -> <<"tab on">>; false -> <<"tab">> end} href={<<Base/binary, "&sort=", K/binary>>}>{L}</a>
+                                || {K, L} <- SortOpts
+                            ]}
+                        </nav>
+                    </div>
+                    {case length(Results) =:= 0 of
+                        true ->
+                            forum_ui:empty_state(#{
+                                <<"title">> => <<"Nothing found">>,
+                                <<"text">> => <<"Try fewer words, a prefix like cach*, or remove a filter.">>
+                            });
+                        false ->
+                            <ol class="results">
+                                {[
+                                    begin
+                                        RAuthor = maps:get(<<"author">>, R),
+                                        RNum = maps:get(<<"number">>, R, 1),
+                                        <li class="result">
+                                            <a class="result-title" href={<<"/p/", (integer_to_binary(maps:get(<<"postId">>, R)))/binary>>}>
+                                                {lyn:raw(maps:get(<<"titleHtml">>, R, <<>>))}
+                                                {case RNum > 1 of true -> <span class="muted">{forum_format:sep()}reply #{RNum}</span>; false -> undefined end}
+                                            </a>
+                                            <p class="result-snippet">{lyn:raw(maps:get(<<"snippetHtml">>, R, <<>>))}</p>
+                                            <div class="result-meta">
+                                                {forum_ui:category_chip(#{<<"category">> => maps:get(<<"category">>, R)})}
+                                                <span>{forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, RAuthor), <<"hue">> => maps:get(<<"hue">>, RAuthor), <<"size">> => <<"xs">>})} {maps:get(<<"name">>, RAuthor)}</span>
+                                                {forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, R)})}
+                                                <span>{maps:get(<<"score">>, R)} votes</span>
+                                                {case maps:get(<<"isSolution">>, R, false) of
+                                                    true -> <span class="solved-badge">✓ accepted answer</span>;
+                                                    false ->
+                                                        case maps:get(<<"solved">>, R, false) of
+                                                            true -> <span class="muted">thread solved</span>;
+                                                            false -> undefined
+                                                        end
+                                                end}
+                                            </div>
+                                        </li>
+                                    end
+                                    || R <- Results
+                                ]}
+                            </ol>
+                    end}
+                    {forum_ui:pagination(#{<<"page">> => Page, <<"pages">> => TotalPages, <<"base">> => <<Base/binary, "&sort=", Sort/binary>>})}
+                </>
+        end}
+    </div>.

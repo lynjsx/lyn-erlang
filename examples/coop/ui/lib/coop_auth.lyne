@@ -1,0 +1,144 @@
+-module(coop_auth).
+
+%% Who is signed in. The SQLite store keeps its own session table (sid => member);
+%% Lyn Erlang holds the sid inside the signed HTTP-only session cookie, and also
+%% syncs lyn_auth:login/1 for RBAC permissions and session-fixation rotation.
+
+session_sid() ->
+    case lyn_auth:session_get(<<"coop_sid">>, undefined) of
+        S when is_binary(S), byte_size(S) > 0 -> S;
+        _ -> undefined
+    end.
+
+remember_member(Sid, Member) when is_binary(Sid), is_map(Member) ->
+    AuthUser = build_auth_user(Member),
+    ok = lyn_auth:login(AuthUser),
+    ok = lyn_auth:session_put(<<"coop_sid">>, Sid),
+    ok.
+
+clear_session() ->
+    ok = lyn_auth:logout(),
+    ok.
+
+build_auth_user(M) ->
+    IsDir = maps:get(<<"isDirector">>, M, false) =:= true,
+    IsEmp = maps:get(<<"isEmployee">>, M, false) =:= true,
+    Role = case IsDir of
+        true -> <<"director">>;
+        false ->
+            case IsEmp of
+                true -> <<"staff">>;
+                false -> <<"member">>
+            end
+    end,
+    M#{<<"role">> => Role}.
+
+current_member() ->
+    case session_sid() of
+        Sid when is_binary(Sid) ->
+            coop_store:get_member_by_session(Sid);
+        undefined ->
+            case lyn_auth:user() of
+                #{<<"id">> := Id} -> coop_store:get_member_by_id(Id);
+                _ -> undefined
+            end
+    end.
+
+require_active_member() ->
+    case current_member() of
+        #{<<"status">> := <<"active">>} = M -> M;
+        _ -> undefined
+    end.
+
+%% For pages: returns active member map, or sets redirect (/login or /pending) and returns undefined.
+page_member() ->
+    case current_member() of
+        undefined ->
+            lyn_page:redirect(<<"/login">>),
+            undefined;
+        #{<<"status">> := <<"pending">>} ->
+            lyn_page:redirect(<<"/pending">>),
+            undefined;
+        M ->
+            M
+    end.
+
+member_badges(MemberId) ->
+    coop_store:get_nav_badges(MemberId).
+
+role_label(M) when is_map(M) ->
+    P1 = case maps:get(<<"isDirector">>, M, false) of
+        true -> [<<"Board: ", (coop_format:to_bin(maps:get(<<"boardRole">>, M, <<"director">>)))/binary>>];
+        _ -> []
+    end,
+    P2 = case maps:get(<<"isEmployee">>, M, false) of
+        true -> P1 ++ [<<"Staff: ", (coop_format:to_bin(maps:get(<<"staffRole">>, M, <<"staff">>)))/binary>>];
+        _ -> P1
+    end,
+    Parts = case P2 of
+        [] ->
+            case maps:get(<<"status">>, M, <<>>) of
+                <<"active">> -> [<<"Member">>];
+                _ -> [<<"Pending Member">>]
+            end;
+        _ -> P2
+    end,
+    iolist_to_binary(lists:join(<<32, 194, 183, 32>>, Parts));
+role_label(_) ->
+    <<"Member">>.
+
+%% --- RPC functions behind sign-in, sign-up, sign-out, and demo role switcher ---
+
+-rpc.
+sign_in(Email, Password) ->
+    Res = coop_store:authenticate_user(Email, Password),
+    case maps:get(<<"ok">>, Res, false) of
+        false ->
+            #{<<"ok">> => false, <<"error">> => maps:get(<<"error">>, Res, <<"Sign in failed.">>)};
+        true ->
+            Member = maps:get(<<"member">>, Res),
+            Sid = maps:get(<<"sid">>, Res),
+            ok = remember_member(Sid, Member),
+            Next = case maps:get(<<"status">>, Member, <<>>) of
+                <<"pending">> -> <<"/pending">>;
+                _ -> <<"/">>
+            end,
+            #{<<"ok">> => true, <<"redirect">> => Next}
+    end.
+
+-rpc.
+sign_up(Input) when is_map(Input) ->
+    Res = coop_store:signup_member(Input),
+    case maps:get(<<"ok">>, Res, false) of
+        false ->
+            #{<<"ok">> => false, <<"error">> => maps:get(<<"error">>, Res, <<"Unable to register.">>)};
+        true ->
+            Member = maps:get(<<"member">>, Res),
+            Sid = maps:get(<<"sid">>, Res),
+            ok = remember_member(Sid, Member),
+            #{<<"ok">> => true, <<"redirect">> => <<"/pending">>}
+    end;
+sign_up(_) ->
+    #{<<"ok">> => false, <<"error">> => <<"Invalid registration input.">>}.
+
+-rpc.
+sign_out() ->
+    case session_sid() of
+        Sid when is_binary(Sid) -> coop_store:logout_session(Sid);
+        undefined -> ok
+    end,
+    ok = clear_session(),
+    <<"/login">>.
+
+-rpc.
+switch_demo(Email) ->
+    Res = coop_store:quick_demo_login(Email),
+    case maps:get(<<"ok">>, Res, false) of
+        true ->
+            Member = maps:get(<<"member">>, Res),
+            Sid = maps:get(<<"sid">>, Res),
+            ok = remember_member(Sid, Member);
+        false ->
+            ok
+    end,
+    <<"/">>.

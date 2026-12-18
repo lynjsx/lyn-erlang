@@ -1,0 +1,217 @@
+-module(roster_analytics).
+-page("/analytics").
+
+analytics(Props) ->
+    User = roster_actions:current_persona(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    IsManager = case User of
+        undefined -> false;
+        _ -> lists:member(maps:get(<<"role">>, User, <<>>), [<<"manager">>, <<"lead">>])
+    end,
+
+    WeekParam = maps:get(<<"week">>, Props, <<>>),
+    Data = live(roster_actions:get_analytics(WeekParam)),
+    Toast = context(<<"toast">>, <<>>),
+
+    WeekIso = maps:get(<<"week">>, Data),
+    WeekLabel = maps:get(<<"weekLabel">>, Data),
+    PrevWeek = maps:get(<<"prevWeek">>, Data),
+    NextWeek = maps:get(<<"nextWeek">>, Data),
+    Sum = maps:get(<<"summary">>, Data),
+    OvertimeList = maps:get(<<"overtimeList">>, Data, []),
+    Jobs = maps:get(<<"jobs">>, Data, []),
+
+    MidDot = bootstrap:dot(),
+    Times = bootstrap:times(),
+    lyn_page:title(<<"Budget & Payroll", MidDot/binary, WeekLabel/binary, " — ShiftGrid">>),
+
+    ExportJob = state(undefined),
+    ExpStatus = state(<<"idle">>),
+    ExpErr = state(undefined),
+    ExpLoading = state(false),
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <div class="week-nav">
+                    <a href={<<"/analytics?week=", PrevWeek/binary>>} class="btn btn-sm btn-ghost">← Prev</a>
+                    <h1 class="week-title">Budget & Payroll{MidDot}{WeekLabel}</h1>
+                    <a href={<<"/analytics?week=", NextWeek/binary>>} class="btn btn-sm btn-ghost">Next →</a>
+                </div>
+                <p class="muted">Real-time labor cost, 1.5{Times} overtime compliance, durable CSV payroll exports & audit trail</p>
+            </div>
+
+            {case IsManager of
+                true ->
+                    <button
+                        type="button"
+                        class="btn btn-primary"
+                        disabled={ExpLoading}
+                        onClick={fun() ->
+                            ExpLoading := true,
+                            ExpErr := undefined,
+                            CurW = maps:get(<<"week">>, Data),
+                            CurLbl = maps:get(<<"weekLabel">>, Data),
+                            Toast := (<<"Dispatched Payroll CSV export job for ", CurLbl/binary, "...">>),
+                            D = roster_actions:dispatch_payroll_export(CurW),
+                            case maps:get(<<"ok">>, D, false) of
+                                true ->
+                                    roster_actions:process_queued_jobs(3),
+                                    ExportJob := D,
+                                    ExpStatus := <<"success">>,
+                                    Data := roster_actions:get_analytics(CurW);
+                                false ->
+                                    ExpErr := maps:get(<<"error">>, D, <<"Payroll export failed.">>),
+                                    ExpStatus := <<"error">>
+                            end,
+                            ExpLoading := false
+                        end}
+                    >
+                        {case ExpLoading of
+                            true -> <<"Generating CSV...">>;
+                            false -> <<"⤓ Export Payroll CSV (Queue Job)">>
+                        end}
+                    </button>;
+                false -> undefined
+            end}
+        </header>
+
+        {case ExpStatus =:= <<"success">> andalso is_map(ExportJob) andalso maps:is_key(<<"jobId">>, ExportJob) of
+            true ->
+                <div class="alert alert-ok row-between">
+                    <span>Payroll export job <strong>#{maps:get(<<"jobId">>, ExportJob)}</strong> completed!</span>
+                    <div class="row-gap">
+                        <a href={<<"/api/payroll/", (integer_to_binary(maps:get(<<"jobId">>, ExportJob)))/binary, "/download">>} class="btn btn-sm btn-primary" data-reload>
+                            Download CSV
+                        </a>
+                        <a href={<<"/jobs/", (integer_to_binary(maps:get(<<"jobId">>, ExportJob)))/binary>>} class="btn btn-sm btn-ghost">
+                            View Job Monitor →
+                        </a>
+                    </div>
+                </div>;
+            false -> undefined
+        end}
+        {case ExpErr =/= undefined andalso ExpErr =/= <<>> of
+            true -> <div class="alert alert-danger">{ExpErr}</div>;
+            false -> undefined
+        end}
+
+        <section class="kpi-strip">
+            <div class="kpi-card">
+                <div class="kpi-label">Total Weekly Payroll</div>
+                <div class="kpi-val">{"$"}{lyn_ui:number_format(maps:get(<<"cost">>, Sum, 0), 2)}</div>
+                <div class="kpi-sub">Regular + 1.5{Times} Overtime</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Scheduled Hours</div>
+                <div class="kpi-val">{maps:get(<<"hours">>, Sum, 0)}h</div>
+                <div class="kpi-sub">{maps:get(<<"assigned">>, Sum, 0)} assigned shifts</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Overtime Exposure</div>
+                <div class={classes([<<"kpi-val">>, {<<"text-danger">>, maps:get(<<"overtime">>, Sum, 0) > 0}])}>{maps:get(<<"overtime">>, Sum, 0)}h</div>
+                <div class="kpi-sub">{length(OvertimeList)} employee(s) over cap</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Unfilled Shifts</div>
+                <div class={classes([<<"kpi-val">>, {<<"text-warn">>, maps:get(<<"open">>, Sum, 0) > 0}])}>{maps:get(<<"open">>, Sum, 0)}</div>
+                <div class="kpi-sub">Open coverage gaps</div>
+            </div>
+        </section>
+
+        <div class="two-col">
+            <section class="panel">
+                <h2>Department Budget Utilization</h2>
+                <div class="stack">
+                    {[
+                        <div key={maps:get(<<"id">>, D)} class="budget-row">
+                            <div class="row-between">
+                                <strong><span class="dot" style={#{<<"background">> => maps:get(<<"color">>, D)}}></span>{maps:get(<<"name">>, D)} ({maps:get(<<"hours">>, D)}h)</strong>
+                                <span>{"$"}{lyn_ui:number_format(maps:get(<<"cost">>, D, 0), 0)} / {"$"}{lyn_ui:number_format(maps:get(<<"budget">>, D, 0), 0)} ({maps:get(<<"pct">>, D)}%)</span>
+                            </div>
+                            <div class="progress-track">
+                                <div
+                                    class={classes([<<"progress-fill">>, {<<"fill-danger">>, maps:get(<<"pct">>, D, 0) > 100}, {<<"fill-warn">>, maps:get(<<"pct">>, D, 0) > 85 andalso maps:get(<<"pct">>, D, 0) =< 100}])}
+                                    style={#{<<"width">> => <<(integer_to_binary(min(100, maps:get(<<"pct">>, D, 0))))/binary, "%">>}}
+                                ></div>
+                            </div>
+                        </div>
+                        || D <- maps:get(<<"departments">>, Data, [])
+                    ]}
+                </div>
+            </section>
+
+            <section class="panel">
+                <h2>Overtime Compliance Watchlist</h2>
+                {case length(OvertimeList) =:= 0 of
+                    true ->
+                        <p class="muted">No employees exceed their weekly hour cap this week ✓</p>;
+                    false ->
+                        <table class="simple-table">
+                            <thead>
+                                <tr><th>Employee</th><th>Dept</th><th>Hours</th><th>Overtime</th><th>Cost</th></tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"name">>, O)}>
+                                        <td><strong>{maps:get(<<"name">>, O)}</strong></td>
+                                        <td>{maps:get(<<"dept_code">>, O)}</td>
+                                        <td>{maps:get(<<"hours">>, O)} / {maps:get(<<"cap">>, O)}h</td>
+                                        <td><span class="pill pill-danger">+{maps:get(<<"overtime">>, O)}h</span></td>
+                                        <td>{"$"}{lyn_ui:number_format(maps:get(<<"cost">>, O, 0), 2)}</td>
+                                    </tr>
+                                    || O <- OvertimeList
+                                ]}
+                            </tbody>
+                        </table>
+                end}
+            </section>
+        </div>
+
+        <div class="two-col">
+            <section class="panel">
+                <h2>Recent Durable Queue Jobs</h2>
+                {case length(Jobs) =:= 0 of
+                    true ->
+                        <p class="muted">No background jobs run yet. Click "Export Payroll CSV" above or "Auto-Fill Open Shifts" on the Roster.</p>;
+                    false ->
+                        <div class="req-list">
+                            {[
+                                <div key={maps:get(<<"jobId">>, J)} class="req-card row-between">
+                                    <div>
+                                        <strong>#{maps:get(<<"jobId">>, J)}{MidDot}{maps:get(<<"name">>, J)}</strong>
+                                        <div class="small muted">{maps:get(<<"message">>, J, maps:get(<<"status">>, J, <<>>))}</div>
+                                    </div>
+                                    <div class="row-gap">
+                                        <span class={classes([<<"pill">>, <<"pill-", (maps:get(<<"status">>, J, <<"pending">>))/binary>>])}>
+                                            {string:uppercase(maps:get(<<"status">>, J, <<"pending">>))} {maps:get(<<"progress">>, J, 0)}%
+                                        </span>
+                                        <a href={<<"/jobs/", (integer_to_binary(maps:get(<<"jobId">>, J)))/binary>>} class="btn btn-sm btn-ghost">Open</a>
+                                    </div>
+                                </div>
+                                || J <- Jobs
+                            ]}
+                        </div>
+                end}
+            </section>
+
+            <section class="panel">
+                <h2>Live Audit Trail</h2>
+                <div class="audit-list">
+                    {[
+                        <div key={maps:get(<<"id">>, A)} class="audit-row">
+                            <div class="row-between">
+                                <strong>{maps:get(<<"actor">>, A)}</strong>
+                                <span class="small muted">{maps:get(<<"time">>, A)}</span>
+                            </div>
+                            <div class="small">{maps:get(<<"summary">>, A)}</div>
+                        </div>
+                        || A <- maps:get(<<"audit">>, Data, [])
+                    ]}
+                </div>
+            </section>
+        </div>
+    </div>.

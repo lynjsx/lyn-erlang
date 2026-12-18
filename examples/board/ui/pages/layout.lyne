@@ -1,0 +1,8 @@
+-module(board_layout).
+-layout.
+
+layout(Props) ->
+    Children = maps:get(<<"children">>, Props, undefined),
+    lyn_page:title(<<"Sprint board">>),
+    lyn_page:head(<<"<link rel=\"stylesheet\" href=\"/board.css\">">>),
+    <main>{Children}</main>.

@@ -1,0 +1,10 @@
+{
+  "name": "forum",
+  "sources": ["ui"],
+  "pages": "ui/pages",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "database": "data/forum.sqlite",
+  "bootstrap": "bootstrap.erl",
+  "navigation": "spa"
+}

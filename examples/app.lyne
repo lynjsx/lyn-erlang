@@ -1,0 +1,145 @@
+-module(lyne_app_showcase).
+
+pluralize(1, Singular, _Plural) ->
+    <<"1 ", Singular/binary>>;
+pluralize(Count, _Singular, Plural) ->
+    <<(integer_to_binary(Count))/binary, " ", Plural/binary>>.
+
+-rpc.
+ping_server(Message) ->
+    Otp = list_to_binary(erlang:system_info(otp_release)),
+    {{_, _, _}, {H, M, S}} = calendar:universal_time(),
+    Time = iolist_to_binary(io_lib:format("~2..0B:~2..0B:~2..0B", [H, M, S])),
+    <<"Erlang/OTP ", Otp/binary, " received \"", (string:trim(lyn:to_bin(Message)))/binary, "\" at ", Time/binary>>.
+
+-component.
+card(Props) ->
+    Title = maps:get(<<"title">>, Props, <<>>),
+    Children = maps:get(<<"children">>, Props, undefined),
+    <section class="card">
+        <h2>{Title}</h2>
+        <div class="card-body">{Children}</div>
+    </section>.
+
+-component.
+counter(Props) ->
+    Initial = maps:get(<<"initial">>, Props, 0),
+    Label = maps:get(<<"label">>, Props, <<"Clicks">>),
+    Count = state(Initial),
+    Doubled = Count * 2,
+    <div class="counter">
+        <p class="metric">
+            {Label}: <strong>{Count}</strong> (2x: {Doubled})
+        </p>
+        <div class="actions">
+            <button type="button" onClick={fun() -> Count := Count + 1 end}>+1</button>
+            <button type="button" onClick={fun() -> Count := Count - 1 end} disabled={Count =< 0}>-1</button>
+            <button type="button" onClick={fun() -> Count := Initial end}>Reset</button>
+        </div>
+    </div>.
+
+-component.
+todo_list() ->
+    Draft = state(<<>>),
+    Items = state([<<"Write Erlang components">>, <<"Compile HTML + JS">>]),
+    <div class="todo-app">
+        <form
+            class="todo-form"
+            onSubmit={fun(E) ->
+                E.preventDefault(),
+                Clean = string:trim(Draft),
+                case Clean =/= <<>> of
+                    true ->
+                        Items := Items ++ [Clean],
+                        Draft := <<>>;
+                    false ->
+                        ok
+                end
+            end}
+        >
+            <input
+                type="text"
+                placeholder="Add a task..."
+                value={Draft}
+                onInput={fun(E) -> Draft := E.target.value end}
+            />
+            <button type="submit" disabled={string:trim(Draft) =:= <<>>}>Add</button>
+        </form>
+        <p class="summary">Total items: {length(Items)}</p>
+        <ul class="todo-list">
+            {[
+                <li class="todo-item" key={Item}>
+                    <span>{Item}</span>
+                    <button
+                        type="button"
+                        onClick={fun() -> Items := lists:filter(fun(T) -> T =/= Item end, Items) end}
+                    >
+                        Remove
+                    </button>
+                </li>
+                || Item <- Items
+            ]}
+        </ul>
+    </div>.
+
+-component.
+server_action_demo() ->
+    Input = state(<<"Hello from browser">>),
+    Reply = state(<<"Click \"Call Erlang Server\" to run ping_server() on the server.">>),
+    <div class="server-demo">
+        <div class="todo-form">
+            <input
+                type="text"
+                value={Input}
+                onInput={fun(E) -> Input := E.target.value end}
+            />
+            <button
+                type="button"
+                onClick={fun() -> Reply := ping_server(Input) end}
+            >
+                Call Erlang Server
+            </button>
+        </div>
+        <p class="summary">{Reply}</p>
+    </div>.
+
+-page("/").
+app(Props) ->
+    Heading = maps:get(<<"heading">>, Props, <<"Lyn Showcase">>),
+    {{Year, _, _}, _} = calendar:universal_time(),
+    Note = pluralize(3, <<"island">>, <<"islands">>),
+    <main class="container">
+        <style>{<<"
+            body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 2rem; }
+            .container { max-width: 720px; margin: 0 auto; display: grid; gap: 1.5rem; }
+            .subtitle { color: #94a3b8; margin-top: -0.75rem; }
+            .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 1.25rem; }
+            .card h2 { margin: 0 0 0.75rem; font-size: 1.15rem; color: #38bdf8; }
+            .actions { display: flex; gap: 0.5rem; }
+            button { background: #0284c7; color: #fff; border: 0; border-radius: 8px; padding: 0.45rem 0.9rem; cursor: pointer; font-weight: 600; }
+            button:disabled { opacity: 0.4; cursor: not-allowed; }
+            input { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 0.45rem 0.75rem; flex: 1; }
+            .todo-form { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+            .todo-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+            .todo-item { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 0.5rem 0.75rem; border-radius: 8px; }
+            .todo-item button { background: #ef4444; padding: 0.25rem 0.6rem; font-size: 0.85rem; }
+            footer { color: #64748b; font-size: 0.85rem; }
+        ">>}</style>
+
+        <h1>{Heading}</h1>
+        <p class="subtitle">Erlang functions compiled into SSR HTML + reactive JS ({Note}).</p>
+
+        <Card title="Reactive Counter">
+            <Counter initial={3} label="Score" />
+        </Card>
+
+        <Card title="Interactive Todo List">
+            <TodoList />
+        </Card>
+
+        <Card title="Server Function (RPC)">
+            <ServerActionDemo />
+        </Card>
+
+        <footer>Built with Lyn Erlang &copy; {Year}</footer>
+    </main>.

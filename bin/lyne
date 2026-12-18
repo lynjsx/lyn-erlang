@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Also when this file is started through a link, such as one in /usr/local/bin
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  TARGET="$(readlink "$SELF")"
+  case "$TARGET" in /*) SELF="$TARGET" ;; *) SELF="$(dirname "$SELF")/$TARGET" ;; esac
+done
+SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CALLER_CWD="$(pwd)"
+
+EBIN="$ROOT_DIR/_build/default/lib/lyn/ebin"
+STAMP="$ROOT_DIR/_build/default/.lyne-compiled"
+
+compile_lyn() {
+  if command -v rebar3 >/dev/null 2>&1; then
+    (cd "$ROOT_DIR" && rebar3 compile >&2)
+  else
+    mkdir -p "$EBIN" "$ROOT_DIR/priv"
+    if [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ] || [ "$ROOT_DIR/c_src/lyn_sqlite_port.c" -nt "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
+      cc -O2 -Wall -o "$ROOT_DIR/priv/lyn_sqlite_port" "$ROOT_DIR/c_src/lyn_sqlite_port.c" -lsqlite3 >&2
+    fi
+    erlc -I "$ROOT_DIR/include" -o "$EBIN" "$ROOT_DIR"/src/*.erl >&2
+    cp "$ROOT_DIR/src/lyn.app.src" "$EBIN/lyn.app"
+  fi
+}
+
+stale() {
+  [ ! -d "$EBIN" ] || [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ] || [ ! -f "$STAMP" ] ||
+    [ -n "$(find "$ROOT_DIR/src" "$ROOT_DIR/include" "$ROOT_DIR/c_src" "$ROOT_DIR/rebar.config" -newer "$STAMP" -print -quit 2>/dev/null)" ]
+}
+
+# Commands started together, such as a server and its queue worker, compile one after the other:
+# the first one compiles, the others wait for it and find the work done
+LOCK="$ROOT_DIR/_build/.lyne-lock"
+lock() {
+  local owner unnamed=0
+  mkdir -p "$ROOT_DIR/_build" 2>/dev/null || true
+  if [ ! -w "$ROOT_DIR/_build" ]; then return; fi
+  until (set -o noclobber; echo $$ >"$LOCK") 2>/dev/null; do
+    owner="$(cat "$LOCK" 2>/dev/null || true)"
+    if [ -z "$owner" ]; then unnamed=$((unnamed + 1)); else unnamed=0; fi
+    # Left behind by one that was stopped halfway
+    if [ "$unnamed" -gt 20 ] || { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; }; then
+      rm -f "$LOCK"
+    fi
+    sleep 0.2
+  done
+  trap 'rm -f "$LOCK"' EXIT
+}
+unlock() {
+  rm -f "$LOCK"
+  trap - EXIT
+}
+
+if stale; then
+  LOCKED=1
+  lock
+fi
+if [ ! -d "$EBIN" ] || [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
+  compile_lyn
+  mkdir -p "$(dirname "$STAMP")"
+  touch "$STAMP"
+elif [ ! -f "$STAMP" ] || [ -n "$(find "$ROOT_DIR/src" "$ROOT_DIR/include" "$ROOT_DIR/c_src" "$ROOT_DIR/rebar.config" -newer "$STAMP" -print -quit 2>/dev/null)" ]; then
+  if compile_lyn; then
+    touch "$STAMP"
+  else
+    echo "lyne: couldn't compile changes in $ROOT_DIR" >&2
+  fi
+fi
+if [ -n "${LOCKED:-}" ]; then unlock; fi
+
+export LYN_CALLER_CWD="$CALLER_CWD"
+export LYN_PACKAGE_ROOT="$ROOT_DIR"
+
+# The language server reads raw bytes from stdin; Erlang 27+ decodes stdin unless latin1 is set.
+IO_ARGS=(-noinput)
+if [ "${1:-}" = "lsp" ]; then
+  IO_ARGS=(-kernel standard_io_encoding latin1)
+fi
+
+# `-extra`, not `--`: after `--`, Erlang keeps arguments such as `--prod` and `--port=4000` for itself
+exec erl -noshell "${IO_ARGS[@]}" \
+  -pa "$EBIN" \
+  -eval 'application:ensure_all_started(lyn), lyn_cli:main(init:get_plain_arguments()), init:stop(0).' \
+  -extra "$@"

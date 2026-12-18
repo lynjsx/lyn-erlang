@@ -1,0 +1,461 @@
+-module(coop_petty_cash).
+
+%% Petty Cash Management page (`/petty-cash`): revolving fund, vouchers,
+%% approvals, cash disbursement, liquidation, and treasury replenishments.
+
+petty_cash_result(M, Res) ->
+    case maps:get(<<"ok">>, Res, false) of
+        true -> #{<<"ok">> => true, <<"data">> => coop_store:get_petty_cash_data(maps:get(<<"id">>, M))};
+        false -> Res
+    end.
+
+-rpc.
+submit_petty_voucher(Payee, Category, Amount, Purpose, ReceiptRef) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            petty_cash_result(M, coop_store:create_petty_cash_voucher(maps:get(<<"id">>, M), #{
+                <<"payee">> => Payee,
+                <<"category">> => Category,
+                <<"amount">> => Amount,
+                <<"purpose">> => Purpose,
+                <<"receiptRef">> => ReceiptRef
+            }))
+    end.
+
+-rpc.
+submit_voucher_step(VoucherId, Action, ActualSpent, ReceiptRef) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            petty_cash_result(M, coop_store:action_petty_cash_voucher(maps:get(<<"id">>, M), VoucherId, Action, #{
+                <<"actualSpent">> => ActualSpent,
+                <<"receiptRef">> => ReceiptRef
+            }))
+    end.
+
+-rpc.
+submit_replenish(Amount, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> petty_cash_result(M, coop_store:replenish_petty_cash(maps:get(<<"id">>, M), Amount, Note))
+    end.
+
+-component.
+petty_cash_portal(Initial) ->
+    InitActor = maps:get(<<"actor">>, Initial, #{}),
+    Data = state(Initial),
+    Payee = state(<<>>),
+    Category = state(<<"Office Supplies">>),
+    Amount = state(<<"1500">>),
+    Purpose = state(<<>>),
+    ReceiptRef = state(<<>>),
+    RepAmount = state(<<"5000">>),
+    RepNote = state(<<>>),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+    Liquidating = state(#{}),
+
+    CanStaff = (maps:get(<<"isEmployee">>, InitActor, false) =:= true) orelse
+               (maps:get(<<"isDirector">>, InitActor, false) =:= true),
+    Dot = <<194, 183>>,
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    PC = maps:get(<<"pettyCash">>, Data, #{}),
+    Bal = maps:get(<<"balance">>, PC, 0),
+    FundLimit = maps:get(<<"fundLimit">>, PC, 25000),
+    LowThresh = maps:get(<<"lowThreshold">>, PC, 5000),
+    Pct = min(100, round(Bal / max(1, FundLimit) * 100)),
+    IsLow = Bal =< LowThresh,
+    Vouchers = maps:get(<<"vouchers">>, PC, []),
+    Replenishments = maps:get(<<"replenishments">>, PC, []),
+    ActiveVoucherCount = length(lists:filter(
+        fun(V) ->
+            St = maps:get(<<"status">>, V, <<>>),
+            St =/= <<"liquidated">> andalso St =/= <<"rejected">>
+        end,
+        Vouchers
+    )),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case IsLow of
+            true ->
+                <div class="alert alert-warning">
+                    Low Petty Cash Alert: Current balance (₱{Fmt(Bal)}) is at or below threshold (₱{Fmt(LowThresh)}).
+                </div>;
+            false -> undefined
+        end}
+
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="grid grid-3">
+            <div class="stat-card">
+                <span class="stat-label">Petty Cash Balance</span>
+                <span class="stat-value">₱{Fmt(Bal)}</span>
+                <span class="stat-note">{Pct}% of ₱{Fmt(FundLimit)} revolving ceiling</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Fund Custodian</span>
+                <span class="stat-value" style="font-size:1.2rem;">{maps:get(<<"custodianName">>, PC, <<>>)}</span>
+                <span class="stat-note">Low-balance threshold: ₱{Fmt(LowThresh)}</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Active Vouchers</span>
+                <span class="stat-value">{ActiveVoucherCount}</span>
+                <span class="stat-note">Total vouchers recorded: {length(Vouchers)}</span>
+            </div>
+        </div>
+
+        <div class="grid grid-2">
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Request Petty Cash Voucher</h2>
+                </div>
+                {case CanStaff of
+                    false ->
+                        <div class="alert alert-warning">Only Cooperative Employees or Board Directors can request petty cash vouchers.</div>;
+                    true ->
+                        <form class="form-grid" onSubmit={fun(E) ->
+                            e_prevent(E),
+                            Busy := true,
+                            Res = coop_petty_cash:submit_petty_voucher(Payee, Category, Amount, Purpose, ReceiptRef),
+                            Busy := false,
+                            case maps:get(<<"ok">>, Res, false) of
+                                true ->
+                                    Payee := <<>>,
+                                    Purpose := <<>>,
+                                    ReceiptRef := <<>>,
+                                    FeedbackTone := <<"success">>,
+                                    Feedback := <<"Petty cash voucher requested!">>,
+                                    Data := maps:get(<<"data">>, Res);
+                                false ->
+                                    FeedbackTone := <<"danger">>,
+                                    Feedback := maps:get(<<"error">>, Res, <<"Could not create voucher.">>)
+                            end
+                        end}>
+                            <div class="field">
+                                <label for="pc-payee">Payee / Vendor</label>
+                                <input id="pc-payee" value={Payee} onInput={fun(E) -> Payee := e_value(E) end} required placeholder="National Book Store" />
+                            </div>
+                            <div class="field">
+                                <label for="pc-cat">Expense Category</label>
+                                <select id="pc-cat" value={Category} onChange={fun(E) -> Category := e_value(E) end}>
+                                    <option value="Office Supplies">Office Supplies</option>
+                                    <option value="Delivery Fuel">Delivery Fuel</option>
+                                    <option value="Board Meeting">Board Meeting</option>
+                                    <option value="Repairs & Maintenance">Repairs & Maintenance</option>
+                                    <option value="Utilities & Postage">Utilities & Postage</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label for="pc-amt">Requested Amount (₱)</label>
+                                <input id="pc-amt" type="number" min="50" step="50" value={Amount} onInput={fun(E) -> Amount := e_value(E) end} required />
+                            </div>
+                            <div class="field">
+                                <label for="pc-ref">Estimate / OR Ref</label>
+                                <input id="pc-ref" value={ReceiptRef} onInput={fun(E) -> ReceiptRef := e_value(E) end} placeholder="EST-2026-01" />
+                            </div>
+                            <div class="field full">
+                                <label for="pc-purp">Purpose</label>
+                                <input id="pc-purp" value={Purpose} onInput={fun(E) -> Purpose := e_value(E) end} required placeholder="Describe operational expense..." />
+                            </div>
+                            <div class="field full">
+                                <button class="btn btn-primary" type="submit" disabled={Busy}>Submit Petty Cash Voucher</button>
+                            </div>
+                        </form>
+                end}
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Replenish Revolving Fund</h2>
+                </div>
+                {case CanStaff of
+                    false ->
+                        <div class="empty-state">Treasury / Staff authorization required.</div>;
+                    true ->
+                        <form class="form-grid" style="margin-bottom:16px;" onSubmit={fun(E) ->
+                            e_prevent(E),
+                            Busy := true,
+                            Res = coop_petty_cash:submit_replenish(RepAmount, RepNote),
+                            Busy := false,
+                            case maps:get(<<"ok">>, Res, false) of
+                                true ->
+                                    RepNote := <<>>,
+                                    FeedbackTone := <<"success">>,
+                                    Feedback := <<"Petty cash fund replenished from treasury!">>,
+                                    Data := maps:get(<<"data">>, Res);
+                                false ->
+                                    FeedbackTone := <<"danger">>,
+                                    Feedback := maps:get(<<"error">>, Res, <<"Replenishment failed.">>)
+                            end
+                        end}>
+                            <div class="field">
+                                <label for="rep-amt">Replenishment Amount (₱)</label>
+                                <input id="rep-amt" type="number" min="100" step="100" value={RepAmount} onInput={fun(E) -> RepAmount := e_value(E) end} required />
+                            </div>
+                            <div class="field">
+                                <label for="rep-note">Treasury Reference</label>
+                                <input id="rep-note" value={RepNote} onInput={fun(E) -> RepNote := e_value(E) end} placeholder="Check # / Batch ref" />
+                            </div>
+                            <div class="field full">
+                                <button class="btn btn-primary" type="submit" disabled={Busy}>Replenish Fund</button>
+                            </div>
+                        </form>
+                end}
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Date</th>
+                                <th>By</th>
+                                <th>Note</th>
+                                <th class="num">Amount</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {[
+                                <tr key={maps:get(<<"id">>, R)}>
+                                    <td class="mono">{string:slice(maps:get(<<"createdAt">>, R, <<>>), 0, 10)}</td>
+                                    <td>{maps:get(<<"byName">>, R)}</td>
+                                    <td>{maps:get(<<"note">>, R)}</td>
+                                    <td class="num">₱{Fmt(maps:get(<<"amount">>, R, 0))}</td>
+                                </tr>
+                                || R <- Replenishments
+                            ]}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <h2 class="card-title">Petty Cash Vouchers (PCV)</h2>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>PCV #</th>
+                            <th>Payee & Purpose</th>
+                            <th>Requested By</th>
+                            <th class="num">Requested</th>
+                            <th class="num">Actual Spent</th>
+                            <th>OR Ref</th>
+                            <th>Status</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {[
+                            <tr key={maps:get(<<"id">>, V)}>
+                                <td class="mono">{maps:get(<<"voucherNo">>, V)}</td>
+                                <td>
+                                    <strong>{maps:get(<<"payee">>, V)}</strong> {Dot} <span class="badge">{maps:get(<<"category">>, V)}</span>
+                                    <div class="card-sub">{maps:get(<<"purpose">>, V)}</div>
+                                </td>
+                                <td>{maps:get(<<"requestedByName">>, V)}</td>
+                                <td class="num">₱{Fmt(maps:get(<<"amount">>, V, 0))}</td>
+                                <td class="num">
+                                    {case maps:get(<<"actualSpent">>, V, null) of
+                                        null -> <<"—"/utf8>>;
+                                        undefined -> <<"—"/utf8>>;
+                                        Act -> <<"₱"/utf8, (Fmt(Act))/binary>>
+                                    end}
+                                </td>
+                                <td class="mono">{maps:get(<<"receiptRef">>, V)}</td>
+                                <td>
+                                    <span class={case maps:get(<<"status">>, V) of
+                                        <<"liquidated">> -> <<"badge badge-success">>;
+                                        <<"rejected">> -> <<"badge badge-danger">>;
+                                        _ -> <<"badge badge-warning">>
+                                    end}>
+                                        {maps:get(<<"status">>, V)}
+                                    </span>
+                                </td>
+                                <td>
+                                    {case CanStaff of
+                                        false -> undefined;
+                                        true ->
+                                            case maps:get(<<"status">>, V) of
+                                                <<"requested">> ->
+                                                    <div class="row-actions">
+                                                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_petty_cash:submit_voucher_step(maps:get(<<"id">>, V), <<"approve">>, 0, <<>>),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                true ->
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Voucher updated (approve).">>,
+                                                                    Data := maps:get(<<"data">>, Res);
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Action failed.">>)
+                                                            end
+                                                        end}>Approve</button>
+                                                        <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_petty_cash:submit_voucher_step(maps:get(<<"id">>, V), <<"reject">>, 0, <<>>),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                true ->
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Voucher updated (reject).">>,
+                                                                    Data := maps:get(<<"data">>, Res);
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Action failed.">>)
+                                                            end
+                                                        end}>Reject</button>
+                                                    </div>;
+                                                <<"approved">> ->
+                                                    <button type="button" class="btn btn-accent btn-sm" disabled={Busy} onClick={fun() ->
+                                                        Busy := true,
+                                                        Res = coop_petty_cash:submit_voucher_step(maps:get(<<"id">>, V), <<"disburse">>, 0, <<>>),
+                                                        Busy := false,
+                                                        case maps:get(<<"ok">>, Res, false) of
+                                                            true ->
+                                                                FeedbackTone := <<"success">>,
+                                                                Feedback := <<"Voucher updated (disburse).">>,
+                                                                Data := maps:get(<<"data">>, Res);
+                                                            false ->
+                                                                FeedbackTone := <<"danger">>,
+                                                                Feedback := maps:get(<<"error">>, Res, <<"Action failed.">>)
+                                                        end
+                                                    end}>Disburse Cash</button>;
+                                                <<"disbursed">> ->
+                                                    <div>
+                                                        {case maps:is_key(integer_to_binary(maps:get(<<"id">>, V)), Liquidating) of
+                                                            true ->
+                                                                <div style="display:flex; flex-direction:column; gap:6px; min-width:190px;">
+                                                                    <input
+                                                                        type="number"
+                                                                        value={maps:get(<<"spent">>, maps:get(integer_to_binary(maps:get(<<"id">>, V)), Liquidating, #{}), <<>>)}
+                                                                        onInput={fun(E) ->
+                                                                            VK = integer_to_binary(maps:get(<<"id">>, V)),
+                                                                            Cur = maps:get(VK, Liquidating, #{}),
+                                                                            Liquidating := maps:put(VK, maps:put(<<"spent">>, e_value(E), Cur), Liquidating)
+                                                                        end}
+                                                                        placeholder="Actual spent"
+                                                                    />
+                                                                    <input
+                                                                        value={maps:get(<<"receipt">>, maps:get(integer_to_binary(maps:get(<<"id">>, V)), Liquidating, #{}), <<>>)}
+                                                                        onInput={fun(E) ->
+                                                                            VK = integer_to_binary(maps:get(<<"id">>, V)),
+                                                                            Cur = maps:get(VK, Liquidating, #{}),
+                                                                            Liquidating := maps:put(VK, maps:put(<<"receipt">>, e_value(E), Cur), Liquidating)
+                                                                        end}
+                                                                        placeholder="Final OR #"
+                                                                    />
+                                                                    <div class="row-actions">
+                                                                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                                            VK = integer_to_binary(maps:get(<<"id">>, V)),
+                                                                            Entry = maps:get(VK, Liquidating, #{}),
+                                                                            Busy := true,
+                                                                            Res = coop_petty_cash:submit_voucher_step(
+                                                                                maps:get(<<"id">>, V),
+                                                                                <<"liquidate">>,
+                                                                                maps:get(<<"spent">>, Entry, maps:get(<<"amount">>, V, 0)),
+                                                                                maps:get(<<"receipt">>, Entry, <<>>)
+                                                                            ),
+                                                                            Busy := false,
+                                                                            Liquidating := maps:remove(VK, Liquidating),
+                                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                                true ->
+                                                                                    FeedbackTone := <<"success">>,
+                                                                                    Feedback := <<"Voucher updated (liquidate).">>,
+                                                                                    Data := maps:get(<<"data">>, Res);
+                                                                                false ->
+                                                                                    FeedbackTone := <<"danger">>,
+                                                                                    Feedback := maps:get(<<"error">>, Res, <<"Action failed.">>)
+                                                                            end
+                                                                        end}>Confirm</button>
+                                                                        <button type="button" class="btn btn-sm" onClick={fun() ->
+                                                                            VK = integer_to_binary(maps:get(<<"id">>, V)),
+                                                                            Liquidating := maps:remove(VK, Liquidating)
+                                                                        end}>Cancel</button>
+                                                                    </div>
+                                                                </div>;
+                                                            false ->
+                                                                <button type="button" class="btn btn-sm" onClick={fun() ->
+                                                                    VK = integer_to_binary(maps:get(<<"id">>, V)),
+                                                                    Liquidating := maps:put(VK, #{
+                                                                        <<"spent">> => maps:get(<<"amount">>, V, 0),
+                                                                        <<"receipt">> => maps:get(<<"receiptRef">>, V, <<>>)
+                                                                    }, Liquidating)
+                                                                end}>Liquidate</button>
+                                                        end}
+                                                    </div>;
+                                                _ -> undefined
+                                            end
+                                    end}
+                                </td>
+                            </tr>
+                            || V <- Vouchers
+                        ]}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>.
+
+-page("/petty-cash").
+petty_cash() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_petty_cash_data(maps:get(<<"id">>, M)),
+            <Shell
+                title="Petty Cash Management"
+                subtitle="Revolving petty cash fund, vouchers, disbursements & liquidations"
+                activePath="/petty-cash"
+                member={maps:get(<<"actor">>, Data)}
+                badges={coop_auth:member_badges(maps:get(<<"id">>, M))}
+            >
+                <PettyCashPortal initial={Data} />
+            </Shell>
+    end.

@@ -1,0 +1,169 @@
+-module(coop_format).
+
+%% Number & date formatting helpers matching BayaniCoop (en-US thousands separators,
+%% up to 3 decimals with trailing zeros stripped, e.g. 1234.5 -> <<"1,234.5">>, 1200 -> <<"1,200">>).
+
+fmt(N0) ->
+    N = to_num(N0),
+    Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+    Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+    Parts = binary:split(Raw, <<".">>),
+    IntStr = hd(Parts),
+    Frac0 = case Parts of [_, F] -> F; _ -> <<>> end,
+    Frac = trim_trailing_zeros(Frac0),
+    Grouped = insert_commas(IntStr),
+    case Frac of
+        <<>> -> <<Neg/binary, Grouped/binary>>;
+        _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+    end.
+
+trim_trailing_zeros(<<"000">>) -> <<>>;
+trim_trailing_zeros(<<A, $0, $0>>) -> <<A>>;
+trim_trailing_zeros(<<A, B, $0>>) -> <<A, B>>;
+trim_trailing_zeros(F) -> F.
+
+insert_commas(IntBin) ->
+    Digits = binary_to_list(IntBin),
+    Rev = lists:reverse(Digits),
+    Grouped = group3(Rev, 0, []),
+    list_to_binary(Grouped).
+
+group3([], _Cnt, Acc) ->
+    Acc;
+group3([D | Rest], 3, Acc) ->
+    group3(Rest, 1, [D, $, | Acc]);
+group3([D | Rest], Cnt, Acc) ->
+    group3(Rest, Cnt + 1, [D | Acc]).
+
+round2(N0) ->
+    N = to_num(N0),
+    R = round(N * 100.0) / 100.0,
+    T = trunc(R),
+    case R == T of
+        true -> T;
+        false -> R
+    end.
+
+norm_num(F) when is_float(F) ->
+    T = trunc(F),
+    case F == T of
+        true -> T;
+        false -> F
+    end;
+norm_num(I) when is_integer(I) -> I;
+norm_num(Other) -> to_num(Other).
+
+to_num(N) when is_integer(N) -> N;
+to_num(F) when is_float(F) -> F;
+to_num(true) -> 1;
+to_num(false) -> 0;
+to_num(undefined) -> 0;
+to_num(null) -> 0;
+to_num(nil) -> 0;
+to_num(B) when is_binary(B) ->
+    S = string:trim(B),
+    case S of
+        <<>> -> 0;
+        _ ->
+            case string:to_float(S) of
+                {F, <<>>} -> norm_num(F);
+                _ ->
+                    case string:to_integer(S) of
+                        {I, <<>>} -> I;
+                        _ -> 0
+                    end
+            end
+    end;
+to_num(L) when is_list(L) ->
+    to_num(unicode:characters_to_binary(L));
+to_num(_) ->
+    0.
+
+to_int(V) ->
+    round(to_num(V)).
+
+to_float(V) ->
+    to_num(V) + 0.0.
+
+to_bin(undefined) -> <<>>;
+to_bin(null) -> <<>>;
+to_bin(nil) -> <<>>;
+to_bin(B) when is_binary(B) -> B;
+to_bin(I) when is_integer(I) -> integer_to_binary(I);
+to_bin(F) when is_float(F) ->
+    case norm_num(F) of
+        I when is_integer(I) -> integer_to_binary(I);
+        F2 -> float_to_binary(F2, [short])
+    end;
+to_bin(true) -> <<"true">>;
+to_bin(false) -> <<"false">>;
+to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
+to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).
+
+trim_bin(V) ->
+    string:trim(to_bin(V)).
+
+pad_left(N, Width) ->
+    S = to_bin(N),
+    Pad = max(0, Width - byte_size(S)),
+    <<(binary:copy(<<"0">>, Pad))/binary, S/binary>>.
+
+now_iso() ->
+    Ms = erlang:system_time(millisecond),
+    Sec = Ms div 1000,
+    RemMs = Ms rem 1000,
+    {{Y, Mo, D}, {H, Mi, S}} = calendar:system_time_to_universal_time(Sec, second),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0BT~2..0B:~2..0B:~2..0B.~3..0BZ", [Y, Mo, D, H, Mi, S, RemMs])).
+
+today_str() ->
+    {{Y, Mo, D}, _} = calendar:universal_time(),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, Mo, D])).
+
+add_months(StartDateBin, Months) ->
+    {Y, M, D} = parse_ymd(StartDateBin),
+    TotalM = (M - 1) + Months,
+    NY = Y + (TotalM div 12),
+    NM = (TotalM rem 12) + 1,
+    MaxD = calendar:last_day_of_the_month(NY, NM),
+    ND = min(D, MaxD),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [NY, NM, ND])).
+
+parse_ymd(Bin) when is_binary(Bin), byte_size(Bin) >= 10 ->
+    try
+        Y = binary_to_integer(binary:part(Bin, 0, 4)),
+        M = binary_to_integer(binary:part(Bin, 5, 2)),
+        D = binary_to_integer(binary:part(Bin, 8, 2)),
+        {Y, M, D}
+    catch
+        _:_ ->
+            {Date, _} = calendar:universal_time(),
+            Date
+    end;
+parse_ymd(_) ->
+    {Date, _} = calendar:universal_time(),
+    Date.
+
+date10(Bin) when is_binary(Bin), byte_size(Bin) >= 10 ->
+    binary:part(Bin, 0, 10);
+date10(Other) ->
+    to_bin(Other).
+
+datetime16(Bin) when is_binary(Bin), byte_size(Bin) >= 16 ->
+    binary:replace(binary:part(Bin, 0, 16), <<"T">>, <<" ">>, [global]);
+datetime16(Other) ->
+    to_bin(Other).
+
+csv_number(N) ->
+    case norm_num(N) of
+        I when is_integer(I) -> integer_to_binary(I);
+        F when is_float(F) -> float_to_binary(F, [short])
+    end.
+
+truthy(false) -> false;
+truthy(undefined) -> false;
+truthy(null) -> false;
+truthy(nil) -> false;
+truthy(<<>>) -> false;
+truthy(0) -> false;
+truthy(0.0) -> false;
+truthy(_) -> true.

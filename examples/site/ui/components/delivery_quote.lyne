@@ -1,0 +1,25 @@
+-module(site_delivery_quote).
+
+-rpc.
+quote_delivery(Items) when is_integer(Items), Items >= 5 -> <<"Free delivery in 2 days">>;
+quote_delivery(Items) when is_integer(Items) -> <<"Delivery in 2 days for $4">>.
+
+%% Asks the server with `quote_delivery/1` and shows the answer: the `if` follows the state in the browser.
+-component.
+delivery_quote(_Props) ->
+    Items = state(1),
+    Answer = state(<<>>),
+    if
+        Answer =/= <<>> ->
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{Answer}</strong>
+                {<<" ">>}<button type="button" class="btn btn-sm" onClick={fun() -> Answer := <<>> end}>Change</button>
+            </div>;
+        true ->
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>Delivery:</strong> {Items} items
+                {<<" ">>}<button type="button" class="btn btn-sm" disabled={Items =< 1} onClick={fun() -> Items := Items - 1 end}>Less</button>
+                {<<" ">>}<button type="button" class="btn btn-sm" onClick={fun() -> Items := Items + 1 end}>More</button>
+                {<<" ">>}<button type="button" class="btn btn-sm btn-primary" onClick={fun() -> Answer := quote_delivery(Items) end}>Ask the shop</button>
+            </div>
+    end.

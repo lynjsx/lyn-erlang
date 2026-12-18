@@ -1,0 +1,27 @@
+{
+  "name": "lyn-erlang",
+  "displayName": "Lyn Erlang (.lyne)",
+  "description": "Syntax highlighting and Language Server Protocol support for Lyn Erlang (.lyne) files.",
+  "version": "0.1.0",
+  "publisher": "lynjsx",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "lyne",
+        "aliases": ["Lyn Erlang", "lyne"],
+        "extensions": [".lyne"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lyne",
+        "scopeName": "source.lyne",
+        "path": "./syntaxes/lyne.tmLanguage.json"
+      }
+    ]
+  }
+}

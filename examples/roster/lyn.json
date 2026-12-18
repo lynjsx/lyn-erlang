@@ -1,0 +1,10 @@
+{
+  "name": "roster",
+  "sources": ["ui"],
+  "pages": "ui/pages",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "database": "data/roster.sqlite",
+  "bootstrap": "bootstrap.erl"
+}

@@ -1,0 +1,24 @@
+-module(forum_layout).
+
+-layout.
+layout(LayoutProps) ->
+    Children = maps:get(<<"children">>, LayoutProps, undefined),
+    lyn_page:head(<<"<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">">>),
+    lyn_page:head(<<"<link rel=\"stylesheet\" href=\"/style.css\">">>),
+    lyn_page:head(<<"<link rel=\"alternate\" type=\"application/rss+xml\" title=\"Agora: latest threads\" href=\"/feed.xml\">">>),
+    lyn_page:head(<<"<meta name=\"color-scheme\" content=\"light dark\">">>),
+    case lyn_page:title() of
+        undefined -> lyn_page:title(<<"Agora">>);
+        _ -> ok
+    end,
+    forum_store:ensure_context(),
+    Viewer = forum_store:viewer_summary(),
+    <>
+        <a class="skip-link" href="#main">Skip to content</a>
+        {forum_header:site_header(#{<<"viewer">> => Viewer})}
+        <main id="main" class="page">{Children}</main>
+        <footer class="site-footer">
+            <span>Agora{forum_format:sep()}a forum built with <a href="https://github.com/lyn-framework/lyn">Lyn</a></span>
+            <span><a href="/feed.xml">RSS</a>{forum_format:sep()}<a href="/api/v1/threads">JSON API</a>{forum_format:sep()}<a href="/t/1">How this forum works</a></span>
+        </footer>
+    </>.

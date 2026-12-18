@@ -1,0 +1,9 @@
+-module(site_not_found).
+-not_found.
+
+not_found() ->
+    lyn_page:title(<<"Not found">>),
+    <section>
+        <h1>Nothing here</h1>
+        <p>There is no page at {lyn_page:path()}. <a href="/">Go home</a></p>
+    </section>.

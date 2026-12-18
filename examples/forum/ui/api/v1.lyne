@@ -1,0 +1,165 @@
+-module(forum_api_v1).
+
+-route({get, "/api/v1/threads"}).
+api_threads(_Params, _Req) ->
+    Viewer = forum_store:current_user(),
+    Sort = lyn_page:query_param(<<"sort">>, <<"hot">>),
+    Category = lyn_page:query_param(<<"category">>, <<>>),
+    Tag = lyn_page:query_param(<<"tag">>, <<>>),
+    Page = max(1, forum_format:to_int(lyn_page:query_param(<<"page">>, <<"1">>), 1)),
+    PerPage = max(1, min(100, forum_format:to_int(lyn_page:query_param(<<"perPage">>, <<"20">>), 20))),
+    CatIds = case Category of
+        <<>> -> [];
+        _ ->
+            Tree = forum_store:category_tree(Viewer),
+            Found = lists:flatmap(
+                fun(C) ->
+                    case maps:get(<<"slug">>, C) =:= Category of
+                        true ->
+                            [maps:get(<<"id">>, C) | [maps:get(<<"id">>, Ch) || Ch <- maps:get(<<"children">>, C)]];
+                        false ->
+                            [maps:get(<<"id">>, Ch) || Ch <- maps:get(<<"children">>, C), maps:get(<<"slug">>, Ch) =:= Category]
+                    end
+                end,
+                Tree
+            ),
+            case Found of
+                [] -> lyn_rpc_error:not_found(<<"Unknown category">>);
+                _ -> Found
+            end
+    end,
+    Feed = forum_store:thread_feed(Viewer, #{
+        <<"sort">> => Sort,
+        <<"categoryIds">> => CatIds,
+        <<"tag">> => Tag,
+        <<"page">> => Page,
+        <<"perPage">> => PerPage
+    }),
+    Threads = [
+        begin
+            T1 = maps:without([<<"unread">>, <<"lastRead">>], T),
+            T1#{<<"url">> => <<"/t/", (integer_to_binary(maps:get(<<"id">>, T)))/binary>>}
+        end
+        || T <- maps:get(<<"threads">>, Feed)
+    ],
+    #{
+        <<"threads">> => Threads,
+        <<"page">> => Page,
+        <<"pages">> => maps:get(<<"pages">>, Feed),
+        <<"total">> => maps:get(<<"total">>, Feed)
+    }.
+
+-route({get, "/api/v1/threads/:id"}).
+api_thread(Params, _Req) ->
+    Viewer = forum_store:current_user(),
+    RawId = maps:get(<<"id">>, Params, <<>>),
+    Tid = case forum_store:resolve_thread_id(RawId) of
+        undefined -> lyn_rpc_error:not_found(<<"Thread not found">>);
+        Id -> Id
+    end,
+    Thread = case forum_store:thread_view(Tid, Viewer) of
+        undefined -> lyn_rpc_error:not_found(<<"Thread not found">>);
+        T -> T
+    end,
+    Page = max(1, forum_format:to_int(lyn_page:query_param(<<"page">>, <<"1">>), 1)),
+    Posts0 = forum_store:thread_posts(Thread, Page, Viewer),
+    Posts = [
+        #{
+            <<"id">> => maps:get(<<"id">>, P),
+            <<"number">> => maps:get(<<"number">>, P),
+            <<"author">> => #{
+                <<"username">> => maps:get(<<"username">>, maps:get(<<"author">>, P)),
+                <<"name">> => maps:get(<<"name">>, maps:get(<<"author">>, P)),
+                <<"reputation">> => maps:get(<<"reputation">>, maps:get(<<"author">>, P))
+            },
+            <<"html">> => maps:get(<<"html">>, P),
+            <<"score">> => maps:get(<<"score">>, P),
+            <<"reactions">> => [#{<<"emoji">> => maps:get(<<"emoji">>, R), <<"count">> => maps:get(<<"n">>, R)} || R <- maps:get(<<"reactions">>, P)],
+            <<"isSolution">> => maps:get(<<"isSolution">>, P),
+            <<"createdAt">> => forum_format:utc_iso(maps:get(<<"createdAt">>, P)),
+            <<"editedAt">> => case maps:get(<<"editedAt">>, P) of undefined -> undefined; Et -> forum_format:utc_iso(Et) end,
+            <<"replyTo">> => case maps:get(<<"replyTo">>, P) of undefined -> undefined; Rt -> maps:get(<<"id">>, Rt) end
+        }
+        || P <- Posts0, (not maps:get(<<"deleted">>, P)), maps:get(<<"hiddenReason">>, P) =:= undefined
+    ],
+    #{
+        <<"thread">> => maps:without([<<"subscription">>, <<"lastRead">>, <<"canModerate">>, <<"isAuthor">>, <<"authorId">>], Thread),
+        <<"posts">> => Posts,
+        <<"page">> => Page
+    }.
+
+-route({get, "/api/v1/search"}).
+api_search(_Params, _Req) ->
+    Q = lyn_page:query_param(<<"q">>, <<>>),
+    Sort = lyn_page:query_param(<<"sort">>, <<"relevance">>),
+    Page = max(1, forum_format:to_int(lyn_page:query_param(<<"page">>, <<"1">>), 1)),
+    Res = forum_store:search_forum(Q, forum_store:visible_category_ids(forum_store:current_user()), Sort, Page, 15, <<>>, <<>>, <<>>),
+    #{
+        <<"query">> => Q,
+        <<"total">> => maps:get(<<"total">>, Res),
+        <<"tookMs">> => maps:get(<<"tookMs">>, Res),
+        <<"results">> => [#{
+            <<"postId">> => maps:get(<<"postId">>, R),
+            <<"threadId">> => maps:get(<<"threadId">>, R),
+            <<"title">> => maps:get(<<"titlePlain">>, R),
+            <<"snippet">> => maps:get(<<"snippetPlain">>, R),
+            <<"url">> => <<"/p/", (integer_to_binary(maps:get(<<"postId">>, R)))/binary>>,
+            <<"score">> => maps:get(<<"score">>, R),
+            <<"isSolution">> => maps:get(<<"isSolution">>, R)
+        } || R <- maps:get(<<"results">>, Res)]
+    }.
+
+-route({get, "/api/v1/users/:username"}).
+api_user(Params, _Req) ->
+    Username = maps:get(<<"username">>, Params, <<>>),
+    U = case forum_store:user_by_name(Username) of
+        undefined -> lyn_rpc_error:not_found(<<"User not found">>);
+        Row -> Row
+    end,
+    PU = forum_store:public_user(U),
+    Badges = [maps:get(<<"name">>, B) || B <- forum_store:user_badges(maps:get(<<"id">>, U))],
+    PU#{<<"badges">> => Badges}.
+
+-route({get, "/api/v1/categories"}).
+api_categories(_Params, _Req) ->
+    forum_store:category_tree(forum_store:current_user()).
+
+-route({get, "/api/v1/leaderboard"}).
+api_leaderboard(_Params, _Req) ->
+    P0 = lyn_page:query_param(<<"period">>, <<"week">>),
+    Period = case lists:member(P0, [<<"week">>, <<"month">>, <<"all">>]) of true -> P0; false -> <<"week">> end,
+    forum_store:leaderboard(Period, 25).
+
+-route({get, "/feed.xml"}).
+rss_feed(_Params, Req) ->
+    Tag = lyn_page:query_param(<<"tag">>, <<>>),
+    Feed = forum_store:thread_feed(undefined, #{<<"sort">> => <<"new">>, <<"tag">> => Tag, <<"perPage">> => 30, <<"pinFirst">> => false}),
+    Host = case lyn_request:header(Req, <<"host">>, <<>>) of
+        <<>> -> <<"127.0.0.1:8080">>;
+        H -> H
+    end,
+    Base = <<"http://", Host/binary>>,
+    Items = iolist_to_binary([
+        begin
+            Tid = integer_to_binary(maps:get(<<"id">>, T)),
+            Link = <<Base/binary, "/t/", Tid/binary>>,
+            <<"<item><title>", (lyn_html:escape(maps:get(<<"title">>, T)))/binary,
+              "</title><link>", Link/binary,
+              "</link><guid isPermaLink=\"true\">", Link/binary,
+              "</guid><description>", (lyn_html:escape(forum_markdown:excerpt(maps:get(<<"excerpt">>, T), 300)))/binary,
+              "</description><category>", (lyn_html:escape(maps:get(<<"name">>, maps:get(<<"category">>, T))))/binary,
+              "</category><dc:creator>", (lyn_html:escape(maps:get(<<"name">>, maps:get(<<"author">>, T))))/binary,
+              "</dc:creator><pubDate>", (forum_format:utc_rss(maps:get(<<"createdAt">>, T)))/binary,
+              "</pubDate></item>">>
+        end
+        || T <- maps:get(<<"threads">>, Feed)
+    ]),
+    TagSuffix = case Tag of <<>> -> <<>>; _ -> <<" #", (lyn_html:escape(Tag))/binary>> end,
+    Xml = <<"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<rss version=\"2.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel>",
+            "<title>Agora", TagSuffix/binary, "</title><link>", Base/binary, "/</link>",
+            "<description>Newest threads on Agora</description>", Items/binary, "</channel></rss>">>,
+    lyn_response:new(Xml, 200, #{
+        <<"content-type">> => <<"application/rss+xml; charset=utf-8">>,
+        <<"cache-control">> => <<"public, max-age=300">>
+    }).

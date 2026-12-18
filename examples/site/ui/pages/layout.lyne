@@ -1,0 +1,20 @@
+-module(site_layout).
+-layout.
+
+layout(Props) ->
+    Children = maps:get(<<"children">>, Props, undefined),
+    lyn_page:title(<<"Tea shop">>),
+    lyn_page:head(<<"<link rel=\"stylesheet\" href=\"/site.css\">">>),
+    Dark = state(false),
+    Cart = context(<<"cart">>, #{}),
+    <div class={case Dark of true -> <<"site dark">>; false -> <<"site">> end}>
+        <nav>
+            <a href="/">Home</a>
+            <a href="/products">Products</a>
+            <a href="/about">About</a>
+            <span class="spacer"></span>
+            <span class="cart">Cart: {lists:sum(maps:values(Cart))}</span>
+            <button onClick={fun() -> Dark := not Dark end}>{case Dark of true -> <<"Light">>; false -> <<"Dark">> end}</button>
+        </nav>
+        <main>{Children}</main>
+    </div>.

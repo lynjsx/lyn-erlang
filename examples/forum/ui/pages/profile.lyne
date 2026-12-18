@@ -1,0 +1,193 @@
+-module(forum_profile).
+
+-page("/u/:handle").
+profile(ReqParams) ->
+    Viewer = forum_store:current_user(),
+    Handle = forum_format:to_bin(maps:get(<<"handle">>, ReqParams, <<>>)),
+    Tab0 = forum_format:to_bin(maps:get(<<"tab">>, ReqParams, <<"activity">>)),
+    Tab = case lists:member(Tab0, [<<"activity">>, <<"threads">>, <<"top">>, <<"badges">>, <<"reputation">>]) of
+        true -> Tab0;
+        false -> <<"activity">>
+    end,
+    case forum_store:user_by_name(Handle) of
+        undefined ->
+            forum_not_found:not_found_body();
+        Row ->
+            U = forum_store:public_user(Row),
+            Uid = maps:get(<<"id">>, U),
+            IsMe = Viewer =/= undefined andalso maps:get(<<"id">>, Viewer) =:= Uid,
+            Badges = forum_store:user_badges(Uid),
+            Series = forum_store:reputation_series(Uid, 60),
+            Name = maps:get(<<"name">>, U),
+            Username = maps:get(<<"username">>, U),
+            lyn_page:title(forum_format:page_title(<<Name/binary, " (@", Username/binary, ")">>)),
+            Tabs = [
+                {<<"activity">>, <<"Activity">>},
+                {<<"threads">>, <<"Threads">>},
+                {<<"top">>, <<"Top posts">>},
+                {<<"badges">>, <<"Badges (", (integer_to_binary(length(Badges)))/binary, ")">>},
+                {<<"reputation">>, <<"Reputation">>}
+            ],
+            Base = <<"/u/", (string:lowercase(Username))/binary>>,
+            Loc = maps:get(<<"location">>, U, <<>>),
+            Bio = maps:get(<<"bio">>, U, <<>>),
+            Now = forum_format:now_ts(),
+            TabContent = case Tab of
+                <<"threads">> ->
+                    TFeed = forum_store:thread_feed(Viewer, #{<<"authorId">> => Uid, <<"sort">> => <<"new">>, <<"pinFirst">> => false, <<"perPage">> => 30}),
+                    forum_thread:thread_list(#{<<"threads">> => maps:get(<<"threads">>, TFeed), <<"empty">> => <<"No threads yet.">>});
+                <<"badges">> ->
+                    badge_list(Badges);
+                <<"reputation">> ->
+                    rep_history(forum_store:reputation_history(Uid, 40));
+                _ ->
+                    PostSort = case Tab of <<"top">> -> <<"top">>; _ -> <<"new">> end,
+                    post_list(forum_store:user_posts(Uid, Viewer, PostSort, 25))
+            end,
+            <div class="content-wide profile">
+                <header class="profile-head" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, U, 200)))/binary>>}>
+                    {forum_ui:avatar(#{<<"name">> => Name, <<"hue">> => maps:get(<<"hue">>, U), <<"size">> => <<"xl">>})}
+                    <div class="profile-id">
+                        <h1>{Name} {forum_ui:role_badge(#{<<"role">> => maps:get(<<"role">>, U)})}</h1>
+                        <div class="muted">
+                            @{Username}{case Loc of <<>> -> <<>>; _ -> <<(forum_format:sep())/binary, Loc/binary>> end}{forum_format:sep()}joined {forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, U)})}{forum_format:sep()}seen {forum_ui:when_time(#{<<"ts">> => maps:get(<<"lastSeenAt">>, U)})}
+                        </div>
+                        {case Bio of <<>> -> undefined; _ -> <p class="profile-bio">{Bio}</p> end}
+                        <div class="profile-tags">
+                            {forum_ui:trust_badge(#{<<"trust">> => maps:get(<<"trust">>, U)})}
+                            {case maps:get(<<"suspendedUntil">>, U, 0) > Now of true -> <span class="suspended-tag">suspended</span>; false -> undefined end}
+                        </div>
+                    </div>
+                    <div class="profile-actions">
+                        {case IsMe of true -> <a class="btn" href="/settings">Edit profile</a>; false -> undefined end}
+                        {case (not IsMe) andalso Viewer =/= undefined of true -> <a class="btn btn-primary" href={<<"/messages/new?to=", Username/binary>>}>✉ Message</a>; false -> undefined end}
+                        {case forum_store:is_staff(Viewer) andalso (not IsMe) of true -> <a class="btn" href={<<"/mod?tab=users&q=", Username/binary>>}>Moderate</a>; false -> undefined end}
+                    </div>
+                </header>
+
+                <div class="stat-row">
+                    {forum_ui:stat(#{<<"label">> => <<"reputation">>, <<"value">> => forum_format:short_num(maps:get(<<"reputation">>, U))})}
+                    {forum_ui:stat(#{<<"label">> => <<"posts">>, <<"value">> => forum_format:short_num(maps:get(<<"postCount">>, U))})}
+                    {forum_ui:stat(#{<<"label">> => <<"threads">>, <<"value">> => forum_format:short_num(maps:get(<<"threadCount">>, U))})}
+                    {forum_ui:stat(#{<<"label">> => <<"solutions">>, <<"value">> => forum_format:short_num(maps:get(<<"solutionCount">>, U))})}
+                    {forum_ui:stat(#{<<"label">> => <<"badges">>, <<"value">> => integer_to_binary(length(Badges))})}
+                </div>
+
+                <div class="profile-grid">
+                    <div>
+                        <nav class="tabs" aria-label="Profile sections">
+                            {[
+                                <a class={case Tab =:= K of true -> <<"tab on">>; false -> <<"tab">> end} href={<<Base/binary, "?tab=", K/binary>>}>{L}</a>
+                                || {K, L} <- Tabs
+                            ]}
+                        </nav>
+                        {TabContent}
+                    </div>
+                    <aside class="sidebar">
+                        <section class="side-card">
+                            <h2>Reputation, last 60 days</h2>
+                            {forum_ui:sparkline(#{<<"values">> => Series, <<"width">> => 320, <<"height">> => 90, <<"label">> => <<"reputation">>})}
+                        </section>
+                        <section class="side-card">
+                            <h2>When they post <span class="muted">(UTC)</span></h2>
+                            {forum_ui:activity_grid(#{<<"grid">> => forum_store:posting_grid(Uid)})}
+                        </section>
+                        <section class="side-card">
+                            <h2>Top tags</h2>
+                            <ul class="top-tags">
+                                {[
+                                    <li>
+                                        <a class="tag" href={<<"/tag/", (maps:get(<<"name">>, T))/binary>>}>#{maps:get(<<"name">>, T)}</a>
+                                        {<<" ">>}<span class="muted">{maps:get(<<"score">>, T)} score{forum_format:sep()}{maps:get(<<"posts">>, T)} posts</span>
+                                    </li>
+                                    || T <- forum_store:user_top_tags(Uid, 8)
+                                ]}
+                            </ul>
+                        </section>
+                    </aside>
+                </div>
+            </div>
+    end.
+
+-component.
+post_list(Posts) ->
+    case Posts of
+        [] ->
+            forum_ui:empty_state(#{<<"title">> => <<"No posts yet">>});
+        _ ->
+            <ol class="post-list">
+                {[
+                    begin
+                        Score = maps:get(<<"score">>, P, 0),
+                        Num = maps:get(<<"number">>, P, 1),
+                        <li class="post-list-item">
+                            <div class={case Score > 0 of true -> <<"mini-score pos">>; false -> <<"mini-score">> end}>{Score}</div>
+                            <div>
+                                <a class="post-list-title" href={<<"/p/", (integer_to_binary(maps:get(<<"id">>, P)))/binary>>}>
+                                    {maps:get(<<"title">>, P)}{case Num > 1 of true -> <<(forum_format:sep())/binary, "#", (integer_to_binary(Num))/binary>>; false -> <<>> end}
+                                </a>
+                                {case maps:get(<<"isSolution">>, P, false) of true -> <span class="solved-badge">✓ accepted</span>; false -> undefined end}
+                                <p class="muted">{maps:get(<<"excerpt">>, P)}</p>
+                                <div class="thread-meta">
+                                    {forum_ui:category_chip(#{<<"category">> => maps:get(<<"category">>, P)})}{<<" ">>}
+                                    {forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, P)})}
+                                </div>
+                            </div>
+                        </li>
+                    end
+                    || P <- Posts
+                ]}
+            </ol>
+    end.
+
+-component.
+badge_list(Badges) ->
+    <div class="badge-grid">
+        {[
+            <div class={<<"badge-card tier-", (maps:get(<<"tier">>, B, <<"bronze">>))/binary>>}>
+                <span class="badge-icon" aria-hidden="true">{maps:get(<<"icon">>, B)}</span>
+                <div>
+                    <strong>{maps:get(<<"name">>, B)}</strong>
+                    <div class="muted small">{maps:get(<<"description">>, B)}</div>
+                    <div class="muted small">earned {forum_ui:when_time(#{<<"ts">> => maps:get(<<"awardedAt">>, B)})}</div>
+                </div>
+            </div>
+            || B <- Badges
+        ]}
+    </div>.
+
+-component.
+rep_history(Events) ->
+    <table class="table rep-table">
+        <thead><tr><th class="num">Change</th><th>Why</th><th>Where</th><th>When</th></tr></thead>
+        <tbody>
+            {[
+                begin
+                    D = maps:get(<<"delta">>, E, 0),
+                    Reason = maps:get(<<"reason">>, E, <<>>),
+                    Cls = case D > 0 of
+                        true -> <<"num pos">>;
+                        false -> case D < 0 of true -> <<"num neg">>; false -> <<"num muted">> end
+                    end,
+                    Cap = case D =:= 0 andalso binary:match(Reason, <<"upvote">>) =:= {0, 6} of
+                        true -> <<" (daily cap)">>;
+                        false -> <<>>
+                    end,
+                    Sign = case D > 0 of true -> <<"+">>; false -> <<>> end,
+                    PostId = maps:get(<<"postId">>, E, undefined),
+                    <tr>
+                        <td class={Cls}>{Sign}{D}{Cap}</td>
+                        <td>{Reason}</td>
+                        <td>
+                            {case PostId of
+                                undefined -> <<"—">>;
+                                _ -> <a href={<<"/p/", (integer_to_binary(PostId))/binary>>}>{maps:get(<<"title">>, E, <<"post">>)}</a>
+                            end}
+                        </td>
+                        <td>{forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, E)})}</td>
+                    </tr>
+                end
+                || E <- Events
+            ]}
+        </tbody>
+    </table>.

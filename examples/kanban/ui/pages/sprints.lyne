@@ -1,0 +1,429 @@
+-module(kanban_sprints).
+-page("/sprints").
+
+sprints(Props) ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    UserRole = case User of
+        undefined -> <<>>;
+        _ -> string:lowercase(lyn:to_bin(maps:get(<<"role">>, User, <<>>)))
+    end,
+    IsLead = UserRole =:= <<"admin">> orelse UserRole =:= <<"lead">>,
+
+    ProjectParam = lyn:to_bin(maps:get(<<"project">>, Props, <<"SFL">>)),
+    Data = state(kanban_actions:load_sprints_overview(ProjectParam)),
+    Toast = context(<<"toast">>, <<>>),
+
+    Proj = maps:get(<<"project">>, Data, #{}),
+    ProjId = maps:get(<<"id">>, Proj, 1),
+    ProjCode = maps:get(<<"code">>, Proj, <<"SFL">>),
+    ActiveSprintId = maps:get(<<"activeSprintId">>, Data, 0),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+    CloseX = unicode:characters_to_binary([215]),
+
+    lyn_page:title(<<"Sprints & Backlog", DotSep/binary, ProjCode/binary, " — SprintFlow">>),
+
+    BalLoading = state(false),
+    BalJobId = state(0),
+    BalErr = state(<<>>),
+
+    %% Drag-and-drop tasks between Sprints & Backlog
+    DragTaskId = state(0),
+    DropSprintId = state(-1),
+
+    %% Plan New Sprint modal
+    ModalOpen = state(false),
+    ModalZ = state(lyn_ui:z_index(<<"modal">>)),
+    SName = state(<<>>),
+    SGoal = state(<<>>),
+    SStart = state(bootstrap:date_offset(0)),
+    SEnd = state(bootstrap:date_offset(14)),
+    SErr = state(<<>>),
+
+    MoveToSprint = fun(TaskId, TargetSprintId) ->
+        DragTaskId := 0,
+        DropSprintId := -1,
+        case TaskId > 0 of
+            false -> ok;
+            true ->
+                Res = kanban_actions:assign_task_sprint(TaskId, TargetSprintId),
+                case maps:get(<<"ok">>, Res, false) of
+                    true ->
+                        Data := maps:get(<<"overview">>, Res, Data),
+                        Toast := case TargetSprintId > 0 of
+                            true -> <<"Task moved to sprint.">>;
+                            false -> <<"Task returned to backlog.">>
+                        end;
+                    false ->
+                        Toast := maps:get(<<"error">>, Res, <<"Could not move task.">>)
+                end
+        end
+    end,
+
+    ChangeSprintStatus = fun(SprintId, Status) ->
+        Res = kanban_actions:transition_sprint(SprintId, Status),
+        case maps:get(<<"ok">>, Res, false) of
+            true ->
+                Data := maps:get(<<"overview">>, Res, Data),
+                Rolled = maps:get(<<"rolledOver">>, Res, 0),
+                Toast := case Rolled > 0 of
+                    true -> <<"Sprint completed — ", (integer_to_binary(Rolled))/binary, " unfinished task(s) rolled over.">>;
+                    false -> <<"Sprint marked ", Status/binary, ".">>
+                end;
+            false ->
+                Toast := maps:get(<<"error">>, Res, <<"Transition failed.">>)
+        end
+    end,
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <div class="row-gap">
+                    <span class="proj-key-badge" style={#{<<"background">> => maps:get(<<"color">>, Proj, <<"#6366f1">>)}}>{ProjCode}</span>
+                    <h1>Sprints & Backlog</h1>
+                </div>
+                <p class="muted">Drag tasks between sprints and backlog, start/complete cycles, or auto-balance capacity</p>
+            </div>
+
+            <div class="head-actions">
+                {[
+                    <a
+                        key={maps:get(<<"id">>, P)}
+                        href={<<"/sprints?project=", (maps:get(<<"code">>, P))/binary>>}
+                        class={classes([<<"chip">>, {<<"active">>, maps:get(<<"code">>, P) =:= ProjCode}])}
+                    >
+                        {maps:get(<<"code">>, P)}
+                    </a>
+                    || P <- maps:get(<<"projects">>, Data, [])
+                ]}
+                {case IsLead of
+                    true ->
+                        <>
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                disabled={BalLoading}
+                                onClick={fun() ->
+                                    BalLoading := true,
+                                    BalErr := <<>>,
+                                    Toast := <<"Running durable Queue capacity auto-balancer...">>,
+                                    Res = kanban_actions:dispatch_auto_balance(ProjId),
+                                    BalLoading := false,
+                                    case maps:get(<<"ok">>, Res, false) of
+                                        true ->
+                                            BalJobId := maps:get(<<"jobId">>, Res, 0),
+                                            Data := maps:get(<<"overview">>, Res, Data),
+                                            Toast := <<"Auto-balance job completed!">>;
+                                        false ->
+                                            BalErr := maps:get(<<"error">>, Res, <<"Auto-balance failed.">>)
+                                    end
+                                end}
+                            >
+                                {case BalLoading of true -> <<"⚡ Balancing...">>; false -> <<"⚡ Auto-Balance Unassigned">> end}
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-primary"
+                                onClick={fun() ->
+                                    SName := <<>>,
+                                    SGoal := <<>>,
+                                    SErr := <<>>,
+                                    ModalZ := lyn_ui:z_index_next(<<"modal">>),
+                                    ModalOpen := true
+                                end}
+                            >
+                                + New Sprint
+                            </button>
+                        </>;
+                    false ->
+                        undefined
+                end}
+            </div>
+        </header>
+
+        {case BalJobId > 0 of
+            true ->
+                <div class="alert alert-ok row-between">
+                    <span>Auto-balance job <strong>#{BalJobId}</strong> finished!</span>
+                    <div class="row-gap">
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            onClick={fun() -> Data := kanban_actions:load_sprints_overview(ProjCode) end}
+                        >
+                            ↻ Refresh
+                        </button>
+                        <a href={<<"/jobs/", (integer_to_binary(BalJobId))/binary>>} class="btn btn-sm btn-primary">View Job Report →</a>
+                    </div>
+                </div>;
+            false ->
+                undefined
+        end}
+        {case BalErr =/= <<>> of
+            true -> <div class="alert alert-danger">{BalErr}</div>;
+            false -> undefined
+        end}
+
+        <div class="sprint-stack">
+            {[
+                begin
+                    Sid = maps:get(<<"id">>, S),
+                    SStatus = maps:get(<<"status">>, S, <<"planned">>),
+                    SPct = maps:get(<<"pct">>, S, 0),
+                    STasks = maps:get(<<"tasks">>, S, []),
+                    <section
+                        key={Sid}
+                        class={classes([<<"panel">>, {<<"drop-target">>, DropSprintId =:= Sid andalso DragTaskId > 0}])}
+                        onDragOver={fun(E) ->
+                            E.preventDefault(),
+                            case DropSprintId =/= Sid of
+                                true -> DropSprintId := Sid;
+                                false -> ok
+                            end
+                        end}
+                        onDrop={fun(E) ->
+                            E.preventDefault(),
+                            Tid = case DragTaskId > 0 of
+                                true -> DragTaskId;
+                                false ->
+                                    case E.dataTransfer =/= undefined of
+                                        true -> binary_to_integer(E.dataTransfer.getData(<<"text/plain">>));
+                                        false -> 0
+                                    end
+                            end,
+                            MoveToSprint(Tid, Sid)
+                        end}
+                    >
+                        <div class="row-between">
+                            <div>
+                                <div class="row-gap">
+                                    <h2>{maps:get(<<"name">>, S)}</h2>
+                                    <span class={classes([<<"pill">>, <<"pill-", SStatus/binary>>])}>{string:uppercase(SStatus)}</span>
+                                </div>
+                                <p class="small muted">{maps:get(<<"start_date">>, S)} → {maps:get(<<"end_date">>, S)}{DotSep}{maps:get(<<"goal">>, S)}</p>
+                            </div>
+                            <div class="row-gap">
+                                <span class="small"><strong>{maps:get(<<"done_pts">>, S, 0)}/{maps:get(<<"total_pts">>, S, 0)} pts</strong> ({SPct}%)</span>
+                                {case IsLead andalso SStatus =:= <<"planned">> of
+                                    true ->
+                                        <button type="button" class="btn btn-sm btn-primary" onClick={fun() -> ChangeSprintStatus(Sid, <<"active">>) end}>
+                                            Start Sprint
+                                        </button>;
+                                    false ->
+                                        undefined
+                                end}
+                                {case IsLead andalso SStatus =:= <<"active">> of
+                                    true ->
+                                        <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> ChangeSprintStatus(Sid, <<"completed">>) end}>
+                                            Complete Sprint
+                                        </button>;
+                                    false ->
+                                        undefined
+                                end}
+                            </div>
+                        </div>
+
+                        <div class="progress-track">
+                            <div class="progress-fill" style={#{<<"width">> => <<(integer_to_binary(SPct))/binary, "%">>}}></div>
+                        </div>
+
+                        <div class="sprint-rows">
+                            {case length(STasks) =:= 0 of
+                                true -> <div class="small muted">Drop tasks here to schedule into this sprint.</div>;
+                                false -> undefined
+                            end}
+                            {[
+                                begin
+                                    Tid = maps:get(<<"id">>, T),
+                                    Prio = maps:get(<<"priority">>, T, <<"medium">>),
+                                    <div
+                                        key={Tid}
+                                        draggable="true"
+                                        class={classes([<<"sprint-row">>, {<<"row-done">>, maps:get(<<"is_done">>, T, false)}])}
+                                        onDragStart={fun(E) ->
+                                            DragTaskId := Tid,
+                                            case E.dataTransfer =/= undefined of
+                                                true -> E.dataTransfer.setData(<<"text/plain">>, integer_to_binary(Tid));
+                                                false -> ok
+                                            end
+                                        end}
+                                        onDragEnd={fun() -> DragTaskId := 0, DropSprintId := -1 end}
+                                    >
+                                        <div class="row-gap">
+                                            <span class={classes([<<"prio-dot">>, <<"prio-", Prio/binary>>])}></span>
+                                            <span class="task-code">{maps:get(<<"code">>, T)}</span>
+                                            <span>{maps:get(<<"title">>, T)}</span>
+                                        </div>
+                                        <div class="row-gap">
+                                            <span class="pts-pill">{maps:get(<<"story_points">>, T, 0)}pt</span>
+                                            <span class="small muted">{maps:get(<<"assignee_name">>, T, <<"Unassigned">>)}</span>
+                                            <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> MoveToSprint(Tid, 0) end}>
+                                                → Backlog
+                                            </button>
+                                        </div>
+                                    </div>
+                                end
+                                || T <- STasks
+                            ]}
+                        </div>
+                    </section>
+                end
+                || S <- maps:get(<<"sprints">>, Data, [])
+            ]}
+
+            <section
+                class={classes([<<"panel">>, {<<"drop-target">>, DropSprintId =:= 0 andalso DragTaskId > 0}])}
+                onDragOver={fun(E) ->
+                    E.preventDefault(),
+                    case DropSprintId =/= 0 of true -> DropSprintId := 0; false -> ok end
+                end}
+                onDrop={fun(E) ->
+                    E.preventDefault(),
+                    Tid = case DragTaskId > 0 of
+                        true -> DragTaskId;
+                        false ->
+                            case E.dataTransfer =/= undefined of
+                                true -> binary_to_integer(E.dataTransfer.getData(<<"text/plain">>));
+                                false -> 0
+                            end
+                    end,
+                    MoveToSprint(Tid, 0)
+                end}
+            >
+                <div class="row-between">
+                    <h2>Product Backlog ({length(maps:get(<<"backlog">>, Data, []))})</h2>
+                    <span class="small muted">Drag into any sprint above or click + Active Sprint</span>
+                </div>
+                <div class="sprint-rows">
+                    {case length(maps:get(<<"backlog">>, Data, [])) =:= 0 of
+                        true -> <div class="small muted">Backlog is empty!</div>;
+                        false -> undefined
+                    end}
+                    {[
+                        begin
+                            Tid = maps:get(<<"id">>, T),
+                            Prio = maps:get(<<"priority">>, T, <<"medium">>),
+                            <div
+                                key={Tid}
+                                draggable="true"
+                                class="sprint-row"
+                                onDragStart={fun(E) ->
+                                    DragTaskId := Tid,
+                                    case E.dataTransfer =/= undefined of
+                                        true -> E.dataTransfer.setData(<<"text/plain">>, integer_to_binary(Tid));
+                                        false -> ok
+                                    end
+                                end}
+                                onDragEnd={fun() -> DragTaskId := 0, DropSprintId := -1 end}
+                            >
+                                <div class="row-gap">
+                                    <span class={classes([<<"prio-dot">>, <<"prio-", Prio/binary>>])}></span>
+                                    <span class="task-code">{maps:get(<<"code">>, T)}</span>
+                                    <span>{maps:get(<<"title">>, T)}</span>
+                                </div>
+                                <div class="row-gap">
+                                    <span class="pts-pill">{maps:get(<<"story_points">>, T, 0)}pt</span>
+                                    <span class="small muted">{maps:get(<<"assignee_name">>, T, <<"Unassigned">>)}</span>
+                                    {case ActiveSprintId > 0 of
+                                        true ->
+                                            <button type="button" class="btn btn-sm btn-primary" onClick={fun() -> MoveToSprint(Tid, ActiveSprintId) end}>
+                                                + Active Sprint
+                                            </button>;
+                                        false ->
+                                            undefined
+                                    end}
+                                </div>
+                            </div>
+                        end
+                        || T <- maps:get(<<"backlog">>, Data, [])
+                    ]}
+                </div>
+            </section>
+        </div>
+
+        {case ModalOpen of
+            true ->
+                <div
+                    class="modal-backdrop"
+                    style={#{<<"z-index">> => ModalZ}}
+                    onClick={fun() ->
+                        lyn_ui:z_index_release(<<"modal">>, ModalZ),
+                        ModalOpen := false
+                    end}
+                >
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={fun(E) -> E.stopPropagation() end}>
+                        <div class="modal-head">
+                            <h2>Plan New Sprint</h2>
+                            <button
+                                type="button"
+                                class="icon-btn"
+                                onClick={fun() ->
+                                    lyn_ui:z_index_release(<<"modal">>, ModalZ),
+                                    ModalOpen := false
+                                end}
+                            >
+                                {CloseX}
+                            </button>
+                        </div>
+                        <form
+                            class="stack"
+                            onSubmit={fun(E) ->
+                                E.preventDefault(),
+                                SErr := <<>>,
+                                Res = kanban_actions:create_sprint(ProjId, SName, SGoal, SStart, SEnd),
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        Data := maps:get(<<"overview">>, Res, Data),
+                                        Toast := (<<"Created sprint '", SName/binary, "'.">>),
+                                        lyn_ui:z_index_release(<<"modal">>, ModalZ),
+                                        ModalOpen := false;
+                                    false ->
+                                        SErr := maps:get(<<"error">>, Res, <<"Could not create sprint.">>)
+                                end
+                            end}
+                        >
+                            <label class="field">
+                                <span>Sprint Name</span>
+                                <input type="text" value={SName} onInput={fun(E) -> SName := E.target.value end} placeholder={<<"Sprint 16", DotSep/binary, "Mobile Push">>} required />
+                            </label>
+                            <label class="field">
+                                <span>Sprint Goal</span>
+                                <input type="text" value={SGoal} onInput={fun(E) -> SGoal := E.target.value end} placeholder="Ship key milestone..." />
+                            </label>
+                            <div class="form-grid-2">
+                                <label class="field">
+                                    <span>Start Date</span>
+                                    <input type="date" value={SStart} onInput={fun(E) -> SStart := E.target.value end} required />
+                                </label>
+                                <label class="field">
+                                    <span>End Date</span>
+                                    <input type="date" value={SEnd} onInput={fun(E) -> SEnd := E.target.value end} required />
+                                </label>
+                            </div>
+                            {case SErr =/= <<>> of
+                                true -> <div class="alert alert-danger">{SErr}</div>;
+                                false -> undefined
+                            end}
+                            <div class="row-between">
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost"
+                                    onClick={fun() ->
+                                        lyn_ui:z_index_release(<<"modal">>, ModalZ),
+                                        ModalOpen := false
+                                    end}
+                                >
+                                    Cancel
+                                </button>
+                                <button type="submit" class="btn btn-primary">Create Sprint</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>;
+            false ->
+                undefined
+        end}
+    </div>.

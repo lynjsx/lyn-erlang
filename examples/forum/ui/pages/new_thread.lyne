@@ -1,0 +1,43 @@
+-module(forum_new_thread).
+
+-page("/new").
+new_thread(ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fnew">>),
+            <div />;
+        User ->
+            lyn_page:title(forum_format:page_title(<<"New thread">>)),
+            Category0 = forum_format:to_int(maps:get(<<"category">>, ReqParams, 0), 0),
+            Categories = forum_store:postable_categories(User),
+            AllowedIds = [maps:get(<<"id">>, C) || C <- Categories, maps:get(<<"allowed">>, C, false) =:= true],
+            Initial = case lists:member(Category0, AllowedIds) of
+                true -> Category0;
+                false -> 0
+            end,
+            KnownTags = [maps:get(<<"name">>, T) || T <- forum_store:all_tags(User)],
+            <div class="content-narrow">
+                <div class="page-head"><h1>Start a new thread</h1></div>
+                {case forum_store:is_suspended(User) of
+                    true ->
+                        <div class="notice notice-danger">
+                            Your account is suspended until {forum_format:utc_month_day(maps:get(<<"suspended_until">>, User, 0), true)}: {maps:get(<<"suspend_reason">>, User, <<>>)}
+                        </div>;
+                    false ->
+                        forum_composer:new_thread_form(#{
+                            <<"categories">> => Categories,
+                            <<"initialCategory">> => Initial,
+                            <<"trust">> => maps:get(<<"trust_level">>, User, 0),
+                            <<"knownTags">> => KnownTags
+                        })
+                end}
+                <aside class="tips">
+                    <h2>Tips for a great question</h2>
+                    <ul>
+                        <li>Say what you are trying to do, what you tried, and what happened instead.</li>
+                        <li>Include the smallest code that shows the problem, in a fenced code block.</li>
+                        <li>Check the similar threads that appear under the title as you type.</li>
+                    </ul>
+                </aside>
+            </div>
+    end.

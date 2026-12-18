@@ -1,0 +1,71 @@
+-module(kanban_login).
+-page("/login").
+
+login() ->
+    lyn_page:title(<<"Sign In — SprintFlow">>),
+    Accounts = kanban_actions:demo_users(),
+    Email = state(<<"maya@sprintflow.io">>),
+    Password = state(<<"demo1234">>),
+    Error = state(<<>>),
+    Busy = state(false),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+
+    <div class="login-card">
+        <div class="brand" style="margin-bottom: 18px">
+            <span class="brand-mark">SF</span>
+            <div>
+                <div class="brand-name">SprintFlow</div>
+                <div class="brand-sub">Zero-JS Drag-and-Drop Kanban</div>
+            </div>
+        </div>
+
+        <form
+            class="stack"
+            onSubmit={fun(E) ->
+                E.preventDefault(),
+                Busy := true,
+                Error := <<>>,
+                Res = kanban_actions:sign_in_user(Email, Password),
+                Busy := false,
+                case maps:get(<<"ok">>, Res, false) of
+                    true -> location:assign(<<"/">>);
+                    false -> Error := maps:get(<<"error">>, Res, <<"Sign in failed.">>)
+                end
+            end}
+        >
+            <label class="field">
+                <span>Email</span>
+                <input type="email" value={Email} onInput={fun(E) -> Email := E.target.value end} required />
+            </label>
+            <label class="field">
+                <span>Password (demo1234)</span>
+                <input type="password" value={Password} onInput={fun(E) -> Password := E.target.value end} required />
+            </label>
+            {case Error =/= <<>> of
+                true -> <div class="alert alert-danger">{Error}</div>;
+                false -> undefined
+            end}
+            <button type="submit" class="btn btn-primary btn-block" disabled={Busy}>
+                {case Busy of true -> <<"Signing in...">>; false -> <<"Sign In">> end}
+            </button>
+        </form>
+
+        <div class="divider">Or instant demo persona</div>
+        <div class="demo-grid">
+            {[
+                <button
+                    key={maps:get(<<"id">>, U)}
+                    type="button"
+                    class="demo-btn"
+                    onClick={fun() ->
+                        _ = kanban_actions:switch_user(maps:get(<<"id">>, U)),
+                        location:assign(<<"/">>)
+                    end}
+                >
+                    <strong>{maps:get(<<"name">>, U)}</strong>
+                    <span class="small muted">{string:uppercase(maps:get(<<"role">>, U, <<>>))}{DotSep}{maps:get(<<"title">>, U, <<>>)}</span>
+                </button>
+                || U <- Accounts
+            ]}
+        </div>
+    </div>.

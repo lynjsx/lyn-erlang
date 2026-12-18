@@ -1,0 +1,331 @@
+-module(roster_staff).
+-page("/staff").
+
+staff(Props) ->
+    User = roster_actions:current_persona(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    IsManager = case User of
+        undefined -> false;
+        _ -> lists:member(maps:get(<<"role">>, User, <<>>), [<<"manager">>, <<"lead">>])
+    end,
+
+    DeptParam = maps:get(<<"dept">>, Props, <<"ALL">>),
+    QParam = maps:get(<<"q">>, Props, <<>>),
+
+    Dir = live(roster_actions:list_staff_directory()),
+    Toast = context(<<"toast">>, <<>>),
+
+    InitDept = case DeptParam of
+        <<>> -> <<"ALL">>;
+        D0 -> string:uppercase(D0)
+    end,
+    DeptFilter = state(InitDept),
+    Search = state(QParam),
+
+    Employees = maps:get(<<"employees">>, Dir, []),
+    Departments = maps:get(<<"departments">>, Dir, []),
+    DefaultDeptId = case Departments of
+        [FD | _] -> maps:get(<<"id">>, FD, 1);
+        [] -> 1
+    end,
+
+    lyn_page:title(<<"Staff & Departments (", (integer_to_binary(length(Employees)))/binary, ") — ShiftGrid">>),
+
+    Needle = string:lowercase(string:trim(Search)),
+    Filtered = lists:filter(
+        fun(E) ->
+            DeptOk = (DeptFilter =:= <<"ALL">>) orelse (maps:get(<<"dept_code">>, E, <<>>) =:= DeptFilter),
+            Hay = string:lowercase(<<(maps:get(<<"name">>, E, <<>>))/binary, " ", (maps:get(<<"title">>, E, <<>>))/binary, " ", (maps:get(<<"skills">>, E, <<>>))/binary>>),
+            SearchOk = (Needle =:= <<>>) orelse (string:find(Hay, Needle) =/= nomatch),
+            DeptOk andalso SearchOk
+        end,
+        Employees
+    ),
+
+    %% Employee Editor Modal (Z-Index Manager)
+    ModalOpen = state(false),
+    ModalZ = state(lyn_ui:z_index(<<"modal">>)),
+    MidDot = bootstrap:dot(),
+    Times = bootstrap:times(),
+    EId = state(0),
+    EName = state(<<>>),
+    EEmail = state(<<>>),
+    EDeptId = state(DefaultDeptId),
+    ERole = state(<<"staff">>),
+    ETitle = state(<<>>),
+    ERate = state(32.0),
+    EMax = state(40),
+    ESkills = state(<<>>),
+    EErr = state(<<>>),
+    EBusy = state(false),
+
+    OpenAdd = fun() ->
+        EId := 0,
+        EName := <<>>,
+        EEmail := <<>>,
+        EDeptId := DefaultDeptId,
+        ERole := <<"staff">>,
+        ETitle := <<>>,
+        ERate := 32.0,
+        EMax := 40,
+        ESkills := <<>>,
+        EErr := <<>>,
+        ModalZ := lyn_ui:z_index_next(<<"modal">>),
+        ModalOpen := true
+    end,
+
+    OpenEdit = fun(Emp) ->
+        EId := maps:get(<<"id">>, Emp, 0),
+        EName := maps:get(<<"name">>, Emp, <<>>),
+        EEmail := maps:get(<<"email">>, Emp, <<>>),
+        EDeptId := maps:get(<<"department_id">>, Emp, DefaultDeptId),
+        ERole := maps:get(<<"role">>, Emp, <<"staff">>),
+        ETitle := maps:get(<<"title">>, Emp, <<>>),
+        ERate := maps:get(<<"hourly_rate">>, Emp, 32.0),
+        EMax := maps:get(<<"max_hours_week">>, Emp, 40),
+        ESkills := maps:get(<<"skills">>, Emp, <<>>),
+        EErr := <<>>,
+        ModalZ := lyn_ui:z_index_next(<<"modal">>),
+        ModalOpen := true
+    end,
+
+    CloseModal = fun() ->
+        lyn_ui:z_index_release(<<"modal">>, ModalZ),
+        ModalOpen := false
+    end,
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <h1>Staff & Departments</h1>
+                <p class="muted">Utilization for week of {maps:get(<<"weekLabel">>, Dir, <<>>)}{MidDot}Skills, pay rates & weekly hour caps</p>
+            </div>
+            {case IsManager of
+                true -> <button type="button" class="btn btn-primary" onClick={fun() -> OpenAdd() end}>+ Add Employee</button>;
+                false -> undefined
+            end}
+        </header>
+
+        <section class="dept-cards">
+            {[
+                <button
+                    key={maps:get(<<"id">>, D)}
+                    type="button"
+                    class={classes([<<"dept-card">>, {<<"active">>, DeptFilter =:= maps:get(<<"code">>, D)}])}
+                    onClick={fun() ->
+                        Code = maps:get(<<"code">>, D),
+                        NextDept = case DeptFilter =:= Code of true -> <<"ALL">>; false -> Code end,
+                        DeptFilter := NextDept,
+                        Url = case NextDept =/= <<"ALL">> of
+                            true -> <<"/staff?dept=", NextDept/binary>>;
+                            false -> <<"/staff">>
+                        end,
+                        history:pushState(#{}, <<>>, Url)
+                    end}
+                >
+                    <div class="row-between">
+                        <strong><span class="dot" style={#{<<"background">> => maps:get(<<"color">>, D)}}></span>{maps:get(<<"name">>, D)}</strong>
+                        <span class="pill pill-subtle">{maps:get(<<"code">>, D)}</span>
+                    </div>
+                    <div class="small muted">
+                        Min {maps:get(<<"min_daily_staff">>, D)}/day{MidDot}Budget {"$"}{lyn_ui:number_format(maps:get(<<"weekly_budget">>, D, 0), 0)}/wk
+                    </div>
+                </button>
+                || D <- Departments
+            ]}
+        </section>
+
+        <div class="toolbar">
+            <input
+                type="search"
+                class="search-input"
+                placeholder="Search staff by name, title, or skill (e.g. ACLS)..."
+                value={Search}
+                onInput={fun(E) -> Search := E.target.value end}
+            />
+            {case DeptFilter =/= <<"ALL">> of
+                true ->
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-ghost"
+                        onClick={fun() ->
+                            DeptFilter := <<"ALL">>,
+                            history:pushState(#{}, <<>>, <<"/staff">>)
+                        end}
+                    >
+                        Clear {DeptFilter} Filter
+                    </button>;
+                false -> undefined
+            end}
+        </div>
+
+        <div class="staff-grid">
+            {[
+                <article key={maps:get(<<"id">>, Emp)} class={classes([<<"staff-card">>, {<<"inactive">>, not maps:get(<<"active">>, Emp, true)}])}>
+                    <div class="row-between">
+                        <div class="row-gap">
+                            <div class="avatar" style={#{<<"background">> => maps:get(<<"dept_color">>, Emp)}}>
+                                {string:uppercase(string:slice(maps:get(<<"name">>, Emp, <<"SG">>), 0, 2))}
+                            </div>
+                            <div>
+                                <strong>{maps:get(<<"name">>, Emp)}</strong>
+                                <div class="small muted">{maps:get(<<"title">>, Emp)}{MidDot}{maps:get(<<"dept_code">>, Emp)}</div>
+                            </div>
+                        </div>
+                        <span class={classes([<<"pill">>, case maps:get(<<"active">>, Emp, true) of true -> <<"pill-ok">>; false -> <<"pill-subtle">> end])}>
+                            {case maps:get(<<"active">>, Emp, true) of
+                                true -> string:uppercase(maps:get(<<"role">>, Emp, <<"staff">>));
+                                false -> <<"INACTIVE">>
+                            end}
+                        </span>
+                    </div>
+
+                    <div class="staff-stats">
+                        <div><span class="muted">Rate</span><strong>{"$"}{lyn_ui:number_format(maps:get(<<"hourly_rate">>, Emp, 0), 2)}/h</strong></div>
+                        <div><span class="muted">Cap</span><strong>{maps:get(<<"max_hours_week">>, Emp)}h/wk</strong></div>
+                        <div><span class="muted">Scheduled</span><strong>{maps:get(<<"week_hours">>, Emp)}h ({maps:get(<<"util_pct">>, Emp)}%)</strong></div>
+                    </div>
+
+                    <div class="progress-track">
+                        <div
+                            class={classes([<<"progress-fill">>, {<<"fill-danger">>, maps:get(<<"util_pct">>, Emp, 0) > 100}])}
+                            style={#{<<"width">> => <<(integer_to_binary(min(100, maps:get(<<"util_pct">>, Emp, 0))))/binary, "%">>}}
+                        ></div>
+                    </div>
+
+                    <div class="skill-row">
+                        {[
+                            <span key={Sk} class="pill pill-subtle">{Sk}</span>
+                            || Sk <- maps:get(<<"skill_list">>, Emp, [])
+                        ]}
+                    </div>
+
+                    {case IsManager of
+                        true ->
+                            <div class="row-between" style={#{<<"margin-top">> => <<"10px">>}}>
+                                <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> OpenEdit(Emp) end}>Edit Profile</button>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm btn-ghost"
+                                    onClick={fun() ->
+                                        Res = roster_actions:toggle_employee_active(maps:get(<<"id">>, Emp)),
+                                        case maps:get(<<"ok">>, Res, false) of
+                                            true ->
+                                                Dir := roster_actions:list_staff_directory(),
+                                                Toast := case maps:get(<<"active">>, Res, false) of
+                                                    true -> <<"Employee reactivated.">>;
+                                                    false -> <<"Employee deactivated.">>
+                                                end;
+                                            false ->
+                                                Toast := maps:get(<<"error">>, Res, <<"Update failed.">>)
+                                        end
+                                    end}
+                                >
+                                    {case maps:get(<<"active">>, Emp, true) of
+                                        true -> <<"Deactivate">>;
+                                        false -> <<"Reactivate">>
+                                    end}
+                                </button>
+                            </div>;
+                        false -> undefined
+                    end}
+                </article>
+                || Emp <- Filtered
+            ]}
+        </div>
+
+        {case ModalOpen of
+            true ->
+                <div class="modal-backdrop" style={#{<<"z-index">> => ModalZ}} onClick={fun() -> CloseModal() end}>
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={fun(E) -> E.stopPropagation() end}>
+                        <div class="modal-head">
+                            <h2>{case EId > 0 of true -> <<"Edit Employee">>; false -> <<"Add Employee">> end}</h2>
+                            <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> CloseModal() end}>{Times}</button>
+                        </div>
+                        <form
+                            class="stack"
+                            onSubmit={fun(E) ->
+                                E.preventDefault(),
+                                EBusy := true,
+                                EErr := <<>>,
+                                Res = roster_actions:save_employee(EId, EName, EEmail, EDeptId, ERole, ETitle, ERate, EMax, ESkills),
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        Dir := roster_actions:list_staff_directory(),
+                                        Toast := case EId > 0 of
+                                            true -> <<"Updated ", EName/binary, ".">>;
+                                            false -> <<"Added ", EName/binary, " to roster.">>
+                                        end,
+                                        CloseModal();
+                                    false ->
+                                        EErr := maps:get(<<"error">>, Res, <<"Could not save employee.">>)
+                                end,
+                                EBusy := false
+                            end}
+                        >
+                            <div class="form-grid">
+                                <label class="field">
+                                    <span>Full Name</span>
+                                    <input type="text" value={EName} onInput={fun(E) -> EName := E.target.value end} required />
+                                </label>
+                                <label class="field">
+                                    <span>Work Email</span>
+                                    <input type="email" value={EEmail} onInput={fun(E) -> EEmail := E.target.value end} required />
+                                </label>
+                                <label class="field">
+                                    <span>Department</span>
+                                    <select value={EDeptId} onChange={fun(E) -> EDeptId := binary_to_integer(E.target.value) end}>
+                                        {[
+                                            <option key={maps:get(<<"id">>, D)} value={maps:get(<<"id">>, D)}>{maps:get(<<"name">>, D)}</option>
+                                            || D <- Departments
+                                        ]}
+                                    </select>
+                                </label>
+                                <label class="field">
+                                    <span>Role</span>
+                                    <select value={ERole} onChange={fun(E) -> ERole := E.target.value end}>
+                                        <option value="staff">Staff</option>
+                                        <option value="lead">Lead</option>
+                                        <option value="manager">Manager</option>
+                                    </select>
+                                </label>
+                                <label class="field">
+                                    <span>Job Title</span>
+                                    <input type="text" value={ETitle} onInput={fun(E) -> ETitle := E.target.value end} required />
+                                </label>
+                                <label class="field">
+                                    <span>Hourly Rate (USD)</span>
+                                    <input type="number" step="0.5" min="10" value={ERate} onInput={fun(E) -> ERate := binary_to_float(E.target.value) end} required />
+                                </label>
+                                <label class="field">
+                                    <span>Max Hours / Week</span>
+                                    <input type="number" min="8" max="72" value={EMax} onInput={fun(E) -> EMax := binary_to_integer(E.target.value) end} required />
+                                </label>
+                                <label class="field">
+                                    <span>Skills (comma-separated)</span>
+                                    <input type="text" value={ESkills} onInput={fun(E) -> ESkills := E.target.value end} placeholder="ACLS,Triage,EHR" />
+                                </label>
+                            </div>
+                            {case EErr =/= <<>> of
+                                true -> <div class="alert alert-danger">{EErr}</div>;
+                                false -> undefined
+                            end}
+                            <div class="modal-foot">
+                                <span></span>
+                                <div class="row-gap">
+                                    <button type="button" class="btn btn-ghost" onClick={fun() -> CloseModal() end}>Cancel</button>
+                                    <button type="submit" class="btn btn-primary" disabled={EBusy}>
+                                        {case EBusy of true -> <<"Saving...">>; false -> <<"Save Employee">> end}
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>;
+            false -> undefined
+        end}
+        <ShiftCheck />
+    </div>.

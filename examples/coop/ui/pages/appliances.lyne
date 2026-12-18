@@ -1,0 +1,29 @@
+-module(coop_appliances).
+-page("/appliances").
+
+appliances() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_loan_page_data(maps:get(<<"id">>, M)),
+            Badges = coop_auth:member_badges(maps:get(<<"id">>, M)),
+            Configs = maps:get(<<"configs">>, Data, []),
+            AppCfg = case [C || C <- Configs, maps:get(<<"isAppliance">>, C, false) =:= true, maps:get(<<"active">>, C, false) =:= true] of
+                [H | _] -> H;
+                [] -> hd(Configs)
+            end,
+            FirstPrice = case maps:get(<<"appliances">>, Data, []) of
+                [A0 | _] -> maps:get(<<"memberPrice">>, A0, 0);
+                [] -> 0
+            end,
+            Quote = coop_store:preview_loan_quote(maps:get(<<"id">>, AppCfg), max(1000, FirstPrice - 2500), 12, 2500),
+            <Shell
+                title="Appliance Loans"
+                subtitle="Finance Coop Mart appliances & laptops with flexible member terms"
+                activePath="/appliances"
+                member={maps:get(<<"member">>, Data)}
+                badges={Badges}
+            >
+                <AppliancePortal initial={Data} appCfg={AppCfg} initialQuote={Quote} />
+            </Shell>
+    end.

@@ -1,0 +1,6 @@
+-module(coop_signup).
+-page("/signup").
+
+signup() ->
+    lyn_page:title(<<"Membership Signup — BayaniCoop"/utf8>>),
+    <div class="auth-page"><SignupCard /></div>.

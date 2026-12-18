@@ -1,0 +1,16 @@
+-module(forum_notifications).
+
+-page("/notifications").
+notifications(_ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fnotifications">>),
+            <div />;
+        User ->
+            lyn_page:title(forum_format:page_title(<<"Notifications">>)),
+            Initial = forum_store:notification_list(maps:get(<<"id">>, User), <<"all">>, 60),
+            <div class="content-narrow">
+                <div class="page-head"><h1>Notifications</h1></div>
+                {forum_inbox:notification_center(#{<<"initial">> => Initial})}
+            </div>
+    end.

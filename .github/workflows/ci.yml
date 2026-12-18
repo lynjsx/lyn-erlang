@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: OTP ${{ matrix.otp }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest one Lyn supports and the newest
+        otp: ['27', '29']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          rebar3-version: '3.28'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install SQLite's headers
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Compile the C program, warnings are errors
+        run: cc -O2 -Wall -Wextra -Werror -o /dev/null c_src/lyn_sqlite_port.c -lsqlite3
+      - name: Compile (rebar.config makes warnings errors)
+        run: rebar3 compile
+      - name: The browser runtime in runtime/dist is the one that runtime/*.js gives
+        run: |
+          npm ci
+          npm run build
+          git diff --exit-code runtime/dist
+      - name: Test
+        run: rebar3 eunit
+      - name: Check the demos
+        run: |
+          for d in board site kanban roster coop forum; do
+            ./bin/lyne check "examples/$d"
+          done

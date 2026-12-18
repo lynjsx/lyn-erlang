@@ -1,0 +1,956 @@
+-module(roster_index).
+-page("/").
+
+index(Props) ->
+    User = roster_actions:current_persona(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    IsManager = case User of
+        undefined -> false;
+        _ -> lists:member(maps:get(<<"role">>, User, <<>>), [<<"manager">>, <<"lead">>])
+    end,
+
+    WeekParam = maps:get(<<"week">>, Props, <<>>),
+    DeptParam = maps:get(<<"dept">>, Props, <<"ALL">>),
+    QParam = maps:get(<<"q">>, Props, <<>>),
+    ViewParam = maps:get(<<"view">>, Props, <<"grid">>),
+
+    %% 1. Live DB subscription: auto-tracks shifts, employees, departments, time_off
+    Roster = live(roster_actions:list_week_roster(WeekParam)),
+    Toast = context(<<"toast">>, <<>>),
+
+    WeekIso = maps:get(<<"week">>, Roster),
+    WeekLabel = maps:get(<<"weekLabel">>, Roster),
+    Year = maps:get(<<"year">>, Roster),
+    PrevWeek = maps:get(<<"prevWeek">>, Roster),
+    NextWeek = maps:get(<<"nextWeek">>, Roster),
+    Days = maps:get(<<"days">>, Roster),
+    Departments = maps:get(<<"departments">>, Roster),
+    Sum = maps:get(<<"summary">>, Roster),
+
+    InitDept = case DeptParam of
+        <<>> -> <<"ALL">>;
+        D0 -> string:uppercase(D0)
+    end,
+    DeptFilter = state(InitDept),
+    Search = state(QParam),
+    ActiveView = state(case ViewParam of <<"coverage">> -> <<"coverage">>; _ -> <<"grid">> end),
+    Country = state(<<"US">>),
+
+    MidDot = bootstrap:dot(),
+    Times = bootstrap:times(),
+
+    %% Reactive Page title: updates automatically as open shifts or filters change
+    OpenTotal = maps:get(<<"open">>, Sum, 0),
+    DeptTag = case DeptFilter =/= <<"ALL">> of
+        true -> <<MidDot/binary, DeptFilter/binary>>;
+        false -> <<>>
+    end,
+    OpenPrefix = case OpenTotal > 0 of
+        true -> <<"(", (integer_to_binary(OpenTotal))/binary, " open) ">>;
+        false -> <<>>
+    end,
+    lyn_page:title(<<OpenPrefix/binary, "Roster ", WeekLabel/binary, DeptTag/binary, " — ShiftGrid">>),
+
+    %% 2. Forecast, Holidays, External Holiday API & Durable Auto-Fill Job state
+    Forecast = state(roster_actions:get_forecast(WeekIso)),
+    FLoad = state(false),
+    Holidays = state(roster_actions:get_holidays(Year, <<"US">>)),
+    ExtHolidays = state([]),
+    ExtStatus = state(<<"idle">>),
+    ExtErr = state(undefined),
+    ExtLoad = state(false),
+    AutoJob = state(undefined),
+    AutoStatus = state(<<"idle">>),
+    AutoErr = state(undefined),
+    AutoLoading = state(false),
+
+    ActiveHolidays = case length(ExtHolidays) > 0 of
+        true -> ExtHolidays;
+        false -> Holidays
+    end,
+
+    %% Derived filtered employee rows
+    Needle = string:lowercase(string:trim(Search)),
+    VisibleEmployees = lists:filter(
+        fun(E) ->
+            DeptOk = (DeptFilter =:= <<"ALL">>) orelse (maps:get(<<"dept_code">>, E, <<>>) =:= DeptFilter),
+            Hay = string:lowercase(<<(maps:get(<<"name">>, E, <<>>))/binary, " ", (maps:get(<<"title">>, E, <<>>))/binary, " ", (maps:get(<<"skills">>, E, <<>>))/binary>>),
+            SearchOk = (Needle =:= <<>>) orelse (string:find(Hay, Needle) =/= nomatch),
+            DeptOk andalso SearchOk
+        end,
+        maps:get(<<"employees">>, Roster, [])
+    ),
+
+    %% Shift Editor Modal state + Z-Index Layer Manager
+    DefaultDeptId = case Departments of
+        [FD | _] -> maps:get(<<"id">>, FD, 1);
+        [] -> 1
+    end,
+    DefaultDate = case Days of
+        [FDay | _] -> maps:get(<<"date">>, FDay, WeekIso);
+        [] -> WeekIso
+    end,
+    ModalOpen = state(false),
+    ModalZ = state(lyn_ui:z_index(<<"modal">>)),
+    EditId = state(0),
+    EditEmpId = state(0),
+    EditDeptId = state(DefaultDeptId),
+    EditDate = state(DefaultDate),
+    EditStart = state(<<"08:00">>),
+    EditEnd = state(<<"16:30">>),
+    EditBreak = state(30),
+    EditType = state(<<"morning">>),
+    EditStatus = state(<<"draft">>),
+    EditNotes = state(<<>>),
+    ModalError = state(<<>>),
+    ModalSaving = state(false),
+    ConflictInfo = state(#{<<"hard">> => [], <<"warnings">> => [], <<"hours">> => 8.0}),
+
+    SyncUrl = fun(D, Sq, V, Replace) ->
+        Base = <<"/?week=", (maps:get(<<"week">>, Roster))/binary>>,
+        U1 = case D =/= <<"ALL">> of
+            true -> <<Base/binary, "&dept=", D/binary>>;
+            false -> Base
+        end,
+        TrimSq = string:trim(Sq),
+        U2 = case TrimSq =/= <<>> of
+            true -> <<U1/binary, "&q=", TrimSq/binary>>;
+            false -> U1
+        end,
+        Url = case V =/= <<"grid">> of
+            true -> <<U2/binary, "&view=", V/binary>>;
+            false -> U2
+        end,
+        case Replace of
+            true -> history:replaceState(#{}, <<>>, Url);
+            false -> history:pushState(#{}, <<>>, Url)
+        end
+    end,
+
+    RunConflictPreview = fun(EmpId, Dt, St, En, Brk, Ign) ->
+        ConflictInfo := roster_actions:preview_shift_conflicts(EmpId, Dt, St, En, Brk, Ign)
+    end,
+
+    OpenNewModal = fun(EmpId, DeptId, Dt) ->
+        EditId := 0,
+        EditEmpId := EmpId,
+        EditDeptId := case DeptId > 0 of true -> DeptId; false -> DefaultDeptId end,
+        EditDate := Dt,
+        EditStart := <<"08:00">>,
+        EditEnd := <<"16:30">>,
+        EditBreak := 30,
+        EditType := <<"morning">>,
+        EditStatus := case EmpId > 0 of true -> <<"draft">>; false -> <<"open">> end,
+        EditNotes := <<>>,
+        ModalError := <<>>,
+        ModalZ := lyn_ui:z_index_next(<<"modal">>),
+        ModalOpen := true,
+        ConflictInfo := roster_actions:preview_shift_conflicts(EmpId, Dt, <<"08:00">>, <<"16:30">>, 30, 0)
+    end,
+
+    OpenEditModal = fun(Sh) ->
+        SId = maps:get(<<"id">>, Sh, 0),
+        SEmp = maps:get(<<"employee_id">>, Sh, 0),
+        SDept = maps:get(<<"department_id">>, Sh, DefaultDeptId),
+        SDt = maps:get(<<"work_date">>, Sh, DefaultDate),
+        SSt = maps:get(<<"start_time">>, Sh, <<"08:00">>),
+        SEn = maps:get(<<"end_time">>, Sh, <<"16:30">>),
+        SBrk = maps:get(<<"break_mins">>, Sh, 30),
+        EditId := SId,
+        EditEmpId := SEmp,
+        EditDeptId := SDept,
+        EditDate := SDt,
+        EditStart := SSt,
+        EditEnd := SEn,
+        EditBreak := SBrk,
+        EditType := maps:get(<<"shift_type">>, Sh, <<"morning">>),
+        EditStatus := maps:get(<<"status">>, Sh, <<"draft">>),
+        EditNotes := maps:get(<<"notes">>, Sh, <<>>),
+        ModalError := <<>>,
+        ModalZ := lyn_ui:z_index_next(<<"modal">>),
+        ModalOpen := true,
+        ConflictInfo := roster_actions:preview_shift_conflicts(SEmp, SDt, SSt, SEn, SBrk, SId)
+    end,
+
+    CloseModal = fun() ->
+        lyn_ui:z_index_release(<<"modal">>, ModalZ),
+        ModalOpen := false,
+        ModalError := <<>>
+    end,
+
+    ReloadGridAndForecast = fun() ->
+        FLoad := true,
+        CurWeek = maps:get(<<"week">>, Roster),
+        Roster := roster_actions:list_week_roster(CurWeek),
+        Forecast := roster_actions:get_forecast(CurWeek),
+        FLoad := false
+    end,
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <div class="week-nav">
+                    <a href={<<"/?week=", PrevWeek/binary>>} class="btn btn-sm btn-ghost">← Prev</a>
+                    <h1 class="week-title">{WeekLabel}</h1>
+                    <a href={<<"/?week=", NextWeek/binary>>} class="btn btn-sm btn-ghost">Next →</a>
+                    <a href="/" class="btn btn-sm btn-ghost">This Week</a>
+                </div>
+                <p class="muted">
+                    Live synced roster{MidDot}Click any cell to schedule{MidDot}Zero JavaScript written
+                </p>
+            </div>
+
+            <div class="head-actions">
+                {case IsManager of
+                    true ->
+                        <>
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                onClick={fun() ->
+                                    Res = roster_actions:copy_previous_week(maps:get(<<"week">>, Roster)),
+                                    case maps:get(<<"ok">>, Res, false) of
+                                        true ->
+                                            ReloadGridAndForecast(),
+                                            Copied = maps:get(<<"copied">>, Res, 0),
+                                            Skipped = maps:get(<<"skipped">>, Res, 0),
+                                            Tail = case Skipped > 0 of
+                                                true -> <<" (", (integer_to_binary(Skipped))/binary, " skipped due to conflicts).">>;
+                                                false -> <<".">>
+                                            end,
+                                            Toast := (<<"Copied ", (integer_to_binary(Copied))/binary, " shift(s) from previous week", Tail/binary>>);
+                                        false ->
+                                            Toast := maps:get(<<"error">>, Res, <<"Could not copy week.">>)
+                                    end
+                                end}
+                            >
+                                ⧉ Copy Prev Week
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                disabled={AutoLoading}
+                                onClick={fun() ->
+                                    AutoLoading := true,
+                                    AutoErr := undefined,
+                                    Toast := <<"Auto-Fill Open Shifts job started in durable Queue...">>,
+                                    D = roster_actions:dispatch_auto_schedule(maps:get(<<"week">>, Roster)),
+                                    case maps:get(<<"ok">>, D, false) of
+                                        true ->
+                                            roster_actions:process_queued_jobs(3),
+                                            AutoJob := D,
+                                            AutoStatus := <<"success">>,
+                                            ReloadGridAndForecast();
+                                        false ->
+                                            AutoErr := maps:get(<<"error">>, D, <<"Auto-Fill failed.">>),
+                                            AutoStatus := <<"error">>
+                                    end,
+                                    AutoLoading := false
+                                end}
+                            >
+                                {case AutoLoading of
+                                    true -> <<"⚡ Auto-Filling...">>;
+                                    false -> <<"⚡ Auto-Fill Open Shifts">>
+                                end}
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                onClick={fun() ->
+                                    Res = roster_actions:publish_week(maps:get(<<"week">>, Roster)),
+                                    case maps:get(<<"ok">>, Res, false) of
+                                        true ->
+                                            Cnt = maps:get(<<"count">>, Res, 0),
+                                            ReloadGridAndForecast(),
+                                            Toast := case Cnt > 0 of
+                                                true -> <<"Published ", (integer_to_binary(Cnt))/binary, " draft shift(s) for ", (maps:get(<<"weekLabel">>, Roster))/binary, ".">>;
+                                                false -> <<"No draft shifts to publish.">>
+                                            end;
+                                        false ->
+                                            Toast := maps:get(<<"error">>, Res, <<"Publish failed.">>)
+                                    end
+                                end}
+                            >
+                                ✓ Publish Drafts ({maps:get(<<"draft">>, Sum, 0)})
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-primary"
+                                onClick={fun() -> OpenNewModal(0, DefaultDeptId, DefaultDate) end}
+                            >
+                                + New Shift
+                            </button>
+                        </>;
+                    false ->
+                        <span class="pill pill-info">Staff View{MidDot}Claim open shifts below</span>
+                end}
+            </div>
+        </header>
+
+        {case AutoStatus =:= <<"success">> andalso is_map(AutoJob) andalso maps:is_key(<<"jobId">>, AutoJob) of
+            true ->
+                <div class="alert alert-ok row-between">
+                    <span>
+                        Auto-Fill job <strong>#{maps:get(<<"jobId">>, AutoJob)}</strong> finished!
+                    </span>
+                    <div class="row-gap">
+                        <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> ReloadGridAndForecast() end}>
+                            ↻ Sync Grid
+                        </button>
+                        <a href={<<"/jobs/", (integer_to_binary(maps:get(<<"jobId">>, AutoJob)))/binary>>} class="btn btn-sm btn-primary">
+                            Inspect Job Report →
+                        </a>
+                    </div>
+                </div>;
+            false -> undefined
+        end}
+        {case AutoErr =/= undefined andalso AutoErr =/= <<>> of
+            true -> <div class="alert alert-danger">{AutoErr}</div>;
+            false -> undefined
+        end}
+
+        <section class="kpi-strip">
+            <div class="kpi-card">
+                <div class="kpi-label">Assigned Shifts</div>
+                <div class="kpi-val">{maps:get(<<"assigned">>, Sum, 0)}</div>
+                <div class="kpi-sub">{maps:get(<<"published">>, Sum, 0)} published{MidDot}{maps:get(<<"draft">>, Sum, 0)} draft</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Open Shifts</div>
+                <div class={classes([<<"kpi-val">>, {<<"text-warn">>, maps:get(<<"open">>, Sum, 0) > 0}])}>{maps:get(<<"open">>, Sum, 0)}</div>
+                <div class="kpi-sub">Ready to claim or auto-fill</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Weekly Hours & OT</div>
+                <div class="kpi-val">{maps:get(<<"hours">>, Sum, 0)}h</div>
+                <div class={classes([<<"kpi-sub">>, {<<"text-danger">>, maps:get(<<"overtime">>, Sum, 0) > 0}])}>
+                    {case maps:get(<<"overtime">>, Sum, 0) > 0 of
+                        true -> <<(lyn_ui:number_format(maps:get(<<"overtime">>, Sum, 0), 1))/binary, "h overtime (1.5", Times/binary, ")">>;
+                        false -> <<"0h overtime">>
+                    end}
+                </div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">
+                    Projected Budget
+                    {case FLoad of
+                        true -> <span class="muted">{MidDot}syncing…</span>;
+                        false -> undefined
+                    end}
+                </div>
+                <div class="kpi-val">
+                    {"$"}{lyn_ui:number_format(maps:get(<<"projectedCost">>, Forecast, maps:get(<<"cost">>, Sum, 0)), 0)}
+                </div>
+                <div class="kpi-sub">
+                    {case maps:is_key(<<"totalBudget">>, Forecast) of
+                        true ->
+                            <<(integer_to_binary(maps:get(<<"budgetPct">>, Forecast, 0)))/binary, "% of $",
+                              (lyn_ui:number_format(maps:get(<<"totalBudget">>, Forecast, 0), 0))/binary, MidDot/binary,
+                              (integer_to_binary(maps:get(<<"understaffedDays">>, Forecast, 0)))/binary, " understaffed day(s)">>;
+                        false ->
+                            <<"Forecast loaded via call()">>
+                    end}
+                </div>
+            </div>
+        </section>
+
+        <section class="toolbar">
+            <div class="dept-pills">
+                <button
+                    type="button"
+                    class={classes([<<"chip">>, {<<"active">>, DeptFilter =:= <<"ALL">>}])}
+                    onClick={fun() ->
+                        DeptFilter := <<"ALL">>,
+                        SyncUrl(<<"ALL">>, Search, ActiveView, false)
+                    end}
+                >
+                    All Depts
+                </button>
+                {[
+                    <button
+                        key={maps:get(<<"id">>, D)}
+                        type="button"
+                        class={classes([<<"chip">>, {<<"active">>, DeptFilter =:= maps:get(<<"code">>, D)}])}
+                        onClick={fun() ->
+                            Code = maps:get(<<"code">>, D),
+                            DeptFilter := Code,
+                            SyncUrl(Code, Search, ActiveView, false)
+                        end}
+                    >
+                        <span class="dot" style={#{<<"background">> => maps:get(<<"color">>, D)}}></span>
+                        {maps:get(<<"code">>, D)}
+                    </button>
+                    || D <- Departments
+                ]}
+            </div>
+
+            <div class="toolbar-right">
+                <input
+                    type="search"
+                    class="search-input"
+                    placeholder="Filter employee, role, skill..."
+                    value={Search}
+                    onInput={fun(E) ->
+                        Val = E.target.value,
+                        Search := Val,
+                        SyncUrl(DeptFilter, Val, ActiveView, true)
+                    end}
+                />
+                <select
+                    class="compact-select"
+                    value={Country}
+                    onChange={fun(E) ->
+                        C = E.target.value,
+                        Country := C,
+                        ExtHolidays := [],
+                        ExtStatus := <<"idle">>,
+                        ExtErr := undefined,
+                        Holidays := roster_actions:get_holidays(maps:get(<<"year">>, Roster), C)
+                    end}
+                >
+                    <option value="US">Holidays: US</option>
+                    <option value="PH">Holidays: PH</option>
+                    <option value="GB">Holidays: UK</option>
+                </select>
+                <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    disabled={ExtLoad}
+                    onClick={fun() ->
+                        ExtLoad := true,
+                        ExtErr := undefined,
+                        Res = roster_actions:sync_external_holidays(maps:get(<<"year">>, Roster), Country),
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                ExtHolidays := maps:get(<<"holidays">>, Res, []),
+                                ExtStatus := <<"success">>;
+                            false ->
+                                ExtErr := maps:get(<<"error">>, Res, <<"API unreachable">>),
+                                ExtStatus := <<"error">>
+                        end,
+                        ExtLoad := false
+                    end}
+                >
+                    {case ExtLoad of
+                        true -> <<"Syncing API...">>;
+                        false ->
+                            case ExtStatus of
+                                <<"success">> -> <<"✓ Nager API Synced">>;
+                                _ -> <<"🌐 Sync Nager API">>
+                            end
+                    end}
+                </button>
+                <div class="seg">
+                    <button
+                        type="button"
+                        class={classes([<<"seg-btn">>, {<<"active">>, ActiveView =:= <<"grid">>}])}
+                        onClick={fun() ->
+                            ActiveView := <<"grid">>,
+                            SyncUrl(DeptFilter, Search, <<"grid">>, false)
+                        end}
+                    >
+                        Grid
+                    </button>
+                    <button
+                        type="button"
+                        class={classes([<<"seg-btn">>, {<<"active">>, ActiveView =:= <<"coverage">>}])}
+                        onClick={fun() ->
+                            ActiveView := <<"coverage">>,
+                            SyncUrl(DeptFilter, Search, <<"coverage">>, false)
+                        end}
+                    >
+                        Coverage
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        {case ExtErr =/= undefined andalso ExtErr =/= <<>> of
+            true ->
+                <div class="alert alert-warn">
+                    External holiday API unreachable ({ExtErr}) — using built-in <code>/api/holidays</code> schedule.
+                </div>;
+            false -> undefined
+        end}
+
+        {case ActiveView =:= <<"grid">> of
+            true ->
+                <div class="roster-wrap">
+                    <table class="roster-table">
+                        <thead>
+                            <tr>
+                                <th class="col-emp">Employee ({length(VisibleEmployees)})</th>
+                                {[
+                                    <th key={maps:get(<<"date">>, D)} class={classes([<<"col-day">>, {<<"today">>, maps:get(<<"isToday">>, D, false)}, {<<"weekend">>, maps:get(<<"isWeekend">>, D, false)}])}>
+                                        <div class="day-head">
+                                            <span class="day-dow">{maps:get(<<"dow">>, D)}</span>
+                                            <span class="day-num">{maps:get(<<"month">>, D)} {maps:get(<<"dayNum">>, D)}</span>
+                                        </div>
+                                        {case lists:filter(fun(H) -> maps:get(<<"date">>, H, <<>>) =:= maps:get(<<"date">>, D) end, ActiveHolidays) of
+                                            [H0 | _] ->
+                                                <div class="holiday-pill" title={maps:get(<<"localName">>, H0, maps:get(<<"name">>, H0, <<"Holiday">>))}>
+                                                    ★ {maps:get(<<"localName">>, H0, maps:get(<<"name">>, H0, <<"Holiday">>))}
+                                                </div>;
+                                            [] -> undefined
+                                        end}
+                                    </th>
+                                    || D <- Days
+                                ]}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr class="open-row">
+                                <td class="emp-cell">
+                                    <div class="emp-title">
+                                        <span class="open-badge">OPEN</span>
+                                        <strong>Unassigned Shifts</strong>
+                                    </div>
+                                    <div class="muted small">
+                                        {case IsManager of
+                                            true -> <<"Click to assign or Auto-Fill">>;
+                                            false -> <<"Click Claim to pick up">>
+                                        end}
+                                    </div>
+                                </td>
+                                {[
+                                    <td key={maps:get(<<"date">>, D)} class={classes([<<"shift-cell">>, {<<"weekend">>, maps:get(<<"isWeekend">>, D, false)}])}>
+                                        {[
+                                            case DeptFilter =:= <<"ALL">> orelse maps:get(<<"dept_code">>, Sh) =:= DeptFilter of
+                                                true ->
+                                                    <div key={maps:get(<<"id">>, Sh)} class="shift-pill shift-open" style={#{<<"border-left-color">> => maps:get(<<"dept_color">>, Sh)}}>
+                                                        <div class="shift-top">
+                                                            <span class="shift-time">{maps:get(<<"start_time">>, Sh)}–{maps:get(<<"end_time">>, Sh)}</span>
+                                                            <span class="shift-dept">{maps:get(<<"dept_code">>, Sh)}</span>
+                                                        </div>
+                                                        <div class="shift-meta">
+                                                            {maps:get(<<"hours">>, Sh)}h{MidDot}{case maps:get(<<"notes">>, Sh, <<>>) of <<>> -> <<"Open">>; N -> N end}
+                                                        </div>
+                                                        <div class="shift-actions">
+                                                            <button
+                                                                type="button"
+                                                                class="mini-btn mini-claim"
+                                                                onClick={fun() ->
+                                                                    Res = roster_actions:claim_open_shift(maps:get(<<"id">>, Sh)),
+                                                                    case maps:get(<<"ok">>, Res, false) of
+                                                                        true ->
+                                                                            ReloadGridAndForecast(),
+                                                                            Toast := <<"Open shift claimed and added to your schedule!">>;
+                                                                        false ->
+                                                                            Toast := maps:get(<<"error">>, Res, <<"Could not claim shift.">>)
+                                                                    end
+                                                                end}
+                                                            >
+                                                                Claim
+                                                            </button>
+                                                            {case IsManager of
+                                                                true ->
+                                                                    <button type="button" class="mini-btn" onClick={fun() -> OpenEditModal(Sh) end}>
+                                                                        Assign
+                                                                    </button>;
+                                                                false -> undefined
+                                                            end}
+                                                        </div>
+                                                    </div>;
+                                                false -> undefined
+                                            end
+                                            || Sh <- maps:get(maps:get(<<"date">>, D), maps:get(<<"openShifts">>, Roster, #{}), [])
+                                        ]}
+                                        {case IsManager of
+                                            true ->
+                                                <button
+                                                    type="button"
+                                                    class="cell-add"
+                                                    onClick={fun() -> OpenNewModal(0, DefaultDeptId, maps:get(<<"date">>, D)) end}
+                                                >
+                                                    + Open
+                                                </button>;
+                                            false -> undefined
+                                        end}
+                                    </td>
+                                    || D <- Days
+                                ]}
+                            </tr>
+
+                            {[
+                                <tr key={maps:get(<<"id">>, Emp)}>
+                                    <td class="emp-cell">
+                                        <div class="emp-top">
+                                            <span class="dot" style={#{<<"background">> => maps:get(<<"dept_color">>, Emp)}}></span>
+                                            <strong>{maps:get(<<"name">>, Emp)}</strong>
+                                            {case maps:get(<<"overtime_hours">>, Emp, 0) > 0 of
+                                                true -> <span class="pill pill-danger">OT +{maps:get(<<"overtime_hours">>, Emp)}h</span>;
+                                                false -> undefined
+                                            end}
+                                        </div>
+                                        <div class="muted small">{maps:get(<<"dept_code">>, Emp)}{MidDot}{maps:get(<<"title">>, Emp)}</div>
+                                        <div class="util-row">
+                                            <div class="util-bar">
+                                                <div
+                                                    class={classes([<<"util-fill">>, {<<"over">>, maps:get(<<"overtime_hours">>, Emp, 0) > 0}])}
+                                                    style={#{<<"width">> => <<(integer_to_binary(min(100, maps:get(<<"util_pct">>, Emp, 0))))/binary, "%">>}}
+                                                ></div>
+                                            </div>
+                                            <span class="small muted">{maps:get(<<"week_hours">>, Emp)}/{maps:get(<<"max_hours_week">>, Emp)}h</span>
+                                        </div>
+                                    </td>
+
+                                    {[
+                                        <td key={maps:get(<<"date">>, D)} class={classes([<<"shift-cell">>, {<<"today">>, maps:get(<<"isToday">>, D, false)}, {<<"weekend">>, maps:get(<<"isWeekend">>, D, false)}])}>
+                                            {case maps:is_key(maps:get(<<"date">>, D), maps:get(<<"off">>, Emp, #{})) of
+                                                true ->
+                                                    <div class="off-pill">⊘ {maps:get(maps:get(<<"date">>, D), maps:get(<<"off">>, Emp, #{}), <<>>)} Approved</div>;
+                                                false -> undefined
+                                            end}
+
+                                            {[
+                                                <button
+                                                    key={maps:get(<<"id">>, Sh)}
+                                                    type="button"
+                                                    class={classes([<<"shift-pill">>, <<"shift-", (maps:get(<<"shift_type">>, Sh, <<"morning">>))/binary>>, {<<"shift-draft">>, maps:get(<<"status">>, Sh) =:= <<"draft">>}])}
+                                                    style={#{<<"border-left-color">> => maps:get(<<"dept_color">>, Sh)}}
+                                                    onClick={fun() ->
+                                                        case IsManager of
+                                                            true -> OpenEditModal(Sh);
+                                                            false -> ok
+                                                        end
+                                                    end}
+                                                >
+                                                    <div class="shift-top">
+                                                        <span class="shift-time">{maps:get(<<"start_time">>, Sh)}–{maps:get(<<"end_time">>, Sh)}</span>
+                                                        <span class="shift-dept">
+                                                            {case maps:get(<<"status">>, Sh) =:= <<"draft">> of
+                                                                true -> <<"DRAFT">>;
+                                                                false -> maps:get(<<"dept_code">>, Sh)
+                                                            end}
+                                                        </span>
+                                                    </div>
+                                                    <div class="shift-meta">
+                                                        {maps:get(<<"hours">>, Sh)}h{MidDot}{string:titlecase(maps:get(<<"shift_type">>, Sh, <<>>))}
+                                                        {case maps:get(<<"notes">>, Sh, <<>>) of
+                                                            <<>> -> <<>>;
+                                                            N -> <<MidDot/binary, N/binary>>
+                                                        end}
+                                                    </div>
+                                                </button>
+                                                || Sh <- maps:get(maps:get(<<"date">>, D), maps:get(<<"shifts">>, Emp, #{}), [])
+                                            ]}
+
+                                            {case IsManager andalso (not maps:is_key(maps:get(<<"date">>, D), maps:get(<<"off">>, Emp, #{}))) of
+                                                true ->
+                                                    <button
+                                                        type="button"
+                                                        class="cell-add"
+                                                        onClick={fun() -> OpenNewModal(maps:get(<<"id">>, Emp), maps:get(<<"department_id">>, Emp), maps:get(<<"date">>, D)) end}
+                                                    >
+                                                        +
+                                                    </button>;
+                                                false -> undefined
+                                            end}
+                                        </td>
+                                        || D <- Days
+                                    ]}
+                                </tr>
+                                || Emp <- VisibleEmployees
+                            ]}
+                        </tbody>
+                        <tfoot>
+                            <tr class="coverage-row">
+                                <td class="emp-cell">
+                                    <strong>Daily Staffing Coverage</strong>
+                                    <div class="muted small">Assigned vs Min Target</div>
+                                </td>
+                                {[
+                                    <td key={maps:get(<<"date">>, Cov)} class="cov-cell">
+                                        <span class={classes([<<"pill">>, case maps:get(<<"shortfall">>, Cov, 0) > 0 of true -> <<"pill-warn">>; false -> <<"pill-ok">> end])}>
+                                            {maps:get(<<"assigned">>, Cov)} / {maps:get(<<"target">>, Cov)}
+                                        </span>
+                                        {case maps:get(<<"open">>, Cov, 0) > 0 of
+                                            true -> <div class="small muted">{maps:get(<<"open">>, Cov)} open</div>;
+                                            false -> undefined
+                                        end}
+                                    </td>
+                                    || Cov <- maps:get(<<"coverage">>, Roster, [])
+                                ]}
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>;
+            false ->
+                <section class="panel">
+                    <h2>Daily Coverage Heatmap ({WeekLabel})</h2>
+                    <div class="cov-grid">
+                        {[
+                            <div key={maps:get(<<"date">>, Cov)} class="cov-card">
+                                <div class="cov-date">{maps:get(<<"date">>, Cov)}</div>
+                                <div class="cov-num">{maps:get(<<"assigned">>, Cov)} <span>/ {maps:get(<<"target">>, Cov)} target</span></div>
+                                <div class="progress-track">
+                                    <div
+                                        class={classes([<<"progress-fill">>, {<<"fill-warn">>, maps:get(<<"shortfall">>, Cov, 0) > 0}])}
+                                        style={#{<<"width">> => <<(integer_to_binary(case maps:get(<<"target">>, Cov, 0) > 0 of true -> min(100, round((maps:get(<<"assigned">>, Cov, 0) / maps:get(<<"target">>, Cov, 1)) * 100)); false -> 100 end))/binary, "%">>}}
+                                    ></div>
+                                </div>
+                                <div class="small muted">
+                                    {case maps:get(<<"shortfall">>, Cov, 0) > 0 of
+                                        true -> <<"Short by ", (integer_to_binary(maps:get(<<"shortfall">>, Cov)))/binary, " staff (", (integer_to_binary(maps:get(<<"open">>, Cov)))/binary, " open shift(s))">>;
+                                        false -> <<"Fully staffed ✓">>
+                                    end}
+                                </div>
+                            </div>
+                            || Cov <- maps:get(<<"coverage">>, Roster, [])
+                        ]}
+                    </div>
+                </section>
+        end}
+
+        {case ModalOpen of
+            true ->
+                <div
+                    class="modal-backdrop"
+                    style={#{<<"z-index">> => ModalZ}}
+                    onClick={fun() -> CloseModal() end}
+                    onKeyDown={fun(E) ->
+                        case E.key =:= <<"Escape">> of
+                            true -> CloseModal();
+                            false -> ok
+                        end
+                    end}
+                >
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={fun(E) -> E.stopPropagation() end}>
+                        <div class="modal-head">
+                            <h2>
+                                {case EditId > 0 of
+                                    true -> <<"Edit Shift #", (integer_to_binary(EditId))/binary>>;
+                                    false -> <<"Schedule New Shift">>
+                                end}
+                            </h2>
+                            <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> CloseModal() end}>{Times}</button>
+                        </div>
+
+                        <form
+                            class="stack"
+                            onSubmit={fun(E) ->
+                                E.preventDefault(),
+                                ModalSaving := true,
+                                ModalError := <<>>,
+                                Res = roster_actions:save_shift(
+                                    EditId, EditEmpId, EditDeptId, EditDate,
+                                    EditStart, EditEnd, EditBreak, EditType, EditStatus, EditNotes
+                                ),
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        ReloadGridAndForecast(),
+                                        WarnTxt = case length(maps:get(<<"warnings">>, Res, [])) > 0 of
+                                            true -> <<" (with compliance warning)">>;
+                                            false -> <<>>
+                                        end,
+                                        ActionTxt = case EditId > 0 of true -> <<"Shift updated">>; false -> <<"Shift scheduled">> end,
+                                        Toast := (<<ActionTxt/binary, WarnTxt/binary>>),
+                                        CloseModal();
+                                    false ->
+                                        ModalError := maps:get(<<"error">>, Res, <<"Could not save shift.">>)
+                                end,
+                                ModalSaving := false
+                            end}
+                        >
+                            <div class="form-grid">
+                                <label class="field">
+                                    <span>Assigned Employee</span>
+                                    <select
+                                        value={EditEmpId}
+                                        onChange={fun(E) ->
+                                            NextEmp = binary_to_integer(E.target.value),
+                                            EditEmpId := NextEmp,
+                                            RunConflictPreview(NextEmp, EditDate, EditStart, EditEnd, EditBreak, EditId)
+                                        end}
+                                    >
+                                        <option value="0">— Open / Unassigned Shift —</option>
+                                        {[
+                                            <option key={maps:get(<<"id">>, E)} value={maps:get(<<"id">>, E)}>
+                                                {maps:get(<<"name">>, E)} ({maps:get(<<"dept_code">>, E)}{MidDot}{maps:get(<<"week_hours">>, E)}/{maps:get(<<"max_hours_week">>, E)}h)
+                                            </option>
+                                            || E <- maps:get(<<"employees">>, Roster, [])
+                                        ]}
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Department</span>
+                                    <select value={EditDeptId} onChange={fun(E) -> EditDeptId := binary_to_integer(E.target.value) end}>
+                                        {[
+                                            <option key={maps:get(<<"id">>, D)} value={maps:get(<<"id">>, D)}>
+                                                {maps:get(<<"code">>, D)} — {maps:get(<<"name">>, D)}
+                                            </option>
+                                            || D <- Departments
+                                        ]}
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Work Date</span>
+                                    <select
+                                        value={EditDate}
+                                        onChange={fun(E) ->
+                                            NextDt = E.target.value,
+                                            EditDate := NextDt,
+                                            RunConflictPreview(EditEmpId, NextDt, EditStart, EditEnd, EditBreak, EditId)
+                                        end}
+                                    >
+                                        {[
+                                            <option key={maps:get(<<"date">>, D)} value={maps:get(<<"date">>, D)}>
+                                                {maps:get(<<"label">>, D)} ({maps:get(<<"date">>, D)})
+                                            </option>
+                                            || D <- Days
+                                        ]}
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Shift Type</span>
+                                    <select value={EditType} onChange={fun(E) -> EditType := E.target.value end}>
+                                        <option value="morning">Morning</option>
+                                        <option value="afternoon">Afternoon</option>
+                                        <option value="night">Night (wraps midnight)</option>
+                                        <option value="on_call">On-Call</option>
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Start Time</span>
+                                    <input
+                                        type="time"
+                                        value={EditStart}
+                                        onInput={fun(E) ->
+                                            NextSt = E.target.value,
+                                            EditStart := NextSt,
+                                            RunConflictPreview(EditEmpId, EditDate, NextSt, EditEnd, EditBreak, EditId)
+                                        end}
+                                        required
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span>End Time</span>
+                                    <input
+                                        type="time"
+                                        value={EditEnd}
+                                        onInput={fun(E) ->
+                                            NextEn = E.target.value,
+                                            EditEnd := NextEn,
+                                            RunConflictPreview(EditEmpId, EditDate, EditStart, NextEn, EditBreak, EditId)
+                                        end}
+                                        required
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span>Unpaid Break (mins)</span>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="180"
+                                        value={EditBreak}
+                                        onInput={fun(E) ->
+                                            NextBrk = binary_to_integer(E.target.value),
+                                            EditBreak := NextBrk,
+                                            RunConflictPreview(EditEmpId, EditDate, EditStart, EditEnd, NextBrk, EditId)
+                                        end}
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span>Status</span>
+                                    <select value={EditStatus} onChange={fun(E) -> EditStatus := E.target.value end}>
+                                        <option value="draft">Draft</option>
+                                        <option value="published">Published</option>
+                                        <option value="open">Open</option>
+                                    </select>
+                                </label>
+                            </div>
+
+                            <label class="field">
+                                <span>Shift Notes</span>
+                                <input
+                                    type="text"
+                                    value={EditNotes}
+                                    onInput={fun(E) -> EditNotes := E.target.value end}
+                                    placeholder="e.g. Trauma coverage, Lead handover..."
+                                />
+                            </label>
+
+                            <div class="compliance-box">
+                                <div class="small muted">
+                                    Paid duration: <strong>{maps:get(<<"hours">>, ConflictInfo, 0)}h</strong>
+                                </div>
+                                {case length(maps:get(<<"hard">>, ConflictInfo, [])) > 0 of
+                                    true ->
+                                        <div class="alert alert-danger">
+                                            <strong>Hard Conflict (blocked):</strong> {iolist_to_binary(lists:join(<<" ">>, maps:get(<<"hard">>, ConflictInfo, [])))}
+                                        </div>;
+                                    false -> undefined
+                                end}
+                                {case length(maps:get(<<"warnings">>, ConflictInfo, [])) > 0 of
+                                    true ->
+                                        <div class="alert alert-warn">
+                                            <strong>Compliance Warning:</strong> {iolist_to_binary(lists:join(<<" ">>, maps:get(<<"warnings">>, ConflictInfo, [])))}
+                                        </div>;
+                                    false -> undefined
+                                end}
+                            </div>
+
+                            {case ModalError =/= <<>> of
+                                true -> <div class="alert alert-danger">{ModalError}</div>;
+                                false -> undefined
+                            end}
+
+                            <div class="modal-foot">
+                                {case EditId > 0 of
+                                    true ->
+                                        <button
+                                            type="button"
+                                            class="btn btn-danger"
+                                            disabled={ModalSaving}
+                                            onClick={fun() ->
+                                                ModalSaving := true,
+                                                Res = roster_actions:delete_shift(EditId),
+                                                case maps:get(<<"ok">>, Res, false) of
+                                                    true ->
+                                                        ReloadGridAndForecast(),
+                                                        Toast := <<"Shift deleted.">>,
+                                                        CloseModal();
+                                                    false ->
+                                                        ModalError := maps:get(<<"error">>, Res, <<"Could not delete shift.">>)
+                                                end,
+                                                ModalSaving := false
+                                            end}
+                                        >
+                                            Delete Shift
+                                        </button>;
+                                    false -> <span></span>
+                                end}
+                                <div class="row-gap">
+                                    <button type="button" class="btn btn-ghost" onClick={fun() -> CloseModal() end}>Cancel</button>
+                                    <button
+                                        type="submit"
+                                        class="btn btn-primary"
+                                        disabled={ModalSaving orelse length(maps:get(<<"hard">>, ConflictInfo, [])) > 0}
+                                    >
+                                        {case ModalSaving of
+                                            true -> <<"Saving...">>;
+                                            false ->
+                                                case EditId > 0 of
+                                                    true -> <<"Save Changes">>;
+                                                    false -> <<"Create Shift">>
+                                                end
+                                        end}
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>;
+            false -> undefined
+        end}
+    </div>.

@@ -1,0 +1,8 @@
+{
+  "name": "site",
+  "sources": ["ui"],
+  "pages": "ui/pages",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa"
+}

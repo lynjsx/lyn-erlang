@@ -1,0 +1,19 @@
+-module(coop_store_page).
+-page("/store").
+
+store() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_store_data(maps:get(<<"id">>, M)),
+            Badges = coop_auth:member_badges(maps:get(<<"id">>, M)),
+            <Shell
+                title="Coop Online Store"
+                subtitle="Member-discounted groceries, home essentials & Appliance Loan checkout"
+                activePath="/store"
+                member={maps:get(<<"member">>, Data)}
+                badges={Badges}
+            >
+                <StorePortal initial={Data} />
+            </Shell>
+    end.

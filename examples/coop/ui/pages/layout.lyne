@@ -1,0 +1,8 @@
+-module(coop_layout).
+-layout.
+
+layout(Props) ->
+    Children = maps:get(<<"children">>, Props, undefined),
+    lyn_page:head(<<"<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">">>),
+    lyn_page:head(<<"<link rel=\"stylesheet\" href=\"/style.css\">">>),
+    <>{Children}</>.

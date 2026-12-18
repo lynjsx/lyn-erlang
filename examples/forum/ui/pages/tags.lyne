@@ -1,0 +1,97 @@
+-module(forum_tags).
+
+-page("/tags").
+tags(ReqParams) ->
+    Sort0 = forum_format:to_bin(maps:get(<<"sort">>, ReqParams, <<"popular">>)),
+    Sort = case lists:member(Sort0, [<<"popular">>, <<"trending">>, <<"name">>]) of
+        true -> Sort0;
+        false -> <<"popular">>
+    end,
+    Tags0 = forum_store:all_tags(forum_store:current_user()),
+    Tags = case Sort of
+        <<"name">> ->
+            lists:sort(fun(A, B) -> maps:get(<<"name">>, A) =< maps:get(<<"name">>, B) end, Tags0);
+        <<"trending">> ->
+            lists:sort(fun(A, B) -> maps:get(<<"recent">>, A) >= maps:get(<<"recent">>, B) end, Tags0);
+        _ ->
+            Tags0
+    end,
+    Max = lists:max([1 | [maps:get(<<"count">>, T, 0) || T <- Tags]]),
+    lyn_page:title(forum_format:page_title(<<"Tags">>)),
+    SortTabs = [{<<"popular">>, <<"Popular">>}, {<<"trending">>, <<"Trending">>}, {<<"name">>, <<"A–Z">>}],
+    <div class="content-wide">
+        <div class="page-head">
+            <h1>Tags</h1>
+            <nav class="tabs small">
+                {[
+                    <a class={case Sort =:= K of true -> <<"tab on">>; false -> <<"tab">> end} href={<<"/tags?sort=", K/binary>>}>{L}</a>
+                    || {K, L} <- SortTabs
+                ]}
+            </nav>
+        </div>
+        <div class="tag-grid">
+            {[
+                begin
+                    TName = maps:get(<<"name">>, T),
+                    TCnt = maps:get(<<"count">>, T, 0),
+                    TRec = maps:get(<<"recent">>, T, 0),
+                    W = round(30 + 70 * TCnt / Max),
+                    <a class="tag-card" href={<<"/tag/", (forum_format:urlencode(TName))/binary>>} style={<<"--w: ", (integer_to_binary(W))/binary, "%">>}>
+                        <span class="tag">#{TName}</span>
+                        <span class="muted small">{maps:get(<<"description">>, T, <<>>)}</span>
+                        <span class="tag-card-meter"></span>
+                        <span class="small">{TCnt} threads{forum_format:sep()}{TRec} this fortnight</span>
+                    </a>
+                end
+                || T <- Tags
+            ]}
+        </div>
+    </div>.
+
+-page("/tag/:name").
+tag_page(ReqParams) ->
+    Viewer = forum_store:current_user(),
+    Name = forum_format:to_bin(maps:get(<<"name">>, ReqParams, <<>>)),
+    Sort = forum_format:to_bin(maps:get(<<"sort">>, ReqParams, <<"hot">>)),
+    Filter = forum_format:to_bin(maps:get(<<"filter">>, ReqParams, <<>>)),
+    Page = max(1, forum_format:to_int(maps:get(<<"page">>, ReqParams, 1), 1)),
+    case forum_store:tag_description(Name) of
+        undefined ->
+            forum_not_found:not_found_body();
+        Desc ->
+            Feed = forum_store:thread_feed(Viewer, #{
+                <<"tag">> => Name,
+                <<"sort">> => Sort,
+                <<"filter">> => Filter,
+                <<"page">> => Page,
+                <<"pinFirst">> => false
+            }),
+            lyn_page:title(forum_format:page_title(<<"#", Name/binary>>)),
+            Enc = forum_format:urlencode(Name),
+            <div class="with-sidebar">
+                <div class="content">
+                    <div class="page-head">
+                        <h1><span class="tag tag-lg">#{Name}</span></h1>
+                        <span class="muted">
+                            {case Desc of <<>> -> <<>>; _ -> <<Desc/binary, (forum_format:sep())/binary>> end}
+                            {maps:get(<<"total">>, Feed)} threads{forum_format:sep()}<a href={<<"/search?q=tag:", Enc/binary>>}>search within</a>
+                        </span>
+                    </div>
+                    {forum_thread:feed_tabs(#{
+                        <<"base">> => <<"/tag/", Enc/binary>>,
+                        <<"sort">> => Sort,
+                        <<"filter">> => Filter,
+                        <<"signedIn">> => Viewer =/= undefined
+                    })}
+                    {forum_thread:thread_list(#{
+                        <<"threads">> => maps:get(<<"threads">>, Feed)
+                    })}
+                    {forum_ui:pagination(#{
+                        <<"page">> => Page,
+                        <<"pages">> => maps:get(<<"pages">>, Feed),
+                        <<"base">> => <<"/tag/", Enc/binary, "?sort=", Sort/binary>>
+                    })}
+                </div>
+                {forum_sidebar:sidebar(#{<<"viewer">> => Viewer})}
+            </div>
+    end.

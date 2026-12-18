@@ -1,0 +1,244 @@
+-module(lyn_cache).
+-behaviour(gen_server).
+
+%% Multi-driver Cache (`ets`, `file`, and pure-Erlang TCP `redis` RESP store):
+%%   get/1, get/2, put/2, put/3, remember/3, forget/1, flush/0, increment/2, use_driver/1.
+
+-include("lyn.hrl").
+
+-export([
+    start_link/0,
+    use_driver/1,
+    get/1, get/2,
+    put/2, put/3,
+    remember/3,
+    forget/1,
+    flush/0,
+    increment/1, increment/2,
+    init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
+]).
+
+-define(TAB, lyn_cache_tab).
+
+start_link() ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+
+use_driver(DriverSpec) ->
+    lyn_state:put_global(cache, driver, DriverSpec),
+    ok.
+
+current_driver() ->
+    case lyn_state:get_global(cache, driver) of
+        undefined ->
+            case lyn_project:current() of
+                #{config := #lyn_config{cache_driver = <<"file">>, cache_file_dir = Dir} = Cfg} ->
+                    {file, binary_to_list(lyn_config:resolve_path(Cfg, Dir))};
+                #{config := #lyn_config{cache_driver = <<"redis">>, redis_url = Url}} when Url =/= undefined ->
+                    {redis, Url};
+                _ ->
+                    ets
+            end;
+        D -> D
+    end.
+
+get(Key) -> ?MODULE:get(Key, undefined).
+get(Key0, Default) ->
+    Key = to_bin(Key0),
+    case current_driver() of
+        ets -> ets_get(Key, Default);
+        {file, Dir} -> file_get(Dir, Key, Default);
+        {redis, Url} -> redis_get(Url, Key, Default)
+    end.
+
+put(Key, Val) -> ?MODULE:put(Key, Val, 3600).
+put(Key0, Val, TtlSec) ->
+    Key = to_bin(Key0),
+    case current_driver() of
+        ets -> ets_put(Key, Val, TtlSec);
+        {file, Dir} -> file_put(Dir, Key, Val, TtlSec);
+        {redis, Url} -> redis_put(Url, Key, Val, TtlSec)
+    end.
+
+remember(Key0, TtlSec, ComputeFun) when is_function(ComputeFun, 0) ->
+    Key = to_bin(Key0),
+    Sentinel = '$lyn_cache_miss',
+    case ?MODULE:get(Key, Sentinel) of
+        Sentinel ->
+            Val = ComputeFun(),
+            ?MODULE:put(Key, Val, TtlSec),
+            Val;
+        Cached ->
+            Cached
+    end.
+
+forget(Key0) ->
+    Key = to_bin(Key0),
+    case current_driver() of
+        ets -> ensure_tab(), ets:delete(?TAB, Key), ok;
+        {file, Dir} -> _ = file:delete(cache_file_path(Dir, Key)), ok;
+        {redis, Url} -> _ = redis_cmd(Url, [<<"DEL">>, Key]), ok
+    end.
+
+flush() ->
+    case current_driver() of
+        ets -> ensure_tab(), ets:delete_all_objects(?TAB), ok;
+        {file, Dir} ->
+            lists:foreach(fun file:delete/1, filelib:wildcard(filename:join(Dir, "*.cache"))),
+            ok;
+        {redis, Url} -> _ = redis_cmd(Url, [<<"FLUSHDB">>]), ok
+    end.
+
+increment(Key) -> increment(Key, 1).
+increment(Key0, Delta) ->
+    Key = to_bin(Key0),
+    Cur = case ?MODULE:get(Key, 0) of
+        N when is_integer(N) -> N;
+        _ -> 0
+    end,
+    Next = Cur + Delta,
+    ?MODULE:put(Key, Next, 3600),
+    Next.
+
+%% ETS driver
+ets_get(Key, Default) ->
+    ensure_tab(),
+    Now = erlang:system_time(second),
+    case ets:lookup(?TAB, Key) of
+        [{_, Val, Exp}] when Exp =:= infinity orelse Now =< Exp -> Val;
+        [{_, _, _}] -> ets:delete(?TAB, Key), Default;
+        [] -> Default
+    end.
+
+ets_put(Key, Val, TtlSec) ->
+    ensure_tab(),
+    Exp = case TtlSec of
+        infinity -> infinity;
+        N when is_integer(N) -> erlang:system_time(second) + N
+    end,
+    ets:insert(?TAB, {Key, Val, Exp}),
+    ok.
+
+%% File driver
+cache_file_path(Dir, Key) ->
+    Hash = hex(crypto:hash(sha256, Key)),
+    filename:join(Dir, binary_to_list(Hash) ++ ".cache").
+
+file_get(Dir, Key, Default) ->
+    Path = cache_file_path(Dir, Key),
+    case file:read_file(Path) of
+        {ok, Bin} ->
+            try
+                {Exp, Val} = binary_to_term(Bin, [safe]),
+                Now = erlang:system_time(second),
+                case Exp =:= infinity orelse Now =< Exp of
+                    true -> Val;
+                    false -> _ = file:delete(Path), Default
+                end
+            catch
+                _:_ -> Default
+            end;
+        _ -> Default
+    end.
+
+file_put(Dir, Key, Val, TtlSec) ->
+    Path = cache_file_path(Dir, Key),
+    ok = filelib:ensure_dir(Path),
+    Exp = case TtlSec of infinity -> infinity; N -> erlang:system_time(second) + N end,
+    Bin = term_to_binary({Exp, Val}),
+    Tmp = Path ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])),
+    ok = file:write_file(Tmp, Bin),
+    ok = file:rename(Tmp, Path),
+    ok.
+
+%% Pure-Erlang TCP Redis RESP client
+redis_get(Url, Key, Default) ->
+    case redis_cmd(Url, [<<"GET">>, Key]) of
+        {ok, undefined} -> Default;
+        {ok, Bin} ->
+            case lyn_json:decode_safe(Bin) of
+                {ok, Val} -> Val;
+                _ -> Bin
+            end;
+        _ -> Default
+    end.
+
+redis_put(Url, Key, Val, TtlSec) ->
+    Payload = lyn_json:encode(Val),
+    Cmd = case TtlSec of
+        infinity -> [<<"SET">>, Key, Payload];
+        N -> [<<"SET">>, Key, Payload, <<"EX">>, integer_to_binary(max(1, N))]
+    end,
+    _ = redis_cmd(Url, Cmd),
+    ok.
+
+redis_cmd(Url, Args) ->
+    #{host := Host0} = Parsed = uri_string:parse(to_bin(Url)),
+    Host = binary_to_list(to_bin(Host0)),
+    Port = maps:get(port, Parsed, 6379),
+    case gen_tcp:connect(Host, Port, [binary, {active, false}], 3000) of
+        {ok, Sock} ->
+            try
+                Frame = encode_resp(Args),
+                ok = gen_tcp:send(Sock, Frame),
+                read_resp(Sock)
+            after
+                gen_tcp:close(Sock)
+            end;
+        Err -> Err
+    end.
+
+encode_resp(Args) ->
+    Count = integer_to_binary(length(Args)),
+    Body = [[<<"$">>, integer_to_binary(byte_size(A)), <<"\r\n">>, A, <<"\r\n">>] || A <- Args],
+    iolist_to_binary([<<"*">>, Count, <<"\r\n">>, Body]).
+
+read_resp(Sock) ->
+    case gen_tcp:recv(Sock, 0, 3000) of
+        {ok, <<"+", Rest/binary>>} -> {ok, hd(binary:split(Rest, <<"\r\n">>))};
+        {ok, <<"$-1", _/binary>>} -> {ok, undefined};
+        {ok, <<"$", Rest/binary>>} ->
+            case binary:split(Rest, <<"\r\n">>) of
+                [LenBin, Data0] ->
+                    Len = binary_to_integer(LenBin),
+                    {ok, binary:part(Data0, 0, min(Len, byte_size(Data0)))};
+                _ -> {error, malformed}
+            end;
+        {ok, <<":", Rest/binary>>} -> {ok, binary_to_integer(hd(binary:split(Rest, <<"\r\n">>)))};
+        {ok, <<"-", Rest/binary>>} -> {error, hd(binary:split(Rest, <<"\r\n">>))};
+        Err -> Err
+    end.
+
+init([]) ->
+    ensure_tab(),
+    erlang:send_after(60000, self(), sweep),
+    {ok, #{}}.
+
+handle_call(_Req, _From, State) -> {reply, ok, State}.
+handle_cast(_Msg, State) -> {noreply, State}.
+handle_info(sweep, State) ->
+    Now = erlang:system_time(second),
+    ets:foldl(
+        fun({K, _, Exp}, _) when is_integer(Exp), Exp < Now -> ets:delete(?TAB, K);
+           (_, _) -> ok
+        end,
+        ok,
+        ?TAB
+    ),
+    erlang:send_after(60000, self(), sweep),
+    {noreply, State}.
+terminate(_, _) -> ok.
+
+ensure_tab() ->
+    case ets:whereis(?TAB) of
+        undefined ->
+            try ets:new(?TAB, [named_table, public, set, {read_concurrency, true}, {write_concurrency, true}]) catch error:badarg -> ok end;
+        _ -> ok
+    end.
+
+hex(Bin) -> <<<<(hc(X bsr 4)), (hc(X band 15))>> || <<X>> <= Bin>>.
+hc(N) when N < 10 -> $0 + N;
+hc(N) -> $a + (N - 10).
+
+to_bin(B) when is_binary(B) -> B;
+to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
+to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).

@@ -1,0 +1,234 @@
+-module(forum_format).
+
+now_ts() ->
+    erlang:system_time(second).
+
+dot() -> <<194, 183>>.
+sep() -> <<32, 194, 183, 32>>.
+times() -> <<195, 151>>.
+page_title(Prefix) -> <<Prefix/binary, 32, 194, 183, 32, "Agora">>.
+
+to_bin(undefined) -> <<>>;
+to_bin(nil) -> <<>>;
+to_bin(null) -> <<>>;
+to_bin(B) when is_binary(B) -> B;
+to_bin(I) when is_integer(I) -> integer_to_binary(I);
+to_bin(F) when is_float(F) -> float_to_binary(F, [{decimals, 1}]);
+to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
+to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).
+
+to_int(I, _Def) when is_integer(I) -> I;
+to_int(F, _Def) when is_float(F) -> trunc(F);
+to_int(B, Def) when is_binary(B) ->
+    try binary_to_integer(string:trim(B)) catch _:_ -> Def end;
+to_int(L, Def) when is_list(L) ->
+    try list_to_integer(string:trim(L)) catch _:_ -> Def end;
+to_int(_, Def) -> Def.
+
+to_bool(true) -> true;
+to_bool(1) -> true;
+to_bool(<<"1">>) -> true;
+to_bool(<<"true">>) -> true;
+to_bool(_) -> false.
+
+ago(Ts, Now) ->
+    D = max(0, Now - Ts),
+    if
+        D < 45 -> <<"just now">>;
+        D < 3600 -> <<(integer_to_binary((D + 30) div 60))/binary, "m ago">>;
+        D < 86400 -> <<(integer_to_binary(D div 3600))/binary, "h ago">>;
+        D < 86400 * 30 -> <<(integer_to_binary(D div 86400))/binary, "d ago">>;
+        D < 86400 * 365 -> <<(integer_to_binary(D div (86400 * 30)))/binary, "mo ago">>;
+        true -> <<(integer_to_binary(D div (86400 * 365)))/binary, "y ago">>
+    end.
+
+when_label(Ts, Now) ->
+    D = max(0, Now - Ts),
+    if
+        D < 45 -> <<"just now">>;
+        D < 3600 -> <<(integer_to_binary((D + 30) div 60))/binary, "m ago">>;
+        D < 86400 -> <<(integer_to_binary(D div 3600))/binary, "h ago">>;
+        D < 86400 * 7 -> <<(integer_to_binary(D div 86400))/binary, "d ago">>;
+        D < 86400 * 300 -> utc_month_day(Ts, false);
+        true -> utc_month_day(Ts, true)
+    end.
+
+utc_iso(Ts) ->
+    {{Y, Mo, D}, {H, Mi, S}} = calendar:system_time_to_universal_time(Ts, second),
+    <<(pad4(Y))/binary, "-", (pad2(Mo))/binary, "-", (pad2(D))/binary, "T",
+      (pad2(H))/binary, ":", (pad2(Mi))/binary, ":", (pad2(S))/binary, "Z">>.
+
+utc_title(Ts) ->
+    {{Y, Mo, D}, {H, Mi, _}} = calendar:system_time_to_universal_time(Ts, second),
+    Dow = day_name(calendar:day_of_the_week({Y, Mo, D})),
+    <<(Dow)/binary, ", ", (month_name(Mo))/binary, " ", (integer_to_binary(D))/binary, " ",
+      (integer_to_binary(Y))/binary, 32, 194, 183, 32, (pad2(H))/binary, ":", (pad2(Mi))/binary, " UTC">>.
+
+utc_rev_when(Ts) ->
+    {{Y, Mo, D}, {H, Mi, _}} = calendar:system_time_to_universal_time(Ts, second),
+    <<(month_name(Mo))/binary, " ", (integer_to_binary(D))/binary, ", ", (integer_to_binary(Y))/binary,
+      " ", (pad2(H))/binary, ":", (pad2(Mi))/binary, " UTC">>.
+
+utc_month_day(Ts, WithYear) ->
+    {{Y, Mo, D}, _} = calendar:system_time_to_universal_time(Ts, second),
+    Base = <<(month_name(Mo))/binary, " ", (integer_to_binary(D))/binary>>,
+    case WithYear of
+        true -> <<Base/binary, ", ", (integer_to_binary(Y))/binary>>;
+        false -> Base
+    end.
+
+utc_rss(Ts) ->
+    {{Y, Mo, D}, {H, Mi, S}} = calendar:system_time_to_universal_time(Ts, second),
+    Dow = day_name(calendar:day_of_the_week({Y, Mo, D})),
+    <<Dow/binary, ", ", (pad2(D))/binary, " ", (month_name(Mo))/binary, " ", (integer_to_binary(Y))/binary,
+      " ", (pad2(H))/binary, ":", (pad2(Mi))/binary, ":", (pad2(S))/binary, " +0000">>.
+
+parse_ymd_ts(Bin) ->
+    case re:run(string:trim(Bin), <<"^(\\d{4})-(\\d{2})-(\\d{2})$">>, [{capture, [1, 2, 3], binary}]) of
+        {match, [YB, MB, DB]} ->
+            try
+                Y = binary_to_integer(YB),
+                M = binary_to_integer(MB),
+                D = binary_to_integer(DB),
+                Secs = calendar:datetime_to_gregorian_seconds({{Y, M, D}, {0, 0, 0}}) - 62167219200,
+                max(0, Secs)
+            catch
+                _:_ -> 0
+            end;
+        nomatch ->
+            0
+    end.
+
+day_name(1) -> <<"Mon">>;
+day_name(2) -> <<"Tue">>;
+day_name(3) -> <<"Wed">>;
+day_name(4) -> <<"Thu">>;
+day_name(5) -> <<"Fri">>;
+day_name(6) -> <<"Sat">>;
+day_name(7) -> <<"Sun">>.
+
+month_name(1) -> <<"Jan">>;
+month_name(2) -> <<"Feb">>;
+month_name(3) -> <<"Mar">>;
+month_name(4) -> <<"Apr">>;
+month_name(5) -> <<"May">>;
+month_name(6) -> <<"Jun">>;
+month_name(7) -> <<"Jul">>;
+month_name(8) -> <<"Aug">>;
+month_name(9) -> <<"Sep">>;
+month_name(10) -> <<"Oct">>;
+month_name(11) -> <<"Nov">>;
+month_name(12) -> <<"Dec">>.
+
+pad2(N) when N < 10 -> <<"0", (integer_to_binary(N))/binary>>;
+pad2(N) -> integer_to_binary(N).
+
+pad4(N) ->
+    B = integer_to_binary(N),
+    case byte_size(B) of
+        1 -> <<"000", B/binary>>;
+        2 -> <<"00", B/binary>>;
+        3 -> <<"0", B/binary>>;
+        _ -> B
+    end.
+
+short_num(N) when abs(N) >= 1000000 ->
+    V = round(N / 100000.0) / 10.0,
+    <<(fmt_tenth(V))/binary, "M">>;
+short_num(N) when abs(N) >= 1000 ->
+    V = round(N / 100.0) / 10.0,
+    <<(fmt_tenth(V))/binary, "k">>;
+short_num(N) ->
+    integer_to_binary(N).
+
+fmt_tenth(F) ->
+    T = trunc(F),
+    case F == T of
+        true -> integer_to_binary(T);
+        false -> float_to_binary(F, [{decimals, 1}])
+    end.
+
+plural(1, Word, _Many) ->
+    <<"1 ", Word/binary>>;
+plural(N, Word, <<>>) ->
+    <<(short_num(N))/binary, " ", Word/binary, "s">>;
+plural(N, _Word, Many) ->
+    <<(short_num(N))/binary, " ", Many/binary>>.
+
+initials(Name0) ->
+    Name = string:trim(to_bin(Name0)),
+    case Name of
+        <<>> -> <<"?">>;
+        _ ->
+            Parts = binary:split(Name, <<" ">>, [global, trim_all]),
+            case Parts of
+                [] -> <<"?">>;
+                [One] -> string:uppercase(string:slice(One, 0, 1));
+                [First | _] ->
+                    Last = lists:last(Parts),
+                    string:uppercase(<<(string:slice(First, 0, 1))/binary, (string:slice(Last, 0, 1))/binary>>)
+            end
+    end.
+
+trust_name(0) -> <<"New">>;
+trust_name(1) -> <<"Basic">>;
+trust_name(2) -> <<"Member">>;
+trust_name(3) -> <<"Regular">>;
+trust_name(_) -> <<"Leader">>.
+
+percent(_Part, Total) when Total =< 0 -> 0;
+percent(Part, Total) -> round(Part * 100 / Total).
+
+slugify(Bin) ->
+    Lower = string:lowercase(to_bin(Bin)),
+    Rep = re:replace(Lower, <<"[^a-z0-9]+">>, <<"-">>, [global, {return, binary}]),
+    Trim = string:trim(Rep, both, "-"),
+    case Trim of
+        <<>> -> <<"thread">>;
+        _ -> binary:part(Trim, 0, min(80, byte_size(Trim)))
+    end.
+
+safe_next(Next0) ->
+    Next = to_bin(Next0),
+    case Next of
+        <<"//", _/binary>> -> <<"/">>;
+        <<"/login", _/binary>> -> <<"/">>;
+        <<"/signup", _/binary>> -> <<"/">>;
+        <<"/", _/binary>> -> Next;
+        _ -> <<"/">>
+    end.
+
+urlencode(Bin) ->
+    list_to_binary(uri_string:quote(binary_to_list(to_bin(Bin)))).
+
+notif_text(Type, ActorName, Detail) ->
+    Who = case ActorName of
+        <<>> -> <<"Agora">>;
+        undefined -> <<"Agora">>;
+        N -> N
+    end,
+    case Type of
+        <<"reply">> -> <<Who/binary, " replied to your thread">>;
+        <<"reply_post">> -> <<Who/binary, " replied to your post">>;
+        <<"quote">> -> <<Who/binary, " quoted you">>;
+        <<"mention">> -> <<Who/binary, " mentioned you">>;
+        <<"watching">> -> <<Who/binary, " posted in a thread you watch">>;
+        <<"reaction">> -> <<Who/binary, " reacted ", Detail/binary, " to your post">>;
+        <<"accepted">> -> <<Who/binary, " accepted your answer ✅">>;
+        <<"badge">> -> <<"You earned the badge ", Detail/binary>>;
+        <<"trust">> -> Detail;
+        <<"mod">> -> Detail;
+        _ -> Detail
+    end.
+
+notif_icon(<<"reply">>) -> <<"↩">>;
+notif_icon(<<"reply_post">>) -> <<"↩">>;
+notif_icon(<<"watching">>) -> <<"↩">>;
+notif_icon(<<"quote">>) -> <<"❝">>;
+notif_icon(<<"mention">>) -> <<"@">>;
+notif_icon(<<"reaction">>) -> <<"♥">>;
+notif_icon(<<"accepted">>) -> <<"✓">>;
+notif_icon(<<"badge">>) -> <<"★">>;
+notif_icon(<<"trust">>) -> <<"▲">>;
+notif_icon(<<"mod">>) -> <<"⚑">>;
+notif_icon(_) -> <<"•">>.

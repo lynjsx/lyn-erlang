@@ -1,0 +1,23 @@
+-module(coop_savings).
+-page("/savings").
+
+savings() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            case coop_store:get_savings_page_data(maps:get(<<"id">>, M)) of
+                undefined ->
+                    lyn_page:redirect(<<"/login">>),
+                    <<>>;
+                Data ->
+                    <Shell
+                        title="Savings & Share Capital"
+                        subtitle="Deposit, withdraw, transfer between CBU/Savings/Time Deposit, and post dividends"
+                        activePath="/savings"
+                        member={maps:get(<<"member">>, Data)}
+                        badges={coop_auth:member_badges(maps:get(<<"id">>, M))}
+                    >
+                        <SavingsManager initial={Data} />
+                    </Shell>
+            end
+    end.

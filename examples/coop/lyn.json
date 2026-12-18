@@ -1,0 +1,10 @@
+{
+  "name": "coop",
+  "sources": ["ui"],
+  "pages": "ui/pages",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "database": "data/coop.sqlite",
+  "navigation": "spa",
+  "bootstrap": "bootstrap.erl"
+}

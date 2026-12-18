@@ -1,0 +1,49 @@
+-module(forum_bookmarks).
+
+-page("/bookmarks").
+bookmarks(_ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fbookmarks">>),
+            <div />;
+        User ->
+            List = forum_store:user_bookmarks(maps:get(<<"id">>, User)),
+            lyn_page:title(forum_format:page_title(<<"Bookmarks">>)),
+            <div class="content-narrow">
+                <div class="page-head">
+                    <h1>Bookmarks</h1>
+                    <span class="muted">{length(List)} saved posts</span>
+                </div>
+                {case length(List) =:= 0 of
+                    true ->
+                        forum_ui:empty_state(#{
+                            <<"title">> => <<"No bookmarks yet">>,
+                            <<"text">> => <<"Use the ☆ under any post to save it here.">>
+                        });
+                    false ->
+                        <ol class="post-list">
+                            {[
+                                begin
+                                    Au = maps:get(<<"author">>, B),
+                                    Num = maps:get(<<"number">>, B, 1),
+                                    <li class="post-list-item">
+                                        {forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, Au), <<"hue">> => maps:get(<<"hue">>, Au), <<"size">> => <<"sm">>})}
+                                        <div>
+                                            <a class="post-list-title" href={<<"/p/", (integer_to_binary(maps:get(<<"postId">>, B)))/binary>>}>
+                                                {maps:get(<<"title">>, B)}{case Num > 1 of true -> <<(forum_format:sep())/binary, "#", (integer_to_binary(Num))/binary>>; false -> <<>> end}
+                                            </a>
+                                            <p class="muted">{maps:get(<<"excerpt">>, B)}</p>
+                                            <div class="thread-meta">
+                                                <span>{maps:get(<<"name">>, Au)}</span>{<<" ">>}
+                                                {forum_ui:when_time(#{<<"ts">> => maps:get(<<"postedAt">>, B), <<"prefix">> => <<"posted ">>})}{<<" ">>}
+                                                {forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, B), <<"prefix">> => <<"saved ">>})}
+                                            </div>
+                                        </div>
+                                    </li>
+                                end
+                                || B <- List
+                            ]}
+                        </ol>
+                end}
+            </div>
+    end.

@@ -1,0 +1,2690 @@
+-module(coop_store).
+
+%% BayaniCoop SQLite data layer: complete port of phpeir/examples/coop/ui/Data/store.lyn
+%% backed by transactional SQLite via `lyn_db`.
+
+%% --- Low-level SQLite persistence helpers ---
+
+decode_rows(Rows) ->
+    [lyn_json:decode(maps:get(<<"payload">>, R)) || R <- Rows].
+
+load_state(Key, Default) ->
+    case lyn_db:query_one(<<"SELECT \"value\" FROM \"coop_state\" WHERE \"key\" = ?">>, [Key]) of
+        undefined -> Default;
+        #{<<"value">> := V} -> lyn_json:decode(V)
+    end.
+
+save_state(Key, Val) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"coop_state\" (\"key\", \"value\") VALUES (?, ?)">>,
+        [Key, lyn_json:encode(Val)]
+    ),
+    ok.
+
+next_id(Field) ->
+    NextIds = load_state(<<"nextIds">>, #{}),
+    Id = coop_format:to_int(maps:get(Field, NextIds, 1)),
+    save_state(<<"nextIds">>, NextIds#{Field => Id + 1}),
+    Id.
+
+load_members() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"members\" ORDER BY \"id\" ASC">>)).
+
+load_member(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"members\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_member(M) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"members\" "
+          "(\"id\", \"member_no\", \"full_name\", \"email\", \"status\", \"is_director\", \"board_role\", "
+          "\"is_employee\", \"staff_role\", \"share_capital\", \"savings_balance\", \"payload\") "
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, M),
+            maps:get(<<"memberCode">>, M, undefined),
+            maps:get(<<"name">>, M, undefined),
+            maps:get(<<"email">>, M, undefined),
+            maps:get(<<"status">>, M, undefined),
+            bool_int(maps:get(<<"isDirector">>, M, false)),
+            maps:get(<<"boardRole">>, M, undefined),
+            bool_int(maps:get(<<"isEmployee">>, M, false)),
+            maps:get(<<"staffRole">>, M, undefined),
+            maps:get(<<"shareCapital">>, M, 0),
+            maps:get(<<"regularSavings">>, M, 0),
+            lyn_json:encode(M)
+        ]
+    ),
+    ok.
+
+load_loan_configs() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"loan_configs\" ORDER BY \"id\" ASC">>)).
+
+load_loan_config(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"loan_configs\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_loan_config_row(C) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"loan_configs\" "
+          "(\"id\", \"code\", \"name\", \"category\", \"interest_rate\", \"max_amount\", \"payload\") "
+          "VALUES (?, ?, ?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, C),
+            maps:get(<<"code">>, C, undefined),
+            maps:get(<<"name">>, C, undefined),
+            maps:get(<<"interestMethod">>, C, undefined),
+            maps:get(<<"interestRateAnnual">>, C, 0),
+            maps:get(<<"maxAmount">>, C, 0),
+            lyn_json:encode(C)
+        ]
+    ),
+    ok.
+
+load_loans() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"loans\" ORDER BY \"id\" DESC">>)).
+
+load_loan(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"loans\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_loan(L) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"loans\" "
+          "(\"id\", \"loan_no\", \"member_id\", \"config_id\", \"principal\", \"balance\", \"status\", \"payload\") "
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, L),
+            maps:get(<<"loanNumber">>, L, undefined),
+            maps:get(<<"memberId">>, L, undefined),
+            maps:get(<<"configId">>, L, undefined),
+            maps:get(<<"principal">>, L, 0),
+            maps:get(<<"remainingBalance">>, L, 0),
+            maps:get(<<"status">>, L, undefined),
+            lyn_json:encode(L)
+        ]
+    ),
+    ok.
+
+load_co_makers() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"co_maker_requests\" ORDER BY \"id\" DESC">>)).
+
+load_co_maker(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"co_maker_requests\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_co_maker(R) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"co_maker_requests\" "
+          "(\"id\", \"loan_id\", \"co_maker_id\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, R),
+            maps:get(<<"loanId">>, R, undefined),
+            maps:get(<<"coMakerId">>, R, undefined),
+            maps:get(<<"status">>, R, undefined),
+            lyn_json:encode(R)
+        ]
+    ),
+    ok.
+
+load_products() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"store_products\" ORDER BY \"id\" ASC">>)).
+
+load_product(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"store_products\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_product_row(P) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"store_products\" "
+          "(\"id\", \"sku\", \"name\", \"category\", \"price\", \"stock\", \"payload\") VALUES (?, ?, ?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, P),
+            maps:get(<<"sku">>, P, undefined),
+            maps:get(<<"name">>, P, undefined),
+            maps:get(<<"category">>, P, undefined),
+            maps:get(<<"memberPrice">>, P, 0),
+            maps:get(<<"stock">>, P, 0),
+            lyn_json:encode(P)
+        ]
+    ),
+    ok.
+
+load_orders() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"store_orders\" ORDER BY \"id\" DESC">>)).
+
+load_order(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"store_orders\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_order(O) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"store_orders\" "
+          "(\"id\", \"order_no\", \"member_id\", \"total\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, O),
+            maps:get(<<"orderNumber">>, O, undefined),
+            maps:get(<<"memberId">>, O, undefined),
+            maps:get(<<"totalAmount">>, O, 0),
+            maps:get(<<"status">>, O, undefined),
+            lyn_json:encode(O)
+        ]
+    ),
+    ok.
+
+load_vouchers() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"petty_cash_vouchers\" ORDER BY \"id\" DESC">>)).
+
+load_voucher(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"petty_cash_vouchers\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_voucher(V) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"petty_cash_vouchers\" "
+          "(\"id\", \"voucher_no\", \"amount\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, V),
+            maps:get(<<"voucherNo">>, V, undefined),
+            maps:get(<<"amount">>, V, 0),
+            maps:get(<<"status">>, V, undefined),
+            lyn_json:encode(V)
+        ]
+    ),
+    ok.
+
+load_replenishments() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"petty_cash_replenishments\" ORDER BY \"id\" DESC">>)).
+
+save_replenishment(R) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"petty_cash_replenishments\" "
+          "(\"id\", \"amount\", \"status\", \"payload\") VALUES (?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, R),
+            maps:get(<<"amount">>, R, 0),
+            <<"completed">>,
+            lyn_json:encode(R)
+        ]
+    ),
+    ok.
+
+load_resolutions() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"board_resolutions\" ORDER BY \"id\" DESC">>)).
+
+load_resolution(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"board_resolutions\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_resolution(B) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"board_resolutions\" "
+          "(\"id\", \"resolution_no\", \"title\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, B),
+            maps:get(<<"code">>, B, undefined),
+            maps:get(<<"title">>, B, undefined),
+            maps:get(<<"status">>, B, undefined),
+            lyn_json:encode(B)
+        ]
+    ),
+    ok.
+
+load_raffles() ->
+    decode_rows(lyn_db:query(
+        <<"SELECT \"payload\" FROM \"raffles\" ORDER BY CASE WHEN \"status\" = 'open' THEN 0 ELSE 1 END, \"id\" DESC">>
+    )).
+
+load_raffle(Id0) ->
+    Id = coop_format:to_int(Id0),
+    case lyn_db:query_one(<<"SELECT \"payload\" FROM \"raffles\" WHERE \"id\" = ?">>, [Id]) of
+        undefined -> undefined;
+        #{<<"payload">> := P} -> lyn_json:decode(P)
+    end.
+
+save_raffle(Raf) ->
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"raffles\" "
+          "(\"id\", \"title\", \"ticket_price\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)">>,
+        [
+            maps:get(<<"id">>, Raf),
+            maps:get(<<"title">>, Raf, undefined),
+            0,
+            maps:get(<<"status">>, Raf, undefined),
+            lyn_json:encode(Raf)
+        ]
+    ),
+    ok.
+
+load_savings_txns() ->
+    decode_rows(lyn_db:query(<<"SELECT \"payload\" FROM \"savings_txns\" ORDER BY \"id\" DESC">>)).
+
+load_member_savings_txns(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    decode_rows(lyn_db:query(
+        <<"SELECT \"payload\" FROM \"savings_txns\" WHERE \"member_id\" = ? ORDER BY \"id\" DESC">>,
+        [MemberId]
+    )).
+
+load_audit_logs(Limit) ->
+    decode_rows(lyn_db:query(
+        <<"SELECT \"payload\" FROM \"audit_logs\" ORDER BY \"id\" DESC LIMIT ?">>,
+        [Limit]
+    )).
+
+add_audit(ActorName, Action, Target, Detail) ->
+    Id = next_id(<<"audit">>),
+    Now = coop_format:now_iso(),
+    Entry = #{
+        <<"id">> => Id,
+        <<"actorName">> => coop_format:to_bin(ActorName),
+        <<"action">> => coop_format:to_bin(Action),
+        <<"target">> => coop_format:to_bin(Target),
+        <<"detail">> => coop_format:to_bin(Detail),
+        <<"createdAt">> => Now
+    },
+    lyn_db:execute(
+        <<"INSERT INTO \"audit_logs\" (\"id\", \"actor_id\", \"action\", \"entity\", \"created_at\", \"payload\") "
+          "VALUES (?, ?, ?, ?, ?, ?)">>,
+        [Id, undefined, Action, Target, Now, lyn_json:encode(Entry)]
+    ),
+    ok.
+
+add_savings_txn(Member, AccountType, TxnType, Amount, BalanceAfter, Reference, Note) ->
+    Id = next_id(<<"txn">>),
+    Now = coop_format:now_iso(),
+    AmtR = coop_format:round2(Amount),
+    BalR = coop_format:round2(BalanceAfter),
+    Entry = #{
+        <<"id">> => Id,
+        <<"memberId">> => maps:get(<<"id">>, Member),
+        <<"memberName">> => maps:get(<<"name">>, Member),
+        <<"accountType">> => coop_format:to_bin(AccountType),
+        <<"txnType">> => coop_format:to_bin(TxnType),
+        <<"amount">> => AmtR,
+        <<"balanceAfter">> => BalR,
+        <<"reference">> => coop_format:to_bin(Reference),
+        <<"note">> => coop_format:to_bin(Note),
+        <<"createdAt">> => Now
+    },
+    lyn_db:execute(
+        <<"INSERT INTO \"savings_txns\" "
+          "(\"id\", \"member_id\", \"type\", \"amount\", \"balance_after\", \"created_at\", \"payload\") "
+          "VALUES (?, ?, ?, ?, ?, ?, ?)">>,
+        [Id, maps:get(<<"id">>, Member), TxnType, AmtR, BalR, Now, lyn_json:encode(Entry)]
+    ),
+    ok.
+
+new_session(Member) ->
+    Sid = hex_bytes(crypto:strong_rand_bytes(24)),
+    Now = coop_format:now_iso(),
+    MemberId = maps:get(<<"id">>, Member),
+    Payload = #{<<"memberId">> => MemberId, <<"createdAt">> => Now},
+    lyn_db:execute(
+        <<"INSERT OR REPLACE INTO \"sessions\" (\"sid\", \"member_id\", \"created_at\", \"payload\") VALUES (?, ?, ?, ?)">>,
+        [Sid, MemberId, Now, lyn_json:encode(Payload)]
+    ),
+    Sid.
+
+hex_bytes(Bin) ->
+    <<<<(hex_char(X bsr 4)), (hex_char(X band 15))>> || <<X>> <= Bin>>.
+
+hex_char(N) when N < 10 -> $0 + N;
+hex_char(N) -> $a + (N - 10).
+
+bool_int(true) -> 1;
+bool_int(_) -> 0.
+
+sanitize_member(undefined) -> undefined;
+sanitize_member(M) when is_map(M) -> maps:remove(<<"passwordHash">>, M).
+
+load_treasury() ->
+    load_state(<<"treasury">>, #{
+        <<"cashOnHand">> => 420000,
+        <<"interestEarned">> => 18450,
+        <<"feesEarned">> => 3250,
+        <<"storeRevenue">> => 48920,
+        <<"dividendsPaid">> => 12400
+    }).
+
+save_treasury(T) ->
+    save_state(<<"treasury">>, T).
+
+load_petty_cash_meta() ->
+    load_state(<<"pettyCash">>, #{
+        <<"fundLimit">> => 25000,
+        <<"balance">> => 18450,
+        <<"lowThreshold">> => 5000,
+        <<"custodianName">> => <<"Sofia Cruz">>
+    }).
+
+save_petty_cash_meta(PC) ->
+    Meta = maps:without([<<"vouchers">>, <<"replenishments">>], PC),
+    save_state(<<"pettyCash">>, Meta).
+
+load_petty_cash() ->
+    Meta = load_petty_cash_meta(),
+    Meta#{
+        <<"vouchers">> => load_vouchers(),
+        <<"replenishments">> => load_replenishments()
+    }.
+
+ref_suffix() ->
+    Ms = integer_to_binary(erlang:system_time(millisecond)),
+    Sz = byte_size(Ms),
+    case Sz >= 5 of
+        true -> binary:part(Ms, Sz - 5, 5);
+        false -> Ms
+    end.
+
+is_staff_or_dir(M) when is_map(M) ->
+    (maps:get(<<"isEmployee">>, M, false) =:= true) orelse
+    (maps:get(<<"isDirector">>, M, false) =:= true);
+is_staff_or_dir(_) ->
+    false.
+
+is_active(M) when is_map(M) ->
+    maps:get(<<"status">>, M, <<>>) =:= <<"active">>;
+is_active(_) ->
+    false.
+
+%% --- Loan Quote & Amortization Schedule ---
+
+compute_quote_internal(Cfg, Principal0, TermMonths0, DownPayment0) ->
+    Financed = max(0, coop_format:round2(Principal0)),
+    Months = max(1, coop_format:to_int(TermMonths0)),
+    AnnualRate = coop_format:to_num(maps:get(<<"interestRateAnnual">>, Cfg, 0)) / 100.0,
+    ProcFeePct = coop_format:to_num(maps:get(<<"processingFeePct">>, Cfg, 0)),
+    ProcFee = coop_format:round2(Financed * (ProcFeePct / 100.0)),
+    NetProceeds = coop_format:round2(Financed - ProcFee),
+    Method = maps:get(<<"interestMethod">>, Cfg, <<"diminishing">>),
+    {Monthly, TotalInt} = case Method of
+        <<"flat">> ->
+            TI = coop_format:round2(Financed * AnnualRate * (Months / 12.0)),
+            MP = coop_format:round2((Financed + TI) / Months),
+            {MP, TI};
+        _ ->
+            R = AnnualRate / 12.0,
+            case R == 0.0 of
+                true ->
+                    {coop_format:round2(Financed / Months), 0};
+                false ->
+                    Factor = math:pow(1.0 + R, Months),
+                    MP = coop_format:round2((Financed * R * Factor) / (Factor - 1.0)),
+                    TI = coop_format:round2(MP * Months - Financed),
+                    {MP, TI}
+            end
+    end,
+    TotalPayable = coop_format:round2(Financed + TotalInt),
+    #{
+        <<"principal">> => Financed,
+        <<"downPayment">> => coop_format:round2(DownPayment0),
+        <<"termMonths">> => Months,
+        <<"interestRateAnnual">> => coop_format:norm_num(maps:get(<<"interestRateAnnual">>, Cfg, 0)),
+        <<"interestMethod">> => Method,
+        <<"processingFee">> => ProcFee,
+        <<"netProceeds">> => NetProceeds,
+        <<"monthlyPayment">> => Monthly,
+        <<"totalInterest">> => TotalInt,
+        <<"totalPayable">> => TotalPayable
+    }.
+
+build_schedule_internal(Quote, StartDateStr) ->
+    Start = case StartDateStr of
+        B when is_binary(B), byte_size(B) >= 10 -> B;
+        _ -> coop_format:today_str()
+    end,
+    Months = coop_format:to_int(maps:get(<<"termMonths">>, Quote, 1)),
+    Principal = coop_format:to_num(maps:get(<<"principal">>, Quote, 0)),
+    Annual = coop_format:to_num(maps:get(<<"interestRateAnnual">>, Quote, 0)),
+    R = (Annual / 100.0) / 12.0,
+    Method = maps:get(<<"interestMethod">>, Quote, <<"diminishing">>),
+    TotalInt = coop_format:to_num(maps:get(<<"totalInterest">>, Quote, 0)),
+    Monthly = coop_format:to_num(maps:get(<<"monthlyPayment">>, Quote, 0)),
+    build_sched_rows(1, Months, Principal, Principal, R, Method, TotalInt, Monthly, Start, []).
+
+build_sched_rows(I, Months, _OrigPrin, _Rem, _R, _Method, _TotalInt, _Monthly, _Start, Acc) when I > Months ->
+    lists:reverse(Acc);
+build_sched_rows(I, Months, OrigPrin, Rem, R, Method, TotalInt, Monthly, Start, Acc) ->
+    DueDate = coop_format:add_months(Start, I),
+    {IntP, PrinP} = case Method of
+        <<"flat">> ->
+            IP = coop_format:round2(TotalInt / Months),
+            PP = case I =:= Months of true -> coop_format:round2(Rem); false -> coop_format:round2(OrigPrin / Months) end,
+            {IP, PP};
+        _ ->
+            IP = coop_format:round2(Rem * R),
+            PP = case I =:= Months of true -> coop_format:round2(Rem); false -> coop_format:round2(Monthly - IP) end,
+            {IP, PP}
+    end,
+    NextRem = max(0, coop_format:round2(Rem - PrinP)),
+    Row = #{
+        <<"installment">> => I,
+        <<"dueDate">> => DueDate,
+        <<"principal">> => PrinP,
+        <<"interest">> => IntP,
+        <<"total">> => coop_format:round2(PrinP + IntP),
+        <<"balanceAfter">> => NextRem,
+        <<"paid">> => false,
+        <<"paidAt">> => null
+    },
+    build_sched_rows(I + 1, Months, OrigPrin, NextRem, R, Method, TotalInt, Monthly, Start, [Row | Acc]).
+
+%% --- Authentication & Sessions ---
+
+authenticate_user(Email0, Password0) ->
+    Norm = string:lowercase(coop_format:trim_bin(Email0)),
+    Pass = coop_format:to_bin(Password0),
+    lyn_db:transaction(fun() ->
+        Members = load_members(),
+        case [M || M <- Members, string:lowercase(maps:get(<<"email">>, M, <<>>)) =:= Norm] of
+            [] ->
+                #{<<"ok">> => false, <<"error">> => <<"Invalid email or password.">>};
+            [Member | _] ->
+                Hash = maps:get(<<"passwordHash">>, Member, <<>>),
+                case lyn_auth:verify_password(Pass, Hash) of
+                    false ->
+                        #{<<"ok">> => false, <<"error">> => <<"Invalid email or password.">>};
+                    true ->
+                        Status = maps:get(<<"status">>, Member, <<>>),
+                        case Status =:= <<"rejected">> orelse Status =:= <<"suspended">> of
+                            true ->
+                                #{<<"ok">> => false, <<"error">> => <<"Account is ", Status/binary, ". Contact the cooperative office.">>};
+                            false ->
+                                Sid = new_session(Member),
+                                #{<<"ok">> => true, <<"sid">> => Sid, <<"member">> => sanitize_member(Member)}
+                        end
+                end
+        end
+    end).
+
+quick_demo_login(Email0) ->
+    Wanted = string:lowercase(coop_format:trim_bin(Email0)),
+    lyn_db:transaction(fun() ->
+        Members = load_members(),
+        case [M || M <- Members, string:lowercase(maps:get(<<"email">>, M, <<>>)) =:= Wanted] of
+            [] ->
+                #{<<"ok">> => false, <<"error">> => <<"Demo user not found.">>};
+            [Member | _] ->
+                Sid = new_session(Member),
+                #{<<"ok">> => true, <<"sid">> => Sid, <<"member">> => sanitize_member(Member)}
+        end
+    end).
+
+get_member_by_session(undefined) -> undefined;
+get_member_by_session(<<>>) -> undefined;
+get_member_by_session(Sid0) ->
+    Sid = coop_format:to_bin(Sid0),
+    case lyn_db:query_one(<<"SELECT \"member_id\" FROM \"sessions\" WHERE \"sid\" = ?">>, [Sid]) of
+        undefined -> undefined;
+        #{<<"member_id">> := MId} when is_integer(MId) ->
+            sanitize_member(load_member(MId));
+        _ -> undefined
+    end.
+
+get_member_by_id(Id) ->
+    sanitize_member(load_member(Id)).
+
+list_sanitized_members() ->
+    [sanitize_member(M) || M <- load_members()].
+
+logout_session(undefined) -> ok;
+logout_session(<<>>) -> ok;
+logout_session(Sid0) ->
+    Sid = coop_format:to_bin(Sid0),
+    lyn_db:execute(<<"DELETE FROM \"sessions\" WHERE \"sid\" = ?">>, [Sid]),
+    ok.
+
+signup_member(Input) when is_map(Input) ->
+    Email = string:lowercase(coop_format:trim_bin(maps:get(<<"email">>, Input, <<>>))),
+    Name = coop_format:trim_bin(maps:get(<<"name">>, Input, <<>>)),
+    Password = coop_format:to_bin(maps:get(<<"password">>, Input, <<>>)),
+    case Name =:= <<>> orelse Email =:= <<>> orelse string:length(Password) < 4 of
+        true ->
+            #{<<"ok">> => false, <<"error">> => <<"Name, valid email, and password (min 4 chars) are required.">>};
+        false ->
+            lyn_db:transaction(fun() ->
+                Members = load_members(),
+                Dup = lists:any(fun(M) -> string:lowercase(maps:get(<<"email">>, M, <<>>)) =:= Email end, Members),
+                case Dup of
+                    true ->
+                        #{<<"ok">> => false, <<"error">> => <<"An account with this email already exists.">>};
+                    false ->
+                        Id = next_id(<<"member">>),
+                        MemberCode = <<"COOP-2026-", (coop_format:pad_left(Id, 3))/binary>>,
+                        RawPledge = coop_format:to_num(maps:get(<<"pledgedShareCapital">>, Input, 2000)),
+                        Pledge = max(500, coop_format:round2(case RawPledge == 0 of true -> 2000; false -> RawPledge end)),
+                        Phone = non_empty(coop_format:trim_bin(maps:get(<<"phone">>, Input, <<>>)), <<"0917-000-0000">>),
+                        Dept = non_empty(coop_format:trim_bin(maps:get(<<"department">>, Input, <<>>)), <<"General Member">>),
+                        Addr = non_empty(coop_format:trim_bin(maps:get(<<"address">>, Input, <<>>)), <<"Metro Manila">>),
+                        Member = #{
+                            <<"id">> => Id,
+                            <<"memberCode">> => MemberCode,
+                            <<"name">> => Name,
+                            <<"email">> => Email,
+                            <<"passwordHash">> => lyn_auth:hash_password(Password),
+                            <<"phone">> => Phone,
+                            <<"department">> => Dept,
+                            <<"address">> => Addr,
+                            <<"status">> => <<"pending">>,
+                            <<"isEmployee">> => false,
+                            <<"staffRole">> => <<"none">>,
+                            <<"monthlySalary">> => 0,
+                            <<"isDirector">> => false,
+                            <<"boardRole">> => <<"none">>,
+                            <<"shareCapital">> => 0,
+                            <<"regularSavings">> => 0,
+                            <<"timeDeposit">> => 0,
+                            <<"rewardPoints">> => 0,
+                            <<"pledgedShareCapital">> => Pledge,
+                            <<"createdAt">> => coop_format:now_iso(),
+                            <<"approvedBy">> => null,
+                            <<"approvedAt">> => null
+                        },
+                        save_member(Member),
+                        add_audit(Name, <<"MEMBER_SIGNUP">>, MemberCode, <<"Submitted signup with ₱"/utf8, (coop_format:fmt(Pledge))/binary, " CBU pledge">>),
+                        Sid = new_session(Member),
+                        #{<<"ok">> => true, <<"sid">> => Sid, <<"member">> => sanitize_member(Member)}
+                end
+            end)
+    end;
+signup_member(_) ->
+    #{<<"ok">> => false, <<"error">> => <<"Invalid signup payload.">>}.
+
+non_empty(<<>>, Fallback) -> Fallback;
+non_empty(V, _Fallback) -> V.
+
+%% --- Navigation Badges & Dashboard & Balances ---
+
+get_nav_badges(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    CoMakers = load_co_makers(),
+    Members = load_members(),
+    Loans = load_loans(),
+    Resolutions = load_resolutions(),
+    Vouchers = load_vouchers(),
+    Orders = load_orders(),
+    PendingCoMaker = length([R || R <- CoMakers, maps:get(<<"coMakerId">>, R) =:= MemberId, maps:get(<<"status">>, R) =:= <<"pending">>]),
+    PendingSignups = length([M || M <- Members, maps:get(<<"status">>, M) =:= <<"pending">>]),
+    PendingStaffLoans = length([L || L <- Loans, maps:get(<<"status">>, L) =:= <<"pending_staff">> orelse maps:get(<<"status">>, L) =:= <<"approved">>]),
+    PendingBoardLoans = length([L || L <- Loans, maps:get(<<"status">>, L) =:= <<"pending_board">>]),
+    OpenResolutions = length([R || R <- Resolutions, maps:get(<<"status">>, R) =:= <<"open">>]),
+    PendingPettyCash = length([V || V <- Vouchers, maps:get(<<"status">>, V) =:= <<"requested">> orelse maps:get(<<"status">>, V) =:= <<"approved">>]),
+    PendingOrders = length([O || O <- Orders, maps:get(<<"status">>, O) =:= <<"pending_fulfillment">> orelse maps:get(<<"status">>, O) =:= <<"ready_for_release">>]),
+    #{
+        <<"pendingCoMaker">> => PendingCoMaker,
+        <<"pendingApprovals">> => PendingSignups + PendingStaffLoans + PendingPettyCash,
+        <<"pendingBoard">> => PendingBoardLoans + OpenResolutions,
+        <<"pendingOrders">> => PendingOrders
+    }.
+
+get_dashboard_data(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    case load_member(MemberId) of
+        undefined -> undefined;
+        Member ->
+            Loans = load_loans(),
+            CoMakers = load_co_makers(),
+            MyLoans = [L || L <- Loans, maps:get(<<"memberId">>, L) =:= MemberId],
+            MyCoMakers = [R || R <- CoMakers, maps:get(<<"coMakerId">>, R) =:= MemberId],
+            MyTxns = lists:sublist(load_member_savings_txns(MemberId), 8),
+            MyOrders = [O || O <- load_orders(), maps:get(<<"memberId">>, O) =:= MemberId],
+            OpenRaffles = [R || R <- load_raffles(), maps:get(<<"status">>, R) =:= <<"open">>],
+            MyTicketCount = lists:sum([
+                length([T || T <- maps:get(<<"tickets">>, R, []), maps:get(<<"memberId">>, T) =:= MemberId])
+                || R <- OpenRaffles
+            ]),
+            LoanBalance = coop_format:round2(lists:sum([
+                coop_format:to_num(maps:get(<<"remainingBalance">>, L, 0))
+                || L <- MyLoans, maps:get(<<"status">>, L) =:= <<"active">>
+            ])),
+            LoansById = maps:from_list([{maps:get(<<"id">>, L), L} || L <- Loans]),
+            CoMakerExposure = coop_format:round2(lists:sum([
+                coop_format:to_num(maps:get(<<"guaranteedAmount">>, R, 0))
+                || R <- MyCoMakers,
+                   maps:get(<<"status">>, R) =:= <<"accepted">>,
+                   case maps:find(maps:get(<<"loanId">>, R), LoansById) of
+                       {ok, Ln} ->
+                           St = maps:get(<<"status">>, Ln),
+                           St =/= <<"paid">> andalso St =/= <<"rejected">>;
+                       error -> false
+                   end
+            ])),
+            PendingList = [R || R <- MyCoMakers, maps:get(<<"status">>, R) =:= <<"pending">>],
+            OpenRes = lists:sublist([R || R <- load_resolutions(), maps:get(<<"status">>, R) =:= <<"open">>], 4),
+            #{
+                <<"member">> => sanitize_member(Member),
+                <<"loanBalance">> => LoanBalance,
+                <<"coMakerExposure">> => CoMakerExposure,
+                <<"pendingCoMakerCount">> => length(PendingList),
+                <<"myLoansCount">> => length(MyLoans),
+                <<"myOrdersCount">> => length(MyOrders),
+                <<"myTicketCount">> => MyTicketCount,
+                <<"recentTxns">> => MyTxns,
+                <<"pendingCoMakerList">> => PendingList,
+                <<"openResolutions">> => OpenRes,
+                <<"recentAudit">> => load_audit_logs(6),
+                <<"badges">> => get_nav_badges(MemberId)
+            }
+    end.
+
+get_member_balance_view(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    case load_member(MemberId) of
+        undefined -> undefined;
+        Member ->
+            TotalSavings = coop_format:round2(
+                coop_format:to_num(maps:get(<<"shareCapital">>, Member, 0)) +
+                coop_format:to_num(maps:get(<<"regularSavings">>, Member, 0)) +
+                coop_format:to_num(maps:get(<<"timeDeposit">>, Member, 0))
+            ),
+            Loans = load_loans(),
+            ActiveLoans = [L || L <- Loans,
+                maps:get(<<"memberId">>, L) =:= MemberId,
+                maps:get(<<"status">>, L) =:= <<"active">> orelse maps:get(<<"status">>, L) =:= <<"approved">>],
+            TotalLoanBalance = coop_format:round2(lists:sum([
+                coop_format:to_num(maps:get(<<"remainingBalance">>, L, 0)) || L <- ActiveLoans
+            ])),
+            LoansById = maps:from_list([{maps:get(<<"id">>, L), L} || L <- Loans]),
+            CoMakerLiability = coop_format:round2(lists:sum([
+                coop_format:to_num(maps:get(<<"guaranteedAmount">>, R, 0))
+                || R <- load_co_makers(),
+                   maps:get(<<"coMakerId">>, R) =:= MemberId,
+                   maps:get(<<"status">>, R) =:= <<"accepted">>,
+                   case maps:find(maps:get(<<"loanId">>, R), LoansById) of
+                       {ok, Ln} -> maps:get(<<"status">>, Ln) =:= <<"active">>;
+                       error -> false
+                   end
+            ])),
+            NetEquity = coop_format:round2(TotalSavings - TotalLoanBalance),
+            #{
+                <<"member">> => sanitize_member(Member),
+                <<"totalSavings">> => TotalSavings,
+                <<"totalLoanBalance">> => TotalLoanBalance,
+                <<"coMakerLiability">> => CoMakerLiability,
+                <<"netEquity">> => NetEquity,
+                <<"activeLoans">> => ActiveLoans,
+                <<"transactions">> => load_member_savings_txns(MemberId)
+            }
+    end.
+
+get_coop_balance_sheet() ->
+    Members = load_members(),
+    ActiveMembers = [M || M <- Members, maps:get(<<"status">>, M) =:= <<"active">>],
+    PendingCount = length([M || M <- Members, maps:get(<<"status">>, M) =:= <<"pending">>]),
+    Share = coop_format:round2(lists:sum([coop_format:to_num(maps:get(<<"shareCapital">>, M, 0)) || M <- ActiveMembers])),
+    Reg = coop_format:round2(lists:sum([coop_format:to_num(maps:get(<<"regularSavings">>, M, 0)) || M <- ActiveMembers])),
+    Time = coop_format:round2(lists:sum([coop_format:to_num(maps:get(<<"timeDeposit">>, M, 0)) || M <- ActiveMembers])),
+    Loans = load_loans(),
+    ActiveLoans = [L || L <- Loans, maps:get(<<"status">>, L) =:= <<"active">>],
+    LoansReceivable = coop_format:round2(lists:sum([coop_format:to_num(maps:get(<<"remainingBalance">>, L, 0)) || L <- ActiveLoans])),
+    Products = load_products(),
+    StoreInv = coop_format:round2(lists:sum([
+        coop_format:to_num(maps:get(<<"memberPrice">>, P, 0)) * coop_format:to_num(maps:get(<<"stock">>, P, 0))
+        || P <- Products
+    ])),
+    PC = load_petty_cash(),
+    PettyBal = coop_format:round2(maps:get(<<"balance">>, PC, 0)),
+    PettySpent = coop_format:round2(lists:sum([
+        case maps:get(<<"actualSpent">>, V, null) of
+            null -> coop_format:to_num(maps:get(<<"amount">>, V, 0));
+            undefined -> coop_format:to_num(maps:get(<<"amount">>, V, 0));
+            Act -> coop_format:to_num(Act)
+        end
+        || V <- maps:get(<<"vouchers">>, PC, []),
+           maps:get(<<"status">>, V) =:= <<"disbursed">> orelse maps:get(<<"status">>, V) =:= <<"liquidated">>
+    ])),
+    T = load_treasury(),
+    CashOnHand = coop_format:round2(maps:get(<<"cashOnHand">>, T, 0)),
+    IntEarned = coop_format:round2(maps:get(<<"interestEarned">>, T, 0)),
+    FeesEarned = coop_format:round2(maps:get(<<"feesEarned">>, T, 0)),
+    StoreRev = coop_format:round2(maps:get(<<"storeRevenue">>, T, 0)),
+    DivPaid = coop_format:round2(maps:get(<<"dividendsPaid">>, T, 0)),
+    TotalAssets = coop_format:round2(CashOnHand + PettyBal + LoansReceivable + StoreInv),
+    TotalLiab = coop_format:round2(Share + Reg + Time),
+    NetSurplus = coop_format:round2(IntEarned + FeesEarned + StoreRev - PettySpent - DivPaid),
+    #{
+        <<"cashOnHand">> => CashOnHand,
+        <<"pettyCashBalance">> => PettyBal,
+        <<"loansReceivable">> => LoansReceivable,
+        <<"storeInventoryValue">> => StoreInv,
+        <<"totalAssets">> => TotalAssets,
+        <<"memberShareCapital">> => Share,
+        <<"memberRegularSavings">> => Reg,
+        <<"memberTimeDeposits">> => Time,
+        <<"totalLiabilities">> => TotalLiab,
+        <<"interestEarned">> => IntEarned,
+        <<"feesEarned">> => FeesEarned,
+        <<"storeRevenue">> => StoreRev,
+        <<"pettyCashSpent">> => PettySpent,
+        <<"dividendsPaid">> => DivPaid,
+        <<"netSurplus">> => NetSurplus,
+        <<"activeMemberCount">> => length(ActiveMembers),
+        <<"pendingMemberCount">> => PendingCount,
+        <<"activeLoanCount">> => length(ActiveLoans)
+    }.
+
+get_member_ledger_rows(MemberId) ->
+    load_member_savings_txns(MemberId).
+
+%% --- Savings & CBU ---
+
+get_savings_page_data(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    case load_member(MemberId) of
+        undefined -> undefined;
+        Member ->
+            ActiveMembers = [sanitize_member(M) || M <- load_members(), is_active(M)],
+            #{
+                <<"member">> => sanitize_member(Member),
+                <<"transactions">> => lists:sublist(load_member_savings_txns(MemberId), 30),
+                <<"allMembers">> => ActiveMembers
+            }
+    end.
+
+deposit_savings(ActorId0, TargetMemberId0, AccountType0, Amount0, Note0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    TargetId = coop_format:to_int(TargetMemberId0),
+    AccountType = coop_format:to_bin(AccountType0),
+    Amt = coop_format:round2(Amount0),
+    Note = coop_format:trim_bin(Note0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        Target = load_member(TargetId),
+        if
+            Actor =:= undefined; not (is_map(Actor)) ->
+                #{<<"ok">> => false, <<"error">> => <<"Active account required.">>};
+            Target =:= undefined; not (is_map(Target)) ->
+                #{<<"ok">> => false, <<"error">> => <<"Target active member not found.">>};
+            true ->
+                case {is_active(Actor), is_active(Target)} of
+                    {false, _} -> #{<<"ok">> => false, <<"error">> => <<"Active account required.">>};
+                    {_, false} -> #{<<"ok">> => false, <<"error">> => <<"Target active member not found.">>};
+                    {true, true} ->
+                        case ActorId =/= TargetId andalso (not is_staff_or_dir(Actor)) of
+                            true ->
+                                #{<<"ok">> => false, <<"error">> => <<"Only staff or directors can deposit to another member.">>};
+                            false ->
+                                case Amt =< 0 of
+                                    true ->
+                                        #{<<"ok">> => false, <<"error">> => <<"Amount must be greater than zero.">>};
+                                    false ->
+                                        Sfx = ref_suffix(),
+                                        {UpdatedTarget, AcctKey, Ref, DefNote} = case AccountType of
+                                            <<"share_capital">> ->
+                                                NB = coop_format:round2(coop_format:to_num(maps:get(<<"shareCapital">>, Target, 0)) + Amt),
+                                                {Target#{<<"shareCapital">> => NB}, <<"share_capital">>, <<"DEP-", Sfx/binary>>, <<"Share Capital (CBU) deposit">>};
+                                            <<"time_deposit">> ->
+                                                NB = coop_format:round2(coop_format:to_num(maps:get(<<"timeDeposit">>, Target, 0)) + Amt),
+                                                {Target#{<<"timeDeposit">> => NB}, <<"time_deposit">>, <<"TD-", Sfx/binary>>, <<"Time Deposit placement">>};
+                                            _ ->
+                                                NB = coop_format:round2(coop_format:to_num(maps:get(<<"regularSavings">>, Target, 0)) + Amt),
+                                                {Target#{<<"regularSavings">> => NB}, <<"regular_savings">>, <<"SAV-", Sfx/binary>>, <<"Regular savings deposit">>}
+                                        end,
+                                        BalAfter = case AcctKey of
+                                            <<"share_capital">> -> maps:get(<<"shareCapital">>, UpdatedTarget);
+                                            <<"time_deposit">> -> maps:get(<<"timeDeposit">>, UpdatedTarget);
+                                            _ -> maps:get(<<"regularSavings">>, UpdatedTarget)
+                                        end,
+                                        save_member(UpdatedTarget),
+                                        add_savings_txn(UpdatedTarget, AcctKey, <<"deposit">>, Amt, BalAfter, Ref, non_empty(Note, DefNote)),
+                                        T = load_treasury(),
+                                        save_treasury(T#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T, 0)) + Amt)}),
+                                        add_audit(
+                                            maps:get(<<"name">>, Actor),
+                                            <<"SAVINGS_DEPOSIT">>,
+                                            maps:get(<<"memberCode">>, UpdatedTarget),
+                                            <<"Deposited ₱"/utf8, (coop_format:fmt(Amt))/binary, " to ", AcctKey/binary>>
+                                        ),
+                                        #{<<"ok">> => true}
+                                end
+                        end
+                end
+        end
+    end).
+
+withdraw_savings(MemberId0, AccountType0, Amount0, Note0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    AccountType = coop_format:to_bin(AccountType0),
+    Amt = coop_format:round2(Amount0),
+    Note = coop_format:trim_bin(Note0),
+    lyn_db:transaction(fun() ->
+        case load_member(MemberId) of
+            undefined ->
+                #{<<"ok">> => false, <<"error">> => <<"Active member required.">>};
+            Member ->
+                case {is_active(Member), Amt > 0} of
+                    {false, _} -> #{<<"ok">> => false, <<"error">> => <<"Active member required.">>};
+                    {_, false} -> #{<<"ok">> => false, <<"error">> => <<"Amount must be positive.">>};
+                    {true, true} ->
+                        do_withdraw(Member, AccountType, Amt, Note)
+                end
+        end
+    end).
+
+do_withdraw(Member, <<"share_capital">>, Amt, Note) ->
+    Cur = coop_format:to_num(maps:get(<<"shareCapital">>, Member, 0)),
+    case Cur - Amt < 1000 of
+        true ->
+            #{<<"ok">> => false, <<"error">> => <<"Minimum ₱1,000 Share Capital (CBU) must remain locked."/utf8>>};
+        false ->
+            NB = coop_format:round2(Cur - Amt),
+            M1 = Member#{<<"shareCapital">> => NB},
+            finish_withdraw(M1, <<"share_capital">>, Amt, NB, non_empty(Note, <<"Share Capital withdrawal">>))
+    end;
+do_withdraw(Member, <<"time_deposit">>, Amt, Note) ->
+    Cur = coop_format:to_num(maps:get(<<"timeDeposit">>, Member, 0)),
+    case Amt > Cur of
+        true ->
+            #{<<"ok">> => false, <<"error">> => <<"Insufficient Time Deposit balance.">>};
+        false ->
+            NB = coop_format:round2(Cur - Amt),
+            M1 = Member#{<<"timeDeposit">> => NB},
+            finish_withdraw(M1, <<"time_deposit">>, Amt, NB, non_empty(Note, <<"Time Deposit redemption">>))
+    end;
+do_withdraw(Member, _Other, Amt, Note) ->
+    Cur = coop_format:to_num(maps:get(<<"regularSavings">>, Member, 0)),
+    case Amt > Cur of
+        true ->
+            #{<<"ok">> => false, <<"error">> => <<"Insufficient Regular Savings balance.">>};
+        false ->
+            NB = coop_format:round2(Cur - Amt),
+            M1 = Member#{<<"regularSavings">> => NB},
+            finish_withdraw(M1, <<"regular_savings">>, Amt, NB, non_empty(Note, <<"Savings withdrawal">>))
+    end.
+
+finish_withdraw(M1, AcctKey, Amt, BalAfter, NoteText) ->
+    save_member(M1),
+    Ref = <<"WDR-", (ref_suffix())/binary>>,
+    add_savings_txn(M1, AcctKey, <<"withdrawal">>, -Amt, BalAfter, Ref, NoteText),
+    T = load_treasury(),
+    save_treasury(T#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T, 0)) - Amt)}),
+    add_audit(
+        maps:get(<<"name">>, M1),
+        <<"SAVINGS_WITHDRAWAL">>,
+        maps:get(<<"memberCode">>, M1),
+        <<"Withdrew ₱"/utf8, (coop_format:fmt(Amt))/binary, " from ", AcctKey/binary>>
+    ),
+    #{<<"ok">> => true}.
+
+transfer_savings(MemberId0, FromAcct0, ToAcct0, Amount0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    FromAcct = coop_format:to_bin(FromAcct0),
+    ToAcct = coop_format:to_bin(ToAcct0),
+    Amt = coop_format:round2(Amount0),
+    FieldMap = #{
+        <<"share_capital">> => <<"shareCapital">>,
+        <<"regular_savings">> => <<"regularSavings">>,
+        <<"time_deposit">> => <<"timeDeposit">>
+    },
+    lyn_db:transaction(fun() ->
+        case load_member(MemberId) of
+            undefined ->
+                #{<<"ok">> => false, <<"error">> => <<"Active member required.">>};
+            Member ->
+                case {is_active(Member), FromAcct =:= ToAcct, Amt =< 0, maps:find(FromAcct, FieldMap), maps:find(ToAcct, FieldMap)} of
+                    {false, _, _, _, _} -> #{<<"ok">> => false, <<"error">> => <<"Active member required.">>};
+                    {_, true, _, _, _} -> #{<<"ok">> => false, <<"error">> => <<"Choose two different accounts.">>};
+                    {_, _, true, _, _} -> #{<<"ok">> => false, <<"error">> => <<"Invalid transfer amount.">>};
+                    {_, _, _, error, _} -> #{<<"ok">> => false, <<"error">> => <<"Invalid account type.">>};
+                    {_, _, _, _, error} -> #{<<"ok">> => false, <<"error">> => <<"Invalid account type.">>};
+                    {true, false, false, {ok, FromField}, {ok, ToField}} ->
+                        FromBal = coop_format:to_num(maps:get(FromField, Member, 0)),
+                        ToBal = coop_format:to_num(maps:get(ToField, Member, 0)),
+                        if
+                            FromAcct =:= <<"share_capital">> andalso (FromBal - Amt < 1000) ->
+                                #{<<"ok">> => false, <<"error">> => <<"Minimum ₱1,000 Share Capital must be retained."/utf8>>};
+                            FromBal < Amt ->
+                                #{<<"ok">> => false, <<"error">> => <<"Insufficient source balance.">>};
+                            true ->
+                                NewFrom = coop_format:round2(FromBal - Amt),
+                                NewTo = coop_format:round2(ToBal + Amt),
+                                M1 = Member#{FromField => NewFrom, ToField => NewTo},
+                                save_member(M1),
+                                Ref = <<"TRF-", (ref_suffix())/binary>>,
+                                add_savings_txn(M1, FromAcct, <<"transfer_out">>, -Amt, NewFrom, Ref, <<"Transfer to ", ToAcct/binary>>),
+                                add_savings_txn(M1, ToAcct, <<"transfer_in">>, Amt, NewTo, Ref, <<"Transfer from ", FromAcct/binary>>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+distribute_dividends(ActorId0, SavPct0, CbuPct0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    SRate = max(0, coop_format:to_num(SavPct0)) / 100.0,
+    CRate = max(0, coop_format:to_num(CbuPct0)) / 100.0,
+    SavPctStr = coop_format:to_bin(SavPct0),
+    CbuPctStr = coop_format:to_bin(CbuPct0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Only Staff or Board Directors can post dividends.">>};
+            true ->
+                Members = load_members(),
+                TotalPosted = lists:foldl(
+                    fun(M, Acc) ->
+                        case is_active(M) of
+                            false -> Acc;
+                            true ->
+                                Reg0 = coop_format:to_num(maps:get(<<"regularSavings">>, M, 0)),
+                                Cbu0 = coop_format:to_num(maps:get(<<"shareCapital">>, M, 0)),
+                                SavInt = coop_format:round2(Reg0 * SRate),
+                                CbuDiv = coop_format:round2(Cbu0 * CRate),
+                                {M1, Acc1} = case SavInt > 0 of
+                                    true ->
+                                        NReg = coop_format:round2(Reg0 + SavInt),
+                                        MTmp = M#{<<"regularSavings">> => NReg},
+                                        add_savings_txn(MTmp, <<"regular_savings">>, <<"interest">>, SavInt, NReg, <<"INT-POST">>, <<"Savings interest (", SavPctStr/binary, "%)">>),
+                                        {MTmp, Acc + SavInt};
+                                    false ->
+                                        {M, Acc}
+                                end,
+                                {M2, Acc2} = case CbuDiv > 0 of
+                                    true ->
+                                        NCbu = coop_format:round2(Cbu0 + CbuDiv),
+                                        MTmp2 = M1#{<<"shareCapital">> => NCbu},
+                                        add_savings_txn(MTmp2, <<"share_capital">>, <<"dividend">>, CbuDiv, NCbu, <<"DIV-POST">>, <<"CBU dividend (", CbuPctStr/binary, "%)">>),
+                                        {MTmp2, Acc1 + CbuDiv};
+                                    false ->
+                                        {M1, Acc1}
+                                end,
+                                case SavInt > 0 orelse CbuDiv > 0 of
+                                    true -> save_member(M2);
+                                    false -> ok
+                                end,
+                                Acc2
+                        end
+                    end,
+                    0,
+                    Members
+                ),
+                TotalR = coop_format:round2(TotalPosted),
+                T = load_treasury(),
+                save_treasury(T#{<<"dividendsPaid">> => coop_format:round2(coop_format:to_num(maps:get(<<"dividendsPaid">>, T, 0)) + TotalR)}),
+                add_audit(
+                    maps:get(<<"name">>, Actor),
+                    <<"DIVIDEND_POST">>,
+                    <<"ALL_MEMBERS">>,
+                    <<"Posted ₱"/utf8, (coop_format:fmt(TotalR))/binary, " in interest & dividends">>
+                ),
+                #{<<"ok">> => true, <<"totalPosted">> => TotalR}
+        end
+    end).
+
+%% --- Loans, Co-Makers & Configurable Loan Products ---
+
+get_loan_page_data(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    case load_member(MemberId) of
+        undefined -> undefined;
+        Member ->
+            Peers = [
+                #{
+                    <<"id">> => maps:get(<<"id">>, M),
+                    <<"name">> => maps:get(<<"name">>, M),
+                    <<"memberCode">> => maps:get(<<"memberCode">>, M),
+                    <<"shareCapital">> => maps:get(<<"shareCapital">>, M)
+                }
+                || M <- load_members(), is_active(M), maps:get(<<"id">>, M) =/= MemberId
+            ],
+            Loans = load_loans(),
+            CoMakers = load_co_makers(),
+            Products = load_products(),
+            #{
+                <<"member">> => sanitize_member(Member),
+                <<"configs">> => load_loan_configs(),
+                <<"myLoans">> => [L || L <- Loans, maps:get(<<"memberId">>, L) =:= MemberId],
+                <<"incomingCoMaker">> => [R || R <- CoMakers, maps:get(<<"coMakerId">>, R) =:= MemberId],
+                <<"coMakerDetails">> => [R || R <- CoMakers, maps:get(<<"borrowerId">>, R) =:= MemberId],
+                <<"peers">> => Peers,
+                <<"appliances">> => [P || P <- Products, maps:get(<<"applianceEligible">>, P, false) =:= true, coop_format:to_int(maps:get(<<"stock">>, P, 0)) > 0]
+            }
+    end.
+
+preview_loan_quote(ConfigId, Principal, TermMonths, DownPayment) ->
+    case load_loan_config(ConfigId) of
+        undefined -> undefined;
+        Cfg ->
+            Quote = compute_quote_internal(Cfg, Principal, TermMonths, DownPayment),
+            Schedule = build_schedule_internal(Quote, coop_format:today_str()),
+            #{<<"quote">> => Quote, <<"schedule">> => Schedule}
+    end.
+
+save_loan_config(ActorId0, Input) when is_map(Input) ->
+    ActorId = coop_format:to_int(ActorId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Only Staff or Board Directors can configure loan products.">>};
+            true ->
+                Id = coop_format:to_int(maps:get(<<"id">>, Input, 0)),
+                RawCode = string:uppercase(non_empty(coop_format:trim_bin(maps:get(<<"code">>, Input, <<>>)), <<"CUSTOM">>)),
+                Code = string:slice(RawCode, 0, 8),
+                Name = coop_format:trim_bin(maps:get(<<"name">>, Input, <<>>)),
+                Desc = coop_format:trim_bin(maps:get(<<"description">>, Input, <<>>)),
+                Rate = max(0, coop_format:norm_num(coop_format:to_num(maps:get(<<"interestRateAnnual">>, Input, 0)))),
+                Method = case maps:get(<<"interestMethod">>, Input, <<"diminishing">>) of
+                    <<"flat">> -> <<"flat">>;
+                    _ -> <<"diminishing">>
+                end,
+                MinAmt = max(500, coop_format:norm_num(coop_format:to_num(maps:get(<<"minAmount">>, Input, 500)))),
+                MaxAmt = max(1000, coop_format:norm_num(coop_format:to_num(maps:get(<<"maxAmount">>, Input, 1000)))),
+                MinTerm = max(1, coop_format:to_int(maps:get(<<"minTermMonths">>, Input, 1))),
+                MaxTerm = max(1, coop_format:to_int(maps:get(<<"maxTermMonths">>, Input, 1))),
+                FeePct = max(0, coop_format:norm_num(coop_format:to_num(maps:get(<<"processingFeePct">>, Input, 0)))),
+                ReqCm = max(0, min(4, coop_format:to_int(maps:get(<<"requiredCoMakers">>, Input, 0)))),
+                MinRatio = max(0, min(1, coop_format:to_num(maps:get(<<"minShareCapitalRatio">>, Input, 0)))),
+                BoardAbove = max(0, coop_format:norm_num(coop_format:to_num(maps:get(<<"boardApprovalAbove">>, Input, 0)))),
+                IsApp = coop_format:truthy(maps:get(<<"isAppliance">>, Input, false)),
+                Active = maps:get(<<"active">>, Input, true) =/= false,
+                if
+                    Name =:= <<>> ->
+                        #{<<"ok">> => false, <<"error">> => <<"Loan product name is required.">>};
+                    MinAmt > MaxAmt ->
+                        #{<<"ok">> => false, <<"error">> => <<"Min amount cannot exceed max amount.">>};
+                    MinTerm > MaxTerm ->
+                        #{<<"ok">> => false, <<"error">> => <<"Min term cannot exceed max term.">>};
+                    true ->
+                        Clean = #{
+                            <<"code">> => Code,
+                            <<"name">> => Name,
+                            <<"description">> => Desc,
+                            <<"interestRateAnnual">> => Rate,
+                            <<"interestMethod">> => Method,
+                            <<"minAmount">> => MinAmt,
+                            <<"maxAmount">> => MaxAmt,
+                            <<"minTermMonths">> => MinTerm,
+                            <<"maxTermMonths">> => MaxTerm,
+                            <<"processingFeePct">> => FeePct,
+                            <<"requiredCoMakers">> => ReqCm,
+                            <<"minShareCapitalRatio">> => MinRatio,
+                            <<"boardApprovalAbove">> => BoardAbove,
+                            <<"isAppliance">> => IsApp,
+                            <<"active">> => Active
+                        },
+                        case Id > 0 of
+                            true ->
+                                case load_loan_config(Id) of
+                                    undefined ->
+                                        #{<<"ok">> => false, <<"error">> => <<"Loan config not found.">>};
+                                    _ ->
+                                        save_loan_config_row(Clean#{<<"id">> => Id}),
+                                        add_audit(maps:get(<<"name">>, Actor), <<"LOAN_CONFIG_UPDATE">>, Code, <<"Updated ", Name/binary, " (", (coop_format:to_bin(Rate))/binary, "% ", Method/binary, ")">>),
+                                        #{<<"ok">> => true}
+                                end;
+                            false ->
+                                NewId = next_id(<<"loanConfig">>),
+                                save_loan_config_row(Clean#{<<"id">> => NewId}),
+                                add_audit(maps:get(<<"name">>, Actor), <<"LOAN_CONFIG_CREATE">>, Code, <<"Created loan product ", Name/binary>>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+apply_for_loan(MemberId0, Input) when is_map(Input) ->
+    MemberId = coop_format:to_int(MemberId0),
+    lyn_db:transaction(fun() ->
+        Member = load_member(MemberId),
+        case is_active(Member) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Only approved active members can apply for a loan.">>};
+            true ->
+                ConfigId = coop_format:to_int(maps:get(<<"configId">>, Input, 0)),
+                case load_loan_config(ConfigId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Selected loan product is unavailable.">>};
+                    Cfg ->
+                        case maps:get(<<"active">>, Cfg, false) of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Selected loan product is unavailable.">>};
+                            true ->
+                                apply_for_loan_validated(Member, Cfg, Input)
+                        end
+                end
+        end
+    end).
+
+apply_for_loan_validated(Member, Cfg, Input) ->
+    MemberId = maps:get(<<"id">>, Member),
+    Principal = coop_format:round2(maps:get(<<"principal">>, Input, 0)),
+    TermMonths = coop_format:to_int(maps:get(<<"termMonths">>, Input, 0)),
+    DownPayment = coop_format:round2(maps:get(<<"downPayment">>, Input, 0)),
+    RawCids = case maps:get(<<"coMakerIds">>, Input, []) of
+        L when is_list(L) -> L;
+        _ -> []
+    end,
+    CoMakerIds = lists:usort([CId || Raw <- RawCids, CId <- [coop_format:to_int(Raw)], CId > 0, CId =/= MemberId]),
+    MinAmt = coop_format:to_num(maps:get(<<"minAmount">>, Cfg, 0)),
+    MaxAmt = coop_format:to_num(maps:get(<<"maxAmount">>, Cfg, 0)),
+    MinTerm = coop_format:to_int(maps:get(<<"minTermMonths">>, Cfg, 1)),
+    MaxTerm = coop_format:to_int(maps:get(<<"maxTermMonths">>, Cfg, 60)),
+    MinRatio = coop_format:to_num(maps:get(<<"minShareCapitalRatio">>, Cfg, 0)),
+    ReqCm = coop_format:to_int(maps:get(<<"requiredCoMakers">>, Cfg, 0)),
+    RequiredCbu = coop_format:round2(Principal * MinRatio),
+    MemberCbu = coop_format:to_num(maps:get(<<"shareCapital">>, Member, 0)),
+    if
+        Principal < MinAmt orelse Principal > MaxAmt ->
+            #{<<"ok">> => false, <<"error">> => <<"Amount must be between ₱"/utf8, (coop_format:fmt(MinAmt))/binary, " and ₱"/utf8, (coop_format:fmt(MaxAmt))/binary, ".">>};
+        TermMonths < MinTerm orelse TermMonths > MaxTerm ->
+            #{<<"ok">> => false, <<"error">> => <<"Term must be between ", (integer_to_binary(MinTerm))/binary, " and ", (integer_to_binary(MaxTerm))/binary, " months.">>};
+        MemberCbu < RequiredCbu ->
+            Pct = integer_to_binary(round(MinRatio * 100)),
+            #{<<"ok">> => false, <<"error">> => <<"Minimum Share Capital required is ₱"/utf8, (coop_format:fmt(RequiredCbu))/binary, " (", Pct/binary, "% of loan).">>};
+        length(CoMakerIds) < ReqCm ->
+            #{<<"ok">> => false, <<"error">> => <<"This loan requires at least ", (integer_to_binary(ReqCm))/binary, " co-maker(s).">>};
+        true ->
+            AppProdId = maps:get(<<"applianceProductId">>, Input, null),
+            case resolve_appliance_product(AppProdId) of
+                {error, Err} ->
+                    #{<<"ok">> => false, <<"error">> => Err};
+                {ok, AppProd, CashPrice} ->
+                    Quote = compute_quote_internal(Cfg, Principal, TermMonths, DownPayment),
+                    LoanId = next_id(<<"loan">>),
+                    LoanNo = <<"LN-2026-", (coop_format:pad_left(LoanId, 4))/binary>>,
+                    InitStatus = case ReqCm > 0 andalso length(CoMakerIds) > 0 of
+                        true -> <<"awaiting_comakers">>;
+                        false -> <<"pending_staff">>
+                    end,
+                    AppName = case AppProd of undefined -> null; _ -> maps:get(<<"name">>, AppProd) end,
+                    DefaultPurpose = case AppProd of
+                        undefined -> maps:get(<<"name">>, Cfg);
+                        _ -> <<"Appliance Loan: ", AppName/binary>>
+                    end,
+                    Purpose = non_empty(coop_format:trim_bin(maps:get(<<"purpose">>, Input, <<>>)), DefaultPurpose),
+                    OrderId = case maps:get(<<"orderId">>, Input, null) of
+                        null -> null;
+                        undefined -> null;
+                        0 -> null;
+                        Oid -> coop_format:to_int(Oid)
+                    end,
+                    Loan = #{
+                        <<"id">> => LoanId,
+                        <<"loanNumber">> => LoanNo,
+                        <<"memberId">> => MemberId,
+                        <<"memberName">> => maps:get(<<"name">>, Member),
+                        <<"configId">> => maps:get(<<"id">>, Cfg),
+                        <<"configCode">> => maps:get(<<"code">>, Cfg),
+                        <<"configName">> => maps:get(<<"name">>, Cfg),
+                        <<"isAppliance">> => (maps:get(<<"isAppliance">>, Cfg, false) =:= true) orelse (AppProd =/= undefined),
+                        <<"applianceProductId">> => case AppProd of undefined -> null; _ -> maps:get(<<"id">>, AppProd) end,
+                        <<"applianceName">> => AppName,
+                        <<"orderId">> => OrderId,
+                        <<"cashPrice">> => CashPrice,
+                        <<"downPayment">> => DownPayment,
+                        <<"principal">> => maps:get(<<"principal">>, Quote),
+                        <<"termMonths">> => maps:get(<<"termMonths">>, Quote),
+                        <<"interestRateAnnual">> => maps:get(<<"interestRateAnnual">>, Quote),
+                        <<"interestMethod">> => maps:get(<<"interestMethod">>, Quote),
+                        <<"processingFee">> => maps:get(<<"processingFee">>, Quote),
+                        <<"netProceeds">> => maps:get(<<"netProceeds">>, Quote),
+                        <<"monthlyPayment">> => maps:get(<<"monthlyPayment">>, Quote),
+                        <<"totalInterest">> => maps:get(<<"totalInterest">>, Quote),
+                        <<"totalPayable">> => maps:get(<<"totalPayable">>, Quote),
+                        <<"remainingBalance">> => maps:get(<<"totalPayable">>, Quote),
+                        <<"purpose">> => Purpose,
+                        <<"status">> => InitStatus,
+                        <<"deliveryStatus">> => case AppProd of undefined -> null; _ -> <<"pending_approval">> end,
+                        <<"staffReviewedBy">> => null,
+                        <<"boardVotes">> => [],
+                        <<"rejectionReason">> => null,
+                        <<"schedule">> => [],
+                        <<"createdAt">> => coop_format:now_iso(),
+                        <<"disbursedAt">> => null
+                    },
+                    save_loan(Loan),
+                    SharePerCm = case length(CoMakerIds) > 0 of
+                        true -> coop_format:round2(maps:get(<<"principal">>, Quote) / length(CoMakerIds));
+                        false -> 0
+                    end,
+                    lists:foreach(
+                        fun(CmId) ->
+                            case load_member(CmId) of
+                                Cm when is_map(Cm) ->
+                                    case is_active(Cm) of
+                                        true ->
+                                            ReqId = next_id(<<"coMaker">>),
+                                            save_co_maker(#{
+                                                <<"id">> => ReqId,
+                                                <<"loanId">> => LoanId,
+                                                <<"loanNumber">> => LoanNo,
+                                                <<"borrowerId">> => MemberId,
+                                                <<"borrowerName">> => maps:get(<<"name">>, Member),
+                                                <<"coMakerId">> => maps:get(<<"id">>, Cm),
+                                                <<"coMakerName">> => maps:get(<<"name">>, Cm),
+                                                <<"guaranteedAmount">> => SharePerCm,
+                                                <<"status">> => <<"pending">>,
+                                                <<"note">> => null,
+                                                <<"respondedAt">> => null
+                                            });
+                                        false -> ok
+                                    end;
+                                _ -> ok
+                            end
+                        end,
+                        CoMakerIds
+                    ),
+                    add_audit(
+                        maps:get(<<"name">>, Member),
+                        <<"LOAN_APPLY">>,
+                        LoanNo,
+                        <<"Applied for ₱"/utf8, (coop_format:fmt(maps:get(<<"principal">>, Quote)))/binary, " (", (maps:get(<<"name">>, Cfg))/binary, ")">>
+                    ),
+                    #{<<"ok">> => true, <<"loanId">> => LoanId, <<"loanNumber">> => LoanNo}
+            end
+    end.
+
+resolve_appliance_product(null) -> {ok, undefined, 0};
+resolve_appliance_product(undefined) -> {ok, undefined, 0};
+resolve_appliance_product(0) -> {ok, undefined, 0};
+resolve_appliance_product(<<>>) -> {ok, undefined, 0};
+resolve_appliance_product(ProdId0) ->
+    case load_product(ProdId0) of
+        undefined -> {error, <<"Selected appliance is not eligible.">>};
+        P ->
+            case maps:get(<<"applianceEligible">>, P, false) of
+                false -> {error, <<"Selected appliance is not eligible.">>};
+                true ->
+                    case coop_format:to_int(maps:get(<<"stock">>, P, 0)) < 1 of
+                        true -> {error, <<"Selected appliance is currently out of stock.">>};
+                        false -> {ok, P, maps:get(<<"memberPrice">>, P, 0)}
+                    end
+            end
+    end.
+
+cancel_loan_order(Loan) ->
+    case maps:get(<<"orderId">>, Loan, null) of
+        Id when is_integer(Id), Id > 0 ->
+            case load_order(Id) of
+                undefined -> ok;
+                Ord -> save_order(Ord#{<<"status">> => <<"cancelled">>})
+            end;
+        _ -> ok
+    end.
+
+respond_co_maker(MemberId0, RequestId0, Decision0, Note0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    RequestId = coop_format:to_int(RequestId0),
+    Decision = coop_format:to_bin(Decision0),
+    Note = coop_format:trim_bin(Note0),
+    lyn_db:transaction(fun() ->
+        case load_co_maker(RequestId) of
+            undefined ->
+                #{<<"ok">> => false, <<"error">> => <<"Co-maker request not found.">>};
+            Req ->
+                case maps:get(<<"coMakerId">>, Req) =:= MemberId of
+                    false ->
+                        #{<<"ok">> => false, <<"error">> => <<"Co-maker request not found.">>};
+                    true ->
+                        case maps:get(<<"status">>, Req) =:= <<"pending">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Already responded.">>};
+                            true ->
+                                case load_loan(maps:get(<<"loanId">>, Req)) of
+                                    undefined ->
+                                        #{<<"ok">> => false, <<"error">> => <<"Loan not found.">>};
+                                    Loan ->
+                                        NewStatus = case Decision of <<"accept">> -> <<"accepted">>; _ -> <<"declined">> end,
+                                        Req1 = Req#{
+                                            <<"status">> => NewStatus,
+                                            <<"note">> => case Note of <<>> -> null; _ -> Note end,
+                                            <<"respondedAt">> => coop_format:now_iso()
+                                        },
+                                        save_co_maker(Req1),
+                                        case NewStatus of
+                                            <<"declined">> ->
+                                                CmName = maps:get(<<"coMakerName">>, Req1),
+                                                Loan1 = Loan#{
+                                                    <<"status">> => <<"rejected">>,
+                                                    <<"rejectionReason">> => <<"Co-maker ", CmName/binary, " declined.">>
+                                                },
+                                                save_loan(Loan1),
+                                                cancel_loan_order(Loan1);
+                                            <<"accepted">> ->
+                                                AllForLoan = [R || R <- load_co_makers(), maps:get(<<"loanId">>, R) =:= maps:get(<<"id">>, Loan)],
+                                                AllAcc = lists:all(fun(R) -> maps:get(<<"status">>, R) =:= <<"accepted">> end, AllForLoan),
+                                                case AllAcc of
+                                                    true -> save_loan(Loan#{<<"status">> => <<"pending_staff">>});
+                                                    false -> ok
+                                                end
+                                        end,
+                                        add_audit(maps:get(<<"coMakerName">>, Req1), <<"COMAKER_RESPONSE">>, maps:get(<<"loanNumber">>, Loan), <<NewStatus/binary, " co-maker guarantee">>),
+                                        #{<<"ok">> => true}
+                                end
+                        end
+                end
+        end
+    end).
+
+review_loan_staff(ActorId0, LoanId0, Decision0, Note0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    LoanId = coop_format:to_int(LoanId0),
+    Decision = coop_format:to_bin(Decision0),
+    Note = coop_format:trim_bin(Note0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff authorization required.">>};
+            true ->
+                case load_loan(LoanId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Loan not found.">>};
+                    Loan ->
+                        case maps:get(<<"status">>, Loan) =:= <<"pending_staff">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Loan is not awaiting staff review.">>};
+                            true ->
+                                ActorName = maps:get(<<"name">>, Actor),
+                                LoanNo = maps:get(<<"loanNumber">>, Loan),
+                                case Decision =/= <<"approve">> of
+                                    true ->
+                                        Reason = non_empty(Note, <<"Declined by ", ActorName/binary>>),
+                                        Loan1 = Loan#{
+                                            <<"staffReviewedBy">> => ActorName,
+                                            <<"status">> => <<"rejected">>,
+                                            <<"rejectionReason">> => Reason
+                                        },
+                                        save_loan(Loan1),
+                                        cancel_loan_order(Loan1),
+                                        add_audit(ActorName, <<"LOAN_STAFF_REJECT">>, LoanNo, Reason),
+                                        #{<<"ok">> => true};
+                                    false ->
+                                        Cfg = load_loan_config(maps:get(<<"configId">>, Loan)),
+                                        Threshold = case Cfg of
+                                            undefined -> 50000;
+                                            _ -> coop_format:to_num(maps:get(<<"boardApprovalAbove">>, Cfg, 50000))
+                                        end,
+                                        Principal = coop_format:to_num(maps:get(<<"principal">>, Loan, 0)),
+                                        case Principal >= Threshold of
+                                            true ->
+                                                save_loan(Loan#{<<"staffReviewedBy">> => ActorName, <<"status">> => <<"pending_board">>}),
+                                                add_audit(ActorName, <<"LOAN_END_TO_BOARD">>, LoanNo, <<"Endorsed to Board (>= ₱"/utf8, (coop_format:fmt(Threshold))/binary, ")">>);
+                                            false ->
+                                                save_loan(Loan#{<<"staffReviewedBy">> => ActorName, <<"status">> => <<"approved">>}),
+                                                add_audit(ActorName, <<"LOAN_STAFF_APPROVE">>, LoanNo, <<"Approved by staff, ready for disbursement">>)
+                                        end,
+                                        #{<<"ok">> => true}
+                                end
+                        end
+                end
+        end
+    end).
+
+review_loan_board(ActorId0, LoanId0, Vote0, Note0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    LoanId = coop_format:to_int(LoanId0),
+    VoteVal = case coop_format:to_bin(Vote0) of <<"approve">> -> <<"approve">>; _ -> <<"reject">> end,
+    Note = coop_format:trim_bin(Note0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_map(Actor) andalso maps:get(<<"isDirector">>, Actor, false) =:= true of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Board of Directors authorization required.">>};
+            true ->
+                case load_loan(LoanId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Loan not found.">>};
+                    Loan ->
+                        case maps:get(<<"status">>, Loan) =:= <<"pending_board">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Loan is not awaiting Board decision.">>};
+                            true ->
+                                ActorName = maps:get(<<"name">>, Actor),
+                                LoanNo = maps:get(<<"loanNumber">>, Loan),
+                                Votes0 = maps:get(<<"boardVotes">>, Loan, []),
+                                NewVote = #{
+                                    <<"memberId">> => ActorId,
+                                    <<"memberName">> => ActorName,
+                                    <<"vote">> => VoteVal,
+                                    <<"note">> => Note,
+                                    <<"votedAt">> => coop_format:now_iso()
+                                },
+                                Votes1 = upsert_vote(Votes0, ActorId, NewVote),
+                                Approvals = length([V || V <- Votes1, maps:get(<<"vote">>, V) =:= <<"approve">>]),
+                                Rejections = length([V || V <- Votes1, maps:get(<<"vote">>, V) =:= <<"reject">>]),
+                                DirectorsCount = length([M || M <- load_members(), maps:get(<<"isDirector">>, M, false) =:= true, is_active(M)]),
+                                Quorum = max(2, ceil(DirectorsCount / 2)),
+                                Loan1 = if
+                                    Approvals >= Quorum ->
+                                        add_audit(ActorName, <<"LOAN_BOARD_APPROVE">>, LoanNo, <<"Board quorum reached (", (integer_to_binary(Approvals))/binary, "/", (integer_to_binary(DirectorsCount))/binary, ")">>),
+                                        Loan#{<<"boardVotes">> => Votes1, <<"status">> => <<"approved">>};
+                                    Rejections >= Quorum ->
+                                        Reason = <<"Rejected by Board vote (", (integer_to_binary(Rejections))/binary, " against).">>,
+                                        LRej = Loan#{<<"boardVotes">> => Votes1, <<"status">> => <<"rejected">>, <<"rejectionReason">> => Reason},
+                                        cancel_loan_order(LRej),
+                                        add_audit(ActorName, <<"LOAN_BOARD_REJECT">>, LoanNo, Reason),
+                                        LRej;
+                                    true ->
+                                        add_audit(ActorName, <<"LOAN_BOARD_VOTE">>, LoanNo, <<"Recorded ", VoteVal/binary, " vote">>),
+                                        Loan#{<<"boardVotes">> => Votes1}
+                                end,
+                                save_loan(Loan1),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+upsert_vote(Votes, MemberId, NewVote) ->
+    case lists:any(fun(V) -> maps:get(<<"memberId">>, V) =:= MemberId end, Votes) of
+        true ->
+            [case maps:get(<<"memberId">>, V) =:= MemberId of true -> NewVote; false -> V end || V <- Votes];
+        false ->
+            Votes ++ [NewVote]
+    end.
+
+disburse_loan(ActorId0, LoanId0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    LoanId = coop_format:to_int(LoanId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff authorization required to disburse.">>};
+            true ->
+                case load_loan(LoanId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Loan not found.">>};
+                    Loan ->
+                        case maps:get(<<"status">>, Loan) =:= <<"approved">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Loan must be approved before disbursement.">>};
+                            true ->
+                                case load_member(maps:get(<<"memberId">>, Loan)) of
+                                    undefined ->
+                                        #{<<"ok">> => false, <<"error">> => <<"Borrower not found.">>};
+                                    Borrower ->
+                                        Schedule = build_schedule_internal(Loan, coop_format:today_str()),
+                                        Loan1 = Loan#{
+                                            <<"schedule">> => Schedule,
+                                            <<"status">> => <<"active">>,
+                                            <<"disbursedAt">> => coop_format:now_iso()
+                                        },
+                                        T0 = load_treasury(),
+                                        ProcFee = coop_format:to_num(maps:get(<<"processingFee">>, Loan, 0)),
+                                        T1 = T0#{<<"feesEarned">> => coop_format:round2(coop_format:to_num(maps:get(<<"feesEarned">>, T0, 0)) + ProcFee)},
+                                        IsApp = maps:get(<<"isAppliance">>, Loan, false) =:= true,
+                                        AppProdId = maps:get(<<"applianceProductId">>, Loan, null),
+                                        LoanNo = maps:get(<<"loanNumber">>, Loan),
+                                        {Loan2, T2} = case IsApp andalso is_integer(AppProdId) andalso AppProdId > 0 of
+                                            true ->
+                                                LApp = Loan1#{<<"deliveryStatus">> => <<"approved_for_release">>},
+                                                OrdId = maps:get(<<"orderId">>, Loan, null),
+                                                HasOrder = is_integer(OrdId) andalso OrdId > 0,
+                                                TA = case (not HasOrder) of
+                                                    true ->
+                                                        case load_product(AppProdId) of
+                                                            P when is_map(P) ->
+                                                                Stk = coop_format:to_int(maps:get(<<"stock">>, P, 0)),
+                                                                case Stk > 0 of
+                                                                    true ->
+                                                                        save_product_row(P#{<<"stock">> => Stk - 1}),
+                                                                        T1#{<<"storeRevenue">> => coop_format:round2(coop_format:to_num(maps:get(<<"storeRevenue">>, T1, 0)) + coop_format:to_num(maps:get(<<"cashPrice">>, Loan, 0)))};
+                                                                    false -> T1
+                                                                end;
+                                                            _ -> T1
+                                                        end;
+                                                    false ->
+                                                        case load_order(OrdId) of
+                                                            Ord when is_map(Ord) ->
+                                                                save_order(Ord#{<<"status">> => <<"ready_for_release">>}),
+                                                                T1#{<<"storeRevenue">> => coop_format:round2(coop_format:to_num(maps:get(<<"storeRevenue">>, T1, 0)) + coop_format:to_num(maps:get(<<"totalAmount">>, Ord, 0)))};
+                                                            _ -> T1
+                                                        end
+                                                end,
+                                                DP = coop_format:to_num(maps:get(<<"downPayment">>, Loan, 0)),
+                                                TB = case DP > 0 of
+                                                    true -> TA#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, TA, 0)) + DP)};
+                                                    false -> TA
+                                                end,
+                                                AppName = coop_format:to_bin(maps:get(<<"applianceName">>, Loan, <<>>)),
+                                                add_savings_txn(Borrower, <<"regular_savings">>, <<"appliance_release">>, 0, maps:get(<<"regularSavings">>, Borrower, 0), LoanNo, <<"Appliance loan released: ", AppName/binary>>),
+                                                {LApp, TB};
+                                            false ->
+                                                NetP = coop_format:to_num(maps:get(<<"netProceeds">>, Loan, 0)),
+                                                NReg = coop_format:round2(coop_format:to_num(maps:get(<<"regularSavings">>, Borrower, 0)) + NetP),
+                                                B1 = Borrower#{<<"regularSavings">> => NReg},
+                                                save_member(B1),
+                                                TB = T1#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T1, 0)) - NetP)},
+                                                add_savings_txn(B1, <<"regular_savings">>, <<"loan_disbursement">>, NetP, NReg, LoanNo, <<"Net loan proceeds (fee ₱"/utf8, (coop_format:to_bin(ProcFee))/binary, ")">>),
+                                                {Loan1, TB}
+                                        end,
+                                        save_loan(Loan2),
+                                        save_treasury(T2),
+                                        add_audit(
+                                            maps:get(<<"name">>, Actor),
+                                            <<"LOAN_DISBURSE">>,
+                                            LoanNo,
+                                            <<"Disbursed ₱"/utf8, (coop_format:fmt(maps:get(<<"principal">>, Loan)))/binary, " to ", (maps:get(<<"name">>, Borrower))/binary>>
+                                        ),
+                                        #{<<"ok">> => true}
+                                end
+                        end
+                end
+        end
+    end).
+
+repay_loan_installment(ActorId0, LoanId0, PaymentSource0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    LoanId = coop_format:to_int(LoanId0),
+    Source = coop_format:to_bin(PaymentSource0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        Loan = load_loan(LoanId),
+        if
+            Actor =:= undefined; Loan =:= undefined ->
+                #{<<"ok">> => false, <<"error">> => <<"Loan not found.">>};
+            true ->
+                Status = maps:get(<<"status">>, Loan),
+                BorrowerId = maps:get(<<"memberId">>, Loan),
+                IsStaffOrDir = is_staff_or_dir(Actor),
+                if
+                    Status =/= <<"active">> ->
+                        #{<<"ok">> => false, <<"error">> => <<"Loan is not active.">>};
+                    ActorId =/= BorrowerId andalso (not IsStaffOrDir) ->
+                        #{<<"ok">> => false, <<"error">> => <<"Not authorized to pay this loan.">>};
+                    true ->
+                        Sched = maps:get(<<"schedule">>, Loan, []),
+                        case find_next_unpaid(Sched) of
+                            none ->
+                                #{<<"ok">> => false, <<"error">> => <<"All installments are already paid.">>};
+                            {ok, NextRow} ->
+                                case load_member(BorrowerId) of
+                                    undefined ->
+                                        #{<<"ok">> => false, <<"error">> => <<"Borrower not found.">>};
+                                    Borrower ->
+                                        Due = coop_format:to_num(maps:get(<<"total">>, NextRow, 0)),
+                                        InstNo = coop_format:to_bin(maps:get(<<"installment">>, NextRow, 1)),
+                                        LoanNo = maps:get(<<"loanNumber">>, Loan),
+                                        PayRes = case Source of
+                                            <<"savings">> ->
+                                                CurSav = coop_format:to_num(maps:get(<<"regularSavings">>, Borrower, 0)),
+                                                case CurSav < Due of
+                                                    true -> {error, <<"Insufficient Regular Savings (need ₱"/utf8, (coop_format:fmt(Due))/binary, ").">>};
+                                                    false ->
+                                                        NReg = coop_format:round2(CurSav - Due),
+                                                        B1 = Borrower#{<<"regularSavings">> => NReg},
+                                                        add_savings_txn(B1, <<"regular_savings">>, <<"loan_repayment">>, -Due, NReg, LoanNo, <<"Installment #", InstNo/binary, " from savings">>),
+                                                        {ok, B1, load_treasury()}
+                                                end;
+                                            _ ->
+                                                T0 = load_treasury(),
+                                                T1 = T0#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T0, 0)) + Due)},
+                                                add_savings_txn(Borrower, <<"regular_savings">>, <<"loan_repayment">>, 0, maps:get(<<"regularSavings">>, Borrower, 0), LoanNo, <<"Installment #", InstNo/binary, " cash payment (₱"/utf8, (coop_format:to_bin(Due))/binary, ")">>),
+                                                {ok, Borrower, T1}
+                                        end,
+                                        case PayRes of
+                                            {error, Msg} ->
+                                                #{<<"ok">> => false, <<"error">> => Msg};
+                                            {ok, B2, T2} ->
+                                                B3 = B2#{<<"rewardPoints">> => coop_format:to_int(maps:get(<<"rewardPoints">>, B2, 0)) + 15},
+                                                save_member(B3),
+                                                Now = coop_format:now_iso(),
+                                                TargetInst = maps:get(<<"installment">>, NextRow),
+                                                Sched1 = [
+                                                    case maps:get(<<"installment">>, R) =:= TargetInst of
+                                                        true -> R#{<<"paid">> => true, <<"paidAt">> => Now};
+                                                        false -> R
+                                                    end
+                                                    || R <- Sched
+                                                ],
+                                                AllPaid = lists:all(fun(R) -> maps:get(<<"paid">>, R, false) =:= true end, Sched1),
+                                                RemBal = case AllPaid of
+                                                    true -> 0;
+                                                    false -> max(0, coop_format:round2(coop_format:to_num(maps:get(<<"remainingBalance">>, Loan, 0)) - Due))
+                                                end,
+                                                NewStatus = case AllPaid of true -> <<"paid">>; false -> <<"active">> end,
+                                                save_loan(Loan#{<<"schedule">> => Sched1, <<"remainingBalance">> => RemBal, <<"status">> => NewStatus}),
+                                                IntPart = coop_format:to_num(maps:get(<<"interest">>, NextRow, 0)),
+                                                save_treasury(T2#{<<"interestEarned">> => coop_format:round2(coop_format:to_num(maps:get(<<"interestEarned">>, T2, 0)) + IntPart)}),
+                                                add_audit(maps:get(<<"name">>, Actor), <<"LOAN_REPAYMENT">>, LoanNo, <<"Paid installment #", InstNo/binary, " (₱"/utf8, (coop_format:fmt(Due))/binary, ")">>),
+                                                #{<<"ok">> => true}
+                                        end
+                                end
+                        end
+                end
+        end
+    end).
+
+find_next_unpaid([]) -> none;
+find_next_unpaid([R | Rest]) ->
+    case maps:get(<<"paid">>, R, false) of
+        true -> find_next_unpaid(Rest);
+        _ -> {ok, R}
+    end.
+
+mark_appliance_delivered(ActorId0, LoanId0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    LoanId = coop_format:to_int(LoanId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff authorization required.">>};
+            true ->
+                case load_loan(LoanId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Appliance loan not found.">>};
+                    Loan ->
+                        case maps:get(<<"isAppliance">>, Loan, false) of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Appliance loan not found.">>};
+                            true ->
+                                save_loan(Loan#{<<"deliveryStatus">> => <<"delivered">>}),
+                                case maps:get(<<"orderId">>, Loan, null) of
+                                    Oid when is_integer(Oid), Oid > 0 ->
+                                        case load_order(Oid) of
+                                            Ord when is_map(Ord) -> save_order(Ord#{<<"status">> => <<"completed">>});
+                                            _ -> ok
+                                        end;
+                                    _ -> ok
+                                end,
+                                AppName = coop_format:to_bin(maps:get(<<"applianceName">>, Loan, <<>>)),
+                                add_audit(maps:get(<<"name">>, Actor), <<"APPLIANCE_DELIVERED">>, maps:get(<<"loanNumber">>, Loan), <<"Released & delivered ", AppName/binary>>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+%% --- Online Store ---
+
+get_store_data(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    Member = load_member(MemberId),
+    Orders = load_orders(),
+    Configs = load_loan_configs(),
+    AppCfg = case [C || C <- Configs, maps:get(<<"isAppliance">>, C, false) =:= true, maps:get(<<"active">>, C, false) =:= true] of
+        [H | _] -> H;
+        [] -> case Configs of [First | _] -> First; [] -> null end
+    end,
+    Peers = [
+        #{
+            <<"id">> => maps:get(<<"id">>, M),
+            <<"name">> => maps:get(<<"name">>, M),
+            <<"memberCode">> => maps:get(<<"memberCode">>, M)
+        }
+        || M <- load_members(), is_active(M), maps:get(<<"id">>, M) =/= MemberId
+    ],
+    #{
+        <<"member">> => sanitize_member(Member),
+        <<"products">> => load_products(),
+        <<"orders">> => [O || O <- Orders, maps:get(<<"memberId">>, O) =:= MemberId],
+        <<"allOrders">> => case is_staff_or_dir(Member) of true -> Orders; false -> [] end,
+        <<"applianceConfig">> => AppCfg,
+        <<"peers">> => Peers
+    }.
+
+place_store_order(MemberId0, Input) when is_map(Input) ->
+    MemberId = coop_format:to_int(MemberId0),
+    lyn_db:transaction(fun() ->
+        Member = load_member(MemberId),
+        case is_active(Member) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Active member account required.">>};
+            true ->
+                ReqItems = case maps:get(<<"items">>, Input, []) of
+                    L when is_list(L) -> L;
+                    _ -> []
+                end,
+                case ReqItems of
+                    [] ->
+                        #{<<"ok">> => false, <<"error">> => <<"Your cart is empty.">>};
+                    _ ->
+                        case resolve_order_items(ReqItems, [], 0) of
+                            {error, Err} ->
+                                #{<<"ok">> => false, <<"error">> => Err};
+                            {ok, ResolvedItems, TotalAmt} ->
+                                PayMethod = non_empty(coop_format:to_bin(maps:get(<<"paymentMethod">>, Input, <<"cash_pickup">>)), <<"cash_pickup">>),
+                                place_store_order_resolved(Member, ResolvedItems, TotalAmt, PayMethod, Input)
+                        end
+                end
+        end
+    end).
+
+resolve_order_items([], Acc, Total) ->
+    {ok, lists:reverse(Acc), coop_format:round2(Total)};
+resolve_order_items([Row | Rest], Acc, Total) when is_map(Row) ->
+    ProdId = coop_format:to_int(maps:get(<<"productId">>, Row, 0)),
+    Qty = max(1, coop_format:to_int(maps:get(<<"qty">>, Row, 1))),
+    case load_product(ProdId) of
+        undefined ->
+            {error, <<"Product not found.">>};
+        Prod ->
+            case coop_format:to_int(maps:get(<<"stock">>, Prod, 0)) < Qty of
+                true ->
+                    {error, <<"Insufficient stock for ", (maps:get(<<"name">>, Prod))/binary, ".">>};
+                false ->
+                    UnitPrice = coop_format:to_num(maps:get(<<"memberPrice">>, Prod, 0)),
+                    Sub = coop_format:round2(UnitPrice * Qty),
+                    Item = #{
+                        <<"productId">> => maps:get(<<"id">>, Prod),
+                        <<"name">> => maps:get(<<"name">>, Prod),
+                        <<"qty">> => Qty,
+                        <<"unitPrice">> => UnitPrice,
+                        <<"subtotal">> => Sub,
+                        <<"applianceEligible">> => maps:get(<<"applianceEligible">>, Prod, false) =:= true
+                    },
+                    resolve_order_items(Rest, [Item | Acc], Total + Sub)
+            end
+    end;
+resolve_order_items(_, _Acc, _Total) ->
+    {error, <<"Invalid cart item.">>}.
+
+place_store_order_resolved(Member, ResolvedItems, TotalAmt, <<"appliance_loan">>, Input) ->
+    case ResolvedItems of
+        [Only] ->
+            case maps:get(<<"qty">>, Only) =:= 1 andalso maps:get(<<"applianceEligible">>, Only) =:= true of
+                false ->
+                    #{<<"ok">> => false, <<"error">> => <<"Appliance Loan checkout applies to 1 eligible appliance item per order.">>};
+                true ->
+                    Configs = load_loan_configs(),
+                    case [C || C <- Configs, maps:get(<<"isAppliance">>, C, false) =:= true, maps:get(<<"active">>, C, false) =:= true] of
+                        [] ->
+                            #{<<"ok">> => false, <<"error">> => <<"Appliance Loan product is currently inactive.">>};
+                        [AppCfg | _] ->
+                            DP = max(0, coop_format:round2(maps:get(<<"downPayment">>, Input, 0))),
+                            Financed = coop_format:round2(TotalAmt - DP),
+                            CoMakerIds = case maps:get(<<"coMakerIds">>, Input, []) of
+                                L when is_list(L) -> [coop_format:to_int(X) || X <- L];
+                                _ -> []
+                            end,
+                            RawTerm = coop_format:to_int(maps:get(<<"loanTermMonths">>, Input, 12)),
+                            Term = case RawTerm > 0 of true -> RawTerm; false -> 12 end,
+                            OrderId = next_id(<<"order">>),
+                            OrderNo = <<"ORD-2026-", (coop_format:pad_left(OrderId, 3))/binary>>,
+                            LoanRes = apply_for_loan(maps:get(<<"id">>, Member), #{
+                                <<"configId">> => maps:get(<<"id">>, AppCfg),
+                                <<"principal">> => Financed,
+                                <<"termMonths">> => Term,
+                                <<"downPayment">> => DP,
+                                <<"coMakerIds">> => CoMakerIds,
+                                <<"applianceProductId">> => maps:get(<<"productId">>, Only),
+                                <<"orderId">> => OrderId,
+                                <<"purpose">> => <<"Store Appliance Checkout (", OrderNo/binary, ")">>
+                            }),
+                            case maps:get(<<"ok">>, LoanRes, false) of
+                                false ->
+                                    LoanRes;
+                                true ->
+                                    case load_product(maps:get(<<"productId">>, Only)) of
+                                        P when is_map(P) -> save_product_row(P#{<<"stock">> => max(0, coop_format:to_int(maps:get(<<"stock">>, P, 0)) - 1)});
+                                        _ -> ok
+                                    end,
+                                    Fulfill = non_empty(coop_format:to_bin(maps:get(<<"fulfillmentType">>, Input, <<"delivery">>)), <<"delivery">>),
+                                    Addr = non_empty(coop_format:to_bin(maps:get(<<"deliveryAddress">>, Input, <<>>)), maps:get(<<"address">>, Member, <<>>)),
+                                    save_order(#{
+                                        <<"id">> => OrderId,
+                                        <<"orderNumber">> => OrderNo,
+                                        <<"memberId">> => maps:get(<<"id">>, Member),
+                                        <<"memberName">> => maps:get(<<"name">>, Member),
+                                        <<"items">> => ResolvedItems,
+                                        <<"totalAmount">> => TotalAmt,
+                                        <<"paymentMethod">> => <<"appliance_loan">>,
+                                        <<"fulfillmentType">> => Fulfill,
+                                        <<"deliveryAddress">> => Addr,
+                                        <<"status">> => <<"awaiting_loan_approval">>,
+                                        <<"loanId">> => maps:get(<<"loanId">>, LoanRes),
+                                        <<"createdAt">> => coop_format:now_iso()
+                                    }),
+                                    #{<<"ok">> => true, <<"orderNumber">> => OrderNo, <<"loanNumber">> => maps:get(<<"loanNumber">>, LoanRes)}
+                            end
+                    end
+            end;
+        _ ->
+            #{<<"ok">> => false, <<"error">> => <<"Appliance Loan checkout applies to 1 eligible appliance item per order.">>}
+    end;
+place_store_order_resolved(Member, ResolvedItems, TotalAmt, PayMethod, Input) ->
+    CurSav = coop_format:to_num(maps:get(<<"regularSavings">>, Member, 0)),
+    case PayMethod =:= <<"savings_deduct">> andalso CurSav < TotalAmt of
+        true ->
+            #{<<"ok">> => false, <<"error">> => <<"Insufficient Regular Savings (need ₱"/utf8, (coop_format:fmt(TotalAmt))/binary, ").">>};
+        false ->
+            lists:foreach(
+                fun(Item) ->
+                    case load_product(maps:get(<<"productId">>, Item)) of
+                        P when is_map(P) ->
+                            Stk = coop_format:to_int(maps:get(<<"stock">>, P, 0)),
+                            save_product_row(P#{<<"stock">> => max(0, Stk - maps:get(<<"qty">>, Item))});
+                        _ -> ok
+                    end
+                end,
+                ResolvedItems
+            ),
+            OrderId = next_id(<<"order">>),
+            OrderNo = <<"ORD-2026-", (coop_format:pad_left(OrderId, 3))/binary>>,
+            case PayMethod of
+                <<"savings_deduct">> ->
+                    NReg = coop_format:round2(CurSav - TotalAmt),
+                    Pts = coop_format:to_int(maps:get(<<"rewardPoints">>, Member, 0)) + trunc(TotalAmt / 100),
+                    M1 = Member#{<<"regularSavings">> => NReg, <<"rewardPoints">> => Pts},
+                    save_member(M1),
+                    T = load_treasury(),
+                    save_treasury(T#{<<"storeRevenue">> => coop_format:round2(coop_format:to_num(maps:get(<<"storeRevenue">>, T, 0)) + TotalAmt)}),
+                    CntBin = integer_to_binary(length(ResolvedItems)),
+                    add_savings_txn(M1, <<"regular_savings">>, <<"store_purchase">>, -TotalAmt, NReg, OrderNo, <<"Coop Mart order (", CntBin/binary, " item/s)">>);
+                _ ->
+                    ok
+            end,
+            Fulfill = non_empty(coop_format:to_bin(maps:get(<<"fulfillmentType">>, Input, <<"pickup">>)), <<"pickup">>),
+            Addr = non_empty(coop_format:to_bin(maps:get(<<"deliveryAddress">>, Input, <<>>)), maps:get(<<"address">>, Member, <<>>)),
+            save_order(#{
+                <<"id">> => OrderId,
+                <<"orderNumber">> => OrderNo,
+                <<"memberId">> => maps:get(<<"id">>, Member),
+                <<"memberName">> => maps:get(<<"name">>, Member),
+                <<"items">> => ResolvedItems,
+                <<"totalAmount">> => TotalAmt,
+                <<"paymentMethod">> => PayMethod,
+                <<"fulfillmentType">> => Fulfill,
+                <<"deliveryAddress">> => Addr,
+                <<"status">> => <<"pending_fulfillment">>,
+                <<"loanId">> => null,
+                <<"createdAt">> => coop_format:now_iso()
+            }),
+            add_audit(maps:get(<<"name">>, Member), <<"STORE_ORDER">>, OrderNo, <<"Placed ₱"/utf8, (coop_format:fmt(TotalAmt))/binary, " order (", PayMethod/binary, ")">>),
+            #{<<"ok">> => true, <<"orderNumber">> => OrderNo}
+    end.
+
+update_order_status(ActorId0, OrderId0, Status0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    OrderId = coop_format:to_int(OrderId0),
+    Status = coop_format:to_bin(Status0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Store clerk or staff authorization required.">>};
+            true ->
+                case load_order(OrderId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Order not found.">>};
+                    Order ->
+                        save_order(Order#{<<"status">> => Status}),
+                        case Status =:= <<"completed">> andalso maps:get(<<"paymentMethod">>, Order) =:= <<"cash_pickup">> of
+                            true ->
+                                Total = coop_format:to_num(maps:get(<<"totalAmount">>, Order, 0)),
+                                T = load_treasury(),
+                                save_treasury(T#{
+                                    <<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T, 0)) + Total),
+                                    <<"storeRevenue">> => coop_format:round2(coop_format:to_num(maps:get(<<"storeRevenue">>, T, 0)) + Total)
+                                }),
+                                case load_member(maps:get(<<"memberId">>, Order)) of
+                                    Buyer when is_map(Buyer) ->
+                                        Pts = coop_format:to_int(maps:get(<<"rewardPoints">>, Buyer, 0)) + trunc(Total / 100),
+                                        save_member(Buyer#{<<"rewardPoints">> => Pts});
+                                    _ -> ok
+                                end;
+                            false -> ok
+                        end,
+                        add_audit(maps:get(<<"name">>, Actor), <<"STORE_ORDER_UPDATE">>, maps:get(<<"orderNumber">>, Order), <<"Updated status to ", Status/binary>>),
+                        #{<<"ok">> => true}
+                end
+        end
+    end).
+
+save_store_product(ActorId0, Input) when is_map(Input) ->
+    ActorId = coop_format:to_int(ActorId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff authorization required.">>};
+            true ->
+                Id = coop_format:to_int(maps:get(<<"id">>, Input, 0)),
+                Sku = string:uppercase(non_empty(coop_format:trim_bin(maps:get(<<"sku">>, Input, <<>>)), <<"SKU-NEW">>)),
+                Name = coop_format:trim_bin(maps:get(<<"name">>, Input, <<>>)),
+                Cat = non_empty(coop_format:trim_bin(maps:get(<<"category">>, Input, <<>>)), <<"Groceries">>),
+                Retail = coop_format:round2(maps:get(<<"retailPrice">>, Input, 0)),
+                MemberPrice = coop_format:round2(maps:get(<<"memberPrice">>, Input, 0)),
+                Stock = max(0, coop_format:to_int(maps:get(<<"stock">>, Input, 0))),
+                AppElig = coop_format:truthy(maps:get(<<"applianceEligible">>, Input, false)),
+                Warranty = max(0, coop_format:to_int(maps:get(<<"warrantyMonths">>, Input, 0))),
+                Desc = coop_format:trim_bin(maps:get(<<"description">>, Input, <<>>)),
+                case Name =:= <<>> orelse MemberPrice =< 0 of
+                    true ->
+                        #{<<"ok">> => false, <<"error">> => <<"Product name and valid member price are required.">>};
+                    false ->
+                        ProdData = #{
+                            <<"sku">> => Sku,
+                            <<"name">> => Name,
+                            <<"category">> => Cat,
+                            <<"retailPrice">> => Retail,
+                            <<"memberPrice">> => MemberPrice,
+                            <<"stock">> => Stock,
+                            <<"applianceEligible">> => AppElig,
+                            <<"warrantyMonths">> => Warranty,
+                            <<"description">> => Desc
+                        },
+                        SaveRes = case Id > 0 of
+                            true ->
+                                case load_product(Id) of
+                                    undefined -> {error, <<"Product not found.">>};
+                                    _ -> save_product_row(ProdData#{<<"id">> => Id}), ok
+                                end;
+                            false ->
+                                NewId = next_id(<<"product">>),
+                                save_product_row(ProdData#{<<"id">> => NewId}),
+                                ok
+                        end,
+                        case SaveRes of
+                            {error, Msg} -> #{<<"ok">> => false, <<"error">> => Msg};
+                            ok ->
+                                add_audit(maps:get(<<"name">>, Actor), <<"STORE_PRODUCT_SAVE">>, Sku, <<"Saved product ", Name/binary, " (stock: ", (integer_to_binary(Stock))/binary, ")">>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+%% --- Approvals, Employees & Board of Directors ---
+
+get_approvals_data(ActorId0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    case load_member(ActorId) of
+        undefined -> undefined;
+        Actor ->
+            Members = load_members(),
+            Loans = load_loans(),
+            Vouchers = load_vouchers(),
+            #{
+                <<"actor">> => sanitize_member(Actor),
+                <<"pendingMembers">> => [sanitize_member(M) || M <- Members, maps:get(<<"status">>, M) =:= <<"pending">>],
+                <<"staffLoanQueue">> => [L || L <- Loans, maps:get(<<"status">>, L) =:= <<"pending_staff">> orelse maps:get(<<"status">>, L) =:= <<"approved">>],
+                <<"boardLoanQueue">> => [L || L <- Loans, maps:get(<<"status">>, L) =:= <<"pending_board">>],
+                <<"awaitingCoMakerLoans">> => [L || L <- Loans, maps:get(<<"status">>, L) =:= <<"awaiting_comakers">>],
+                <<"pettyCashQueue">> => [V || V <- Vouchers, maps:get(<<"status">>, V) =:= <<"requested">> orelse maps:get(<<"status">>, V) =:= <<"approved">>],
+                <<"coMakerRequests">> => load_co_makers()
+            }
+    end.
+
+approve_member_signup(ActorId0, TargetMemberId0, Decision0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    TargetId = coop_format:to_int(TargetMemberId0),
+    Decision = coop_format:to_bin(Decision0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                case load_member(TargetId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Pending member not found.">>};
+                    Target ->
+                        case maps:get(<<"status">>, Target) =:= <<"pending">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Pending member not found.">>};
+                            true ->
+                                ActorName = maps:get(<<"name">>, Actor),
+                                Now = coop_format:now_iso(),
+                                TargetCode = maps:get(<<"memberCode">>, Target),
+                                TargetName = maps:get(<<"name">>, Target),
+                                case Decision of
+                                    <<"approve">> ->
+                                        Pledge = coop_format:round2(maps:get(<<"pledgedShareCapital">>, Target, 0)),
+                                        Target1 = Target#{
+                                            <<"status">> => <<"active">>,
+                                            <<"approvedBy">> => ActorName,
+                                            <<"approvedAt">> => Now,
+                                            <<"shareCapital">> => case Pledge > 0 of true -> Pledge; false -> maps:get(<<"shareCapital">>, Target, 0) end
+                                        },
+                                        save_member(Target1),
+                                        case Pledge > 0 of
+                                            true ->
+                                                T = load_treasury(),
+                                                save_treasury(T#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T, 0)) + Pledge)}),
+                                                add_savings_txn(Target1, <<"share_capital">>, <<"deposit">>, Pledge, Pledge, <<"CBU-OPEN">>, <<"Initial Share Capital on approval">>);
+                                            false -> ok
+                                        end,
+                                        add_audit(ActorName, <<"MEMBER_APPROVE">>, TargetCode, <<"Approved membership for ", TargetName/binary>>);
+                                    _ ->
+                                        Target1 = Target#{
+                                            <<"status">> => <<"rejected">>,
+                                            <<"approvedBy">> => ActorName,
+                                            <<"approvedAt">> => Now
+                                        },
+                                        save_member(Target1),
+                                        add_audit(ActorName, <<"MEMBER_REJECT">>, TargetCode, <<"Rejected membership for ", TargetName/binary>>)
+                                end,
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+get_employees_portal_data(ActorId0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    case load_member(ActorId) of
+        undefined -> undefined;
+        Actor ->
+            Members = load_members(),
+            #{
+                <<"actor">> => sanitize_member(Actor),
+                <<"employees">> => [sanitize_member(M) || M <- Members, maps:get(<<"isEmployee">>, M, false) =:= true],
+                <<"allMembers">> => [sanitize_member(M) || M <- Members, is_active(M)],
+                <<"loanConfigs">> => load_loan_configs(),
+                <<"storeProducts">> => load_products(),
+                <<"auditLogs">> => load_audit_logs(25)
+            }
+    end.
+
+update_member_roles(ActorId0, TargetMemberId0, Roles) when is_map(Roles) ->
+    ActorId = coop_format:to_int(ActorId0),
+    TargetId = coop_format:to_int(TargetMemberId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        CanAssign = is_map(Actor) andalso (
+            maps:get(<<"isDirector">>, Actor, false) =:= true orelse
+            maps:get(<<"staffRole">>, Actor, <<>>) =:= <<"manager">>
+        ),
+        case CanAssign of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Board Director or Coop Manager authorization required.">>};
+            true ->
+                case load_member(TargetId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Active member not found.">>};
+                    Target ->
+                        case is_active(Target) of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Active member not found.">>};
+                            true ->
+                                T1 = case maps:is_key(<<"isEmployee">>, Roles) of
+                                    true ->
+                                        IsEmp = coop_format:truthy(maps:get(<<"isEmployee">>, Roles)),
+                                        SRole = case IsEmp of true -> non_empty(coop_format:to_bin(maps:get(<<"staffRole">>, Roles, <<"teller">>)), <<"teller">>); false -> <<"none">> end,
+                                        RawSal = coop_format:to_num(maps:get(<<"monthlySalary">>, Roles, 25000)),
+                                        Sal = case IsEmp of true -> max(0, coop_format:round2(case RawSal == 0 of true -> 25000; false -> RawSal end)); false -> 0 end,
+                                        Target#{<<"isEmployee">> => IsEmp, <<"staffRole">> => SRole, <<"monthlySalary">> => Sal};
+                                    false ->
+                                        Target
+                                end,
+                                T2 = case maps:is_key(<<"isDirector">>, Roles) of
+                                    true ->
+                                        IsDir = coop_format:truthy(maps:get(<<"isDirector">>, Roles)),
+                                        BRole = case IsDir of true -> non_empty(coop_format:to_bin(maps:get(<<"boardRole">>, Roles, <<"director">>)), <<"director">>); false -> <<"none">> end,
+                                        T1#{<<"isDirector">> => IsDir, <<"boardRole">> => BRole};
+                                    false ->
+                                        T1
+                                end,
+                                save_member(T2),
+                                add_audit(maps:get(<<"name">>, Actor), <<"ROLE_UPDATE">>, maps:get(<<"memberCode">>, T2), <<"Updated staff/board role for ", (maps:get(<<"name">>, T2))/binary>>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+get_board_data(ActorId0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    Actor = load_member(ActorId),
+    Members = load_members(),
+    Loans = load_loans(),
+    #{
+        <<"actor">> => sanitize_member(Actor),
+        <<"directors">> => [sanitize_member(M) || M <- Members, maps:get(<<"isDirector">>, M, false) =:= true],
+        <<"resolutions">> => load_resolutions(),
+        <<"boardLoans">> => [L || L <- Loans, maps:get(<<"status">>, L) =:= <<"pending_board">> orelse length(maps:get(<<"boardVotes">>, L, [])) > 0],
+        <<"loanConfigs">> => load_loan_configs(),
+        <<"balanceSheet">> => get_coop_balance_sheet()
+    }.
+
+create_board_resolution(ActorId0, Input) when is_map(Input) ->
+    ActorId = coop_format:to_int(ActorId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_map(Actor) andalso maps:get(<<"isDirector">>, Actor, false) =:= true of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Only Board Directors can file resolutions.">>};
+            true ->
+                Title = coop_format:trim_bin(maps:get(<<"title">>, Input, <<>>)),
+                Summary = coop_format:trim_bin(maps:get(<<"summary">>, Input, <<>>)),
+                Cat = non_empty(coop_format:trim_bin(maps:get(<<"category">>, Input, <<>>)), <<"Policy">>),
+                case Title =:= <<>> orelse Summary =:= <<>> of
+                    true ->
+                        #{<<"ok">> => false, <<"error">> => <<"Title and summary are required.">>};
+                    false ->
+                        Id = next_id(<<"resolution">>),
+                        Code = <<"RES-2026-", (coop_format:pad_left(Id, 2))/binary>>,
+                        Now = coop_format:now_iso(),
+                        ActorName = maps:get(<<"name">>, Actor),
+                        Res = #{
+                            <<"id">> => Id,
+                            <<"code">> => Code,
+                            <<"title">> => Title,
+                            <<"category">> => Cat,
+                            <<"summary">> => Summary,
+                            <<"proposedBy">> => ActorName,
+                            <<"status">> => <<"open">>,
+                            <<"votes">> => [#{
+                                <<"memberId">> => ActorId,
+                                <<"memberName">> => ActorName,
+                                <<"vote">> => <<"approve">>,
+                                <<"remark">> => <<"Proponent">>,
+                                <<"votedAt">> => Now
+                            }],
+                            <<"createdAt">> => Now
+                        },
+                        save_resolution(Res),
+                        add_audit(ActorName, <<"BOARD_RESOLUTION_NEW">>, Code, Title),
+                        #{<<"ok">> => true}
+                end
+        end
+    end).
+
+vote_board_resolution(ActorId0, ResolutionId0, Vote0, Remark0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    ResId = coop_format:to_int(ResolutionId0),
+    Vote = case coop_format:to_bin(Vote0) of
+        <<"approve">> -> <<"approve">>;
+        <<"reject">> -> <<"reject">>;
+        _ -> <<"abstain">>
+    end,
+    Remark = coop_format:trim_bin(Remark0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_map(Actor) andalso maps:get(<<"isDirector">>, Actor, false) =:= true of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Only Board Directors can vote.">>};
+            true ->
+                case load_resolution(ResId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Resolution not found.">>};
+                    Res ->
+                        case maps:get(<<"status">>, Res) =:= <<"open">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Resolution voting is closed.">>};
+                            true ->
+                                ActorName = maps:get(<<"name">>, Actor),
+                                Votes0 = maps:get(<<"votes">>, Res, []),
+                                NewVote = #{
+                                    <<"memberId">> => ActorId,
+                                    <<"memberName">> => ActorName,
+                                    <<"vote">> => Vote,
+                                    <<"remark">> => Remark,
+                                    <<"votedAt">> => coop_format:now_iso()
+                                },
+                                Votes1 = upsert_vote(Votes0, ActorId, NewVote),
+                                DirectorsCount = length([M || M <- load_members(), maps:get(<<"isDirector">>, M, false) =:= true, is_active(M)]),
+                                Quorum = max(2, ceil(DirectorsCount / 2)),
+                                Approvals = length([V || V <- Votes1, maps:get(<<"vote">>, V) =:= <<"approve">>]),
+                                Rejections = length([V || V <- Votes1, maps:get(<<"vote">>, V) =:= <<"reject">>]),
+                                NewStatus = if
+                                    Approvals >= Quorum -> <<"passed">>;
+                                    Rejections >= Quorum -> <<"rejected">>;
+                                    true -> <<"open">>
+                                end,
+                                save_resolution(Res#{<<"votes">> => Votes1, <<"status">> => NewStatus}),
+                                add_audit(ActorName, <<"BOARD_VOTE">>, maps:get(<<"code">>, Res), <<"Voted ", Vote/binary, " (status: ", NewStatus/binary, ")">>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+%% --- Petty Cash ---
+
+get_petty_cash_data(ActorId0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    #{
+        <<"actor">> => sanitize_member(load_member(ActorId)),
+        <<"pettyCash">> => load_petty_cash()
+    }.
+
+create_petty_cash_voucher(ActorId0, Input) when is_map(Input) ->
+    ActorId = coop_format:to_int(ActorId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                PC = load_petty_cash_meta(),
+                Limit = coop_format:to_num(maps:get(<<"fundLimit">>, PC, 25000)),
+                Amount = coop_format:round2(maps:get(<<"amount">>, Input, 0)),
+                case Amount =< 0 orelse Amount > Limit of
+                    true ->
+                        #{<<"ok">> => false, <<"error">> => <<"Amount must be between ₱1 and ₱"/utf8, (coop_format:fmt(Limit))/binary, ".">>};
+                    false ->
+                        Id = next_id(<<"voucher">>),
+                        VoucherNo = <<"PCV-2026-", (coop_format:pad_left(Id + 10, 3))/binary>>,
+                        Payee = coop_format:trim_bin(maps:get(<<"payee">>, Input, <<>>)),
+                        Cat = non_empty(coop_format:trim_bin(maps:get(<<"category">>, Input, <<>>)), <<"Operations">>),
+                        Purpose = coop_format:trim_bin(maps:get(<<"purpose">>, Input, <<>>)),
+                        Ref = non_empty(coop_format:trim_bin(maps:get(<<"receiptRef">>, Input, <<>>)), <<"PENDING">>),
+                        Now = coop_format:now_iso(),
+                        ActorName = maps:get(<<"name">>, Actor),
+                        save_voucher(#{
+                            <<"id">> => Id,
+                            <<"voucherNo">> => VoucherNo,
+                            <<"requestedById">> => ActorId,
+                            <<"requestedByName">> => ActorName,
+                            <<"payee">> => Payee,
+                            <<"category">> => Cat,
+                            <<"purpose">> => Purpose,
+                            <<"amount">> => Amount,
+                            <<"actualSpent">> => null,
+                            <<"receiptRef">> => Ref,
+                            <<"status">> => <<"requested">>,
+                            <<"approvedBy">> => null,
+                            <<"createdAt">> => Now,
+                            <<"updatedAt">> => Now
+                        }),
+                        add_audit(ActorName, <<"PETTY_CASH_REQUEST">>, VoucherNo, <<"Requested ₱"/utf8, (coop_format:fmt(Amount))/binary, " for ", Payee/binary>>),
+                        #{<<"ok">> => true}
+                end
+        end
+    end).
+
+action_petty_cash_voucher(ActorId0, VoucherId0, Action0, Extra) ->
+    ActorId = coop_format:to_int(ActorId0),
+    VoucherId = coop_format:to_int(VoucherId0),
+    Action = coop_format:to_bin(Action0),
+    ExtraMap = case is_map(Extra) of true -> Extra; false -> #{} end,
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                case load_voucher(VoucherId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Voucher not found.">>};
+                    V ->
+                        ActorName = maps:get(<<"name">>, Actor),
+                        Status = maps:get(<<"status">>, V),
+                        PC = load_petty_cash_meta(),
+                        Res = case {Action, Status} of
+                            {<<"approve">>, <<"requested">>} ->
+                                {ok, V#{<<"status">> => <<"approved">>, <<"approvedBy">> => ActorName}, PC};
+                            {<<"reject">>, S} when S =:= <<"requested">>; S =:= <<"approved">> ->
+                                {ok, V#{<<"status">> => <<"rejected">>, <<"approvedBy">> => ActorName}, PC};
+                            {<<"disburse">>, <<"approved">>} ->
+                                Bal = coop_format:to_num(maps:get(<<"balance">>, PC, 0)),
+                                Amt = coop_format:to_num(maps:get(<<"amount">>, V, 0)),
+                                case Bal < Amt of
+                                    true -> {error, <<"Insufficient petty cash fund balance. Replenish first.">>};
+                                    false -> {ok, V#{<<"status">> => <<"disbursed">>}, PC#{<<"balance">> => coop_format:round2(Bal - Amt)}}
+                                end;
+                            {<<"liquidate">>, <<"disbursed">>} ->
+                                Amt = coop_format:to_num(maps:get(<<"amount">>, V, 0)),
+                                Actual = coop_format:round2(maps:get(<<"actualSpent">>, ExtraMap, Amt)),
+                                case Actual < 0 orelse Actual > Amt of
+                                    true -> {error, <<"Actual spent must be between ₱0 and voucher amount."/utf8>>};
+                                    false ->
+                                        Change = coop_format:round2(Amt - Actual),
+                                        Bal = coop_format:to_num(maps:get(<<"balance">>, PC, 0)),
+                                        RecRef = case coop_format:trim_bin(maps:get(<<"receiptRef">>, ExtraMap, <<>>)) of
+                                            <<>> -> maps:get(<<"receiptRef">>, V, <<"PENDING">>);
+                                            R -> R
+                                        end,
+                                        {ok, V#{<<"actualSpent">> => Actual, <<"receiptRef">> => RecRef, <<"status">> => <<"liquidated">>}, PC#{<<"balance">> => coop_format:round2(Bal + Change)}}
+                                end;
+                            _ ->
+                                {error, <<"Invalid transition (", Action/binary, ") from ", Status/binary, ".">>}
+                        end,
+                        case Res of
+                            {error, Msg} ->
+                                #{<<"ok">> => false, <<"error">> => Msg};
+                            {ok, V1, PC1} ->
+                                V2 = V1#{<<"updatedAt">> => coop_format:now_iso()},
+                                save_voucher(V2),
+                                save_petty_cash_meta(PC1),
+                                add_audit(ActorName, <<"PETTY_CASH_", (string:uppercase(Action))/binary>>, maps:get(<<"voucherNo">>, V2), <<"Voucher ", (maps:get(<<"status">>, V2))/binary>>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+replenish_petty_cash(ActorId0, Amount0, Note0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    Amt = coop_format:round2(Amount0),
+    Note = non_empty(coop_format:trim_bin(Note0), <<"Petty cash replenishment">>),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Authorization required.">>};
+            true ->
+                case Amt =< 0 of
+                    true ->
+                        #{<<"ok">> => false, <<"error">> => <<"Invalid replenishment amount.">>};
+                    false ->
+                        PC = load_petty_cash_meta(),
+                        Bal = coop_format:to_num(maps:get(<<"balance">>, PC, 0)),
+                        Limit = coop_format:to_num(maps:get(<<"fundLimit">>, PC, 25000)),
+                        case Bal + Amt > Limit of
+                            true ->
+                                #{<<"ok">> => false, <<"error">> => <<"Cannot exceed fund limit of ₱"/utf8, (coop_format:fmt(Limit))/binary, ".">>};
+                            false ->
+                                save_petty_cash_meta(PC#{<<"balance">> => coop_format:round2(Bal + Amt)}),
+                                T = load_treasury(),
+                                save_treasury(T#{<<"cashOnHand">> => coop_format:round2(coop_format:to_num(maps:get(<<"cashOnHand">>, T, 0)) - Amt)}),
+                                Id = next_id(<<"replenishment">>),
+                                ActorName = maps:get(<<"name">>, Actor),
+                                save_replenishment(#{
+                                    <<"id">> => Id,
+                                    <<"amount">> => Amt,
+                                    <<"byName">> => ActorName,
+                                    <<"note">> => Note,
+                                    <<"createdAt">> => coop_format:now_iso()
+                                }),
+                                add_audit(ActorName, <<"PETTY_CASH_REPLENISH">>, <<"PETTY-FUND">>, <<"Replenished ₱"/utf8, (coop_format:fmt(Amt))/binary>>),
+                                #{<<"ok">> => true}
+                        end
+                end
+        end
+    end).
+
+%% --- Raffle Draws ---
+
+get_raffles_data(MemberId0) ->
+    MemberId = coop_format:to_int(MemberId0),
+    ActiveMembers = [
+        #{
+            <<"id">> => maps:get(<<"id">>, M),
+            <<"name">> => maps:get(<<"name">>, M),
+            <<"memberCode">> => maps:get(<<"memberCode">>, M)
+        }
+        || M <- load_members(), is_active(M)
+    ],
+    #{
+        <<"actor">> => sanitize_member(load_member(MemberId)),
+        <<"raffles">> => load_raffles(),
+        <<"activeMembers">> => ActiveMembers
+    }.
+
+create_raffle_campaign(ActorId0, Input) when is_map(Input) ->
+    ActorId = coop_format:to_int(ActorId0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                Title = coop_format:trim_bin(maps:get(<<"title">>, Input, <<>>)),
+                RawPrizes = coop_format:to_bin(maps:get(<<"prizesText">>, Input, <<>>)),
+                PrizeLines = [P || L <- binary:split(RawPrizes, [<<"\r\n">>, <<"\n">>], [global]), P <- [string:trim(L)], P =/= <<>>],
+                case Title =:= <<>> orelse PrizeLines =:= [] of
+                    true ->
+                        #{<<"ok">> => false, <<"error">> => <<"Campaign title and at least one prize line are required.">>};
+                    false ->
+                        Prizes = [
+                            #{
+                                <<"tier">> => raffle_tier(Idx),
+                                <<"prizeName">> => Name,
+                                <<"winnerTicketNo">> => null,
+                                <<"winnerMemberId">> => null,
+                                <<"winnerName">> => null,
+                                <<"drawnAt">> => null
+                            }
+                            || {Idx, Name} <- lists:enumerate(1, PrizeLines)
+                        ],
+                        Id = next_id(<<"raffle">>),
+                        Desc = non_empty(coop_format:trim_bin(maps:get(<<"description">>, Input, <<>>)), <<"Cooperative member appreciation raffle draw.">>),
+                        DrawDate = non_empty(coop_format:trim_bin(maps:get(<<"drawDate">>, Input, <<>>)), coop_format:today_str()),
+                        save_raffle(#{
+                            <<"id">> => Id,
+                            <<"title">> => Title,
+                            <<"description">> => Desc,
+                            <<"drawDate">> => DrawDate,
+                            <<"status">> => <<"open">>,
+                            <<"prizes">> => Prizes,
+                            <<"tickets">> => []
+                        }),
+                        add_audit(maps:get(<<"name">>, Actor), <<"RAFFLE_CREATE">>, <<"RAF-", (integer_to_binary(Id))/binary>>, <<"Created raffle: ", Title/binary>>),
+                        #{<<"ok">> => true}
+                end
+        end
+    end).
+
+raffle_tier(1) -> <<"Grand Prize">>;
+raffle_tier(2) -> <<"2nd Prize">>;
+raffle_tier(3) -> <<"3rd Prize">>;
+raffle_tier(N) -> <<"Consolation #", (integer_to_binary(N - 3))/binary>>.
+
+issue_raffle_tickets(ActorId0, CampaignId0, TargetMemberId0, Count0, Reason0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    CampaignId = coop_format:to_int(CampaignId0),
+    TargetId = coop_format:to_int(TargetMemberId0),
+    Qty = max(1, min(25, coop_format:to_int(Count0))),
+    Reason = non_empty(coop_format:trim_bin(Reason0), <<"Manual Issuance">>),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                case load_raffle(CampaignId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Open raffle campaign not found.">>};
+                    Camp ->
+                        case maps:get(<<"status">>, Camp) =:= <<"open">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Open raffle campaign not found.">>};
+                            true ->
+                                case load_member(TargetId) of
+                                    Target when is_map(Target) ->
+                                        case is_active(Target) of
+                                            false ->
+                                                #{<<"ok">> => false, <<"error">> => <<"Active target member not found.">>};
+                                            true ->
+                                                Now = coop_format:now_iso(),
+                                                CidBin = integer_to_binary(CampaignId),
+                                                NewTickets = [
+                                                    begin
+                                                        TId = next_id(<<"ticket">>),
+                                                        #{
+                                                            <<"id">> => TId,
+                                                            <<"ticketNo">> => <<"R", CidBin/binary, "-", (coop_format:pad_left(TId, 4))/binary>>,
+                                                            <<"memberId">> => maps:get(<<"id">>, Target),
+                                                            <<"memberName">> => maps:get(<<"name">>, Target),
+                                                            <<"reason">> => Reason,
+                                                            <<"issuedAt">> => Now
+                                                        }
+                                                    end
+                                                    || _ <- lists:seq(1, Qty)
+                                                ],
+                                                Tickets1 = maps:get(<<"tickets">>, Camp, []) ++ NewTickets,
+                                                save_raffle(Camp#{<<"tickets">> => Tickets1}),
+                                                add_audit(maps:get(<<"name">>, Actor), <<"RAFFLE_ISSUE">>, <<"RAF-", CidBin/binary>>, <<"Issued ", (integer_to_binary(Qty))/binary, " ticket(s) to ", (maps:get(<<"name">>, Target))/binary>>),
+                                                #{<<"ok">> => true, <<"issued">> => Qty}
+                                        end;
+                                    _ ->
+                                        #{<<"ok">> => false, <<"error">> => <<"Active target member not found.">>}
+                                end
+                        end
+                end
+        end
+    end).
+
+bulk_issue_savings_tickets(ActorId0, CampaignId0, AmountPerTicket0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    CampaignId = coop_format:to_int(CampaignId0),
+    RawDiv = coop_format:to_num(AmountPerTicket0),
+    Divisor = max(1000, case RawDiv == 0 of true -> 10000; false -> RawDiv end),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                case load_raffle(CampaignId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Open raffle campaign not found.">>};
+                    Camp ->
+                        case maps:get(<<"status">>, Camp) =:= <<"open">> of
+                            false ->
+                                #{<<"ok">> => false, <<"error">> => <<"Open raffle campaign not found.">>};
+                            true ->
+                                Now = coop_format:now_iso(),
+                                CidBin = integer_to_binary(CampaignId),
+                                Reason = <<"Savings Tier (₱"/utf8, (coop_format:fmt(Divisor))/binary, "/ticket)">>,
+                                Members = [M || M <- load_members(), is_active(M)],
+                                Added = lists:flatmap(
+                                    fun(M) ->
+                                        Total = coop_format:to_num(maps:get(<<"shareCapital">>, M, 0)) + coop_format:to_num(maps:get(<<"regularSavings">>, M, 0)),
+                                        Cnt = min(10, trunc(Total / Divisor)),
+                                        case Cnt > 0 of
+                                            false -> [];
+                                            true ->
+                                                [
+                                                    begin
+                                                        TId = next_id(<<"ticket">>),
+                                                        #{
+                                                            <<"id">> => TId,
+                                                            <<"ticketNo">> => <<"R", CidBin/binary, "-", (coop_format:pad_left(TId, 4))/binary>>,
+                                                            <<"memberId">> => maps:get(<<"id">>, M),
+                                                            <<"memberName">> => maps:get(<<"name">>, M),
+                                                            <<"reason">> => Reason,
+                                                            <<"issuedAt">> => Now
+                                                        }
+                                                    end
+                                                    || _ <- lists:seq(1, Cnt)
+                                                ]
+                                        end
+                                    end,
+                                    Members
+                                ),
+                                TotalIssued = length(Added),
+                                save_raffle(Camp#{<<"tickets">> => maps:get(<<"tickets">>, Camp, []) ++ Added}),
+                                add_audit(maps:get(<<"name">>, Actor), <<"RAFFLE_BULK_ISSUE">>, <<"RAF-", CidBin/binary>>, <<"Bulk-issued ", (integer_to_binary(TotalIssued))/binary, " tickets">>),
+                                #{<<"ok">> => true, <<"totalIssued">> => TotalIssued}
+                        end
+                end
+        end
+    end).
+
+draw_raffle_prize(ActorId0, CampaignId0, PrizeIndex0) ->
+    ActorId = coop_format:to_int(ActorId0),
+    CampaignId = coop_format:to_int(CampaignId0),
+    Index = coop_format:to_int(PrizeIndex0),
+    lyn_db:transaction(fun() ->
+        Actor = load_member(ActorId),
+        case is_staff_or_dir(Actor) of
+            false ->
+                #{<<"ok">> => false, <<"error">> => <<"Staff or Board authorization required.">>};
+            true ->
+                case load_raffle(CampaignId) of
+                    undefined ->
+                        #{<<"ok">> => false, <<"error">> => <<"Campaign not found.">>};
+                    Camp ->
+                        Prizes = maps:get(<<"prizes">>, Camp, []),
+                        case Index < 0 orelse Index >= length(Prizes) of
+                            true ->
+                                #{<<"ok">> => false, <<"error">> => <<"Prize not found.">>};
+                            false ->
+                                Prize = lists:nth(Index + 1, Prizes),
+                                case coop_format:truthy(maps:get(<<"winnerTicketNo">>, Prize, null)) of
+                                    true ->
+                                        #{<<"ok">> => false, <<"error">> => <<"This prize has already been drawn.">>};
+                                    false ->
+                                        Tickets = maps:get(<<"tickets">>, Camp, []),
+                                        AlreadyWon = [maps:get(<<"winnerMemberId">>, P) || P <- Prizes, coop_format:truthy(maps:get(<<"winnerMemberId">>, P, null))],
+                                        Pool0 = [T || T <- Tickets, not lists:member(maps:get(<<"memberId">>, T), AlreadyWon)],
+                                        Pool = case Pool0 of [] -> Tickets; _ -> Pool0 end,
+                                        case Pool of
+                                            [] ->
+                                                #{<<"ok">> => false, <<"error">> => <<"No raffle tickets in the drum yet.">>};
+                                            _ ->
+                                                WinnerIdx = rand_uniform(length(Pool)),
+                                                WinTicket = lists:nth(WinnerIdx, Pool),
+                                                WinPrize = Prize#{
+                                                    <<"winnerTicketNo">> => maps:get(<<"ticketNo">>, WinTicket),
+                                                    <<"winnerMemberId">> => maps:get(<<"memberId">>, WinTicket),
+                                                    <<"winnerName">> => maps:get(<<"memberName">>, WinTicket),
+                                                    <<"drawnAt">> => coop_format:now_iso()
+                                                },
+                                                Prizes1 = [
+                                                    case I - 1 =:= Index of true -> WinPrize; false -> P end
+                                                    || {I, P} <- lists:enumerate(1, Prizes)
+                                                ],
+                                                AllDrawn = lists:all(fun(P) -> coop_format:truthy(maps:get(<<"winnerTicketNo">>, P, null)) end, Prizes1),
+                                                NewStatus = case AllDrawn of true -> <<"completed">>; false -> maps:get(<<"status">>, Camp) end,
+                                                save_raffle(Camp#{<<"prizes">> => Prizes1, <<"status">> => NewStatus}),
+                                                add_audit(
+                                                    maps:get(<<"name">>, Actor),
+                                                    <<"RAFFLE_DRAW">>,
+                                                    maps:get(<<"ticketNo">>, WinTicket),
+                                                    <<"Drew ", (maps:get(<<"memberName">>, WinTicket))/binary, " for ", (maps:get(<<"tier">>, WinPrize))/binary, ": ", (maps:get(<<"prizeName">>, WinPrize))/binary>>
+                                                ),
+                                                #{<<"ok">> => true, <<"winner">> => WinPrize}
+                                        end
+                                end
+                        end
+                end
+        end
+    end).
+
+%% Cryptographically secure 1..N integer using Erlang crypto:strong_rand_bytes/1
+rand_uniform(N) when N =< 1 -> 1;
+rand_uniform(N) ->
+    <<V:32/unsigned>> = crypto:strong_rand_bytes(4),
+    (V rem N) + 1.
+
+%% --- Public API Summaries & Admin Action ---
+
+-admin(#{title => <<"Cooperative Summary">>}).
+-permission(<<"*">>).
+get_public_summary() ->
+    Members = load_members(),
+    Configs = load_loan_configs(),
+    Products = load_products(),
+    Raffles = load_raffles(),
+    #{
+        <<"cooperative">> => <<"BayaniCoop Multi-Purpose Cooperative">>,
+        <<"activeMembers">> => length([M || M <- Members, is_active(M)]),
+        <<"loanProducts">> => length([C || C <- Configs, maps:get(<<"active">>, C, false) =:= true]),
+        <<"storeProducts">> => length(Products),
+        <<"openRaffles">> => length([R || R <- Raffles, maps:get(<<"status">>, R) =:= <<"open">>]),
+        <<"balanceSheet">> => get_coop_balance_sheet()
+    }.
+
+get_public_loan_configs() ->
+    load_loan_configs().
+
+get_public_store_products() ->
+    load_products().
+
+get_public_raffles() ->
+    [
+        #{
+            <<"id">> => maps:get(<<"id">>, R),
+            <<"title">> => maps:get(<<"title">>, R),
+            <<"drawDate">> => maps:get(<<"drawDate">>, R),
+            <<"status">> => maps:get(<<"status">>, R),
+            <<"ticketCount">> => length(maps:get(<<"tickets">>, R, [])),
+            <<"prizes">> => maps:get(<<"prizes">>, R, [])
+        }
+        || R <- load_raffles()
+    ].

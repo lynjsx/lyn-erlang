@@ -1,0 +1,35 @@
+-module(coop_api_v1).
+
+%% Public JSON API for apps and partners: GET /api/v1/...
+
+-route({get, "/api/v1/health"}).
+health() ->
+    #{<<"ok">> => true, <<"service">> => <<"bayanicoop-api">>}.
+
+-route({get, "/api/v1/summary"}).
+summary() ->
+    coop_store:get_public_summary().
+
+-route({get, "/api/v1/loan-configs"}).
+loan_configs() ->
+    coop_store:get_public_loan_configs().
+
+-route({get, "/api/v1/loan-quote"}).
+loan_quote(Params) when is_map(Params) ->
+    ConfigId = coop_format:to_int(maps:get(<<"configId">>, Params, 0)),
+    Principal = coop_format:to_num(maps:get(<<"principal">>, Params, 0)),
+    TermMonths = coop_format:to_int(maps:get(<<"termMonths">>, Params, 0)),
+    case coop_store:preview_loan_quote(ConfigId, Principal, TermMonths, 0) of
+        undefined -> lyn_rpc_error:not_found(<<"Loan config not found">>);
+        Quote -> Quote
+    end;
+loan_quote(_Req) ->
+    lyn_rpc_error:raise(<<"Missing configId, principal, and termMonths query parameters">>, 400).
+
+-route({get, "/api/v1/store/products"}).
+store_products() ->
+    coop_store:get_public_store_products().
+
+-route({get, "/api/v1/raffles"}).
+raffles() ->
+    coop_store:get_public_raffles().

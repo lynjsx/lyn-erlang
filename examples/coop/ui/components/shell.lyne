@@ -1,0 +1,122 @@
+-module(coop_shell).
+
+%% The portal around every signed-in page: sidebar, top bar with the member's balances, then the page.
+
+-component.
+shell(Props) ->
+    Title = maps:get(<<"title">>, Props, <<"BayaniCoop">>),
+    Subtitle = maps:get(<<"subtitle">>, Props, <<>>),
+    ActivePath = maps:get(<<"activePath">>, Props, <<"/">>),
+    Member = maps:get(<<"member">>, Props, #{}),
+    Badges = maps:get(<<"badges">>, Props, #{}),
+    Children = maps:get(<<"children">>, Props, undefined),
+    lyn_page:title(<<Title/binary, " — BayaniCoop"/utf8>>),
+    IsDir = maps:get(<<"isDirector">>, Member, false) =:= true,
+    IsEmp = maps:get(<<"isEmployee">>, Member, false) =:= true,
+    Staff = IsEmp orelse IsDir,
+    RoleText = case Staff of
+        true -> coop_auth:role_label(Member);
+        false ->
+            case maps:get(<<"status">>, Member, <<>>) of
+                <<"active">> -> <<"Active Member">>;
+                _ -> <<"Pending Approval">>
+            end
+    end,
+    PendingCoMaker = maps:get(<<"pendingCoMaker">>, Badges, 0),
+    PendingOrders = case Staff of true -> maps:get(<<"pendingOrders">>, Badges, 0); false -> 0 end,
+    PendingApprovals = maps:get(<<"pendingApprovals">>, Badges, 0),
+    PendingBoard = maps:get(<<"pendingBoard">>, Badges, 0),
+    <div class="layout">
+        <aside class="sidebar">
+            <div class="brand">
+                <div class="brand-mark">BC</div>
+                <div>
+                    <div class="brand-title">BayaniCoop</div>
+                    <div class="brand-sub">Member & Treasury Portal</div>
+                </div>
+            </div>
+
+            <div>
+                <div class="nav-section-label">Member Services</div>
+                <nav class="nav-list">
+                    <NavLink href="/" active={ActivePath}>Dashboard</NavLink>
+                    <NavLink href="/balances" active={ActivePath}>Balance View</NavLink>
+                    <NavLink href="/savings" active={ActivePath}>Savings & CBU</NavLink>
+                    <NavLink href="/loans" active={ActivePath} count={PendingCoMaker}>Loans & Co-Makers</NavLink>
+                    <NavLink href="/appliances" active={ActivePath}>Appliance Loans</NavLink>
+                    <NavLink href="/store" active={ActivePath} count={PendingOrders}>Online Store</NavLink>
+                    <NavLink href="/raffles" active={ActivePath}>Raffle Draws</NavLink>
+                </nav>
+            </div>
+
+            <div>
+                <div class="nav-section-label">Operations & Governance</div>
+                <nav class="nav-list">
+                    <NavLink href="/approvals" active={ActivePath} count={PendingApprovals}>Approvals Queue</NavLink>
+                    <NavLink href="/employees" active={ActivePath}>Employees & Config</NavLink>
+                    <NavLink href="/board" active={ActivePath} count={PendingBoard}>Board of Directors</NavLink>
+                    <NavLink href="/petty-cash" active={ActivePath}>Petty Cash</NavLink>
+                </nav>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="user-chip">
+                    <div class="user-chip-name">{maps:get(<<"name">>, Member, <<>>)}</div>
+                    <div class="user-chip-role">{maps:get(<<"memberCode">>, Member, <<>>)}</div>
+                    <div class="user-chip-role">{RoleText}</div>
+                </div>
+                <SignOutButton class="btn btn-sm" style="width:100%" />
+            </div>
+        </aside>
+
+        <div class="main-col">
+            <header class="topbar">
+                <div>
+                    <h1>{Title}</h1>
+                    {case Subtitle =/= <<>> of
+                        true -> <div class="topbar-sub">{Subtitle}</div>;
+                        false -> undefined
+                    end}
+                </div>
+                <div class="topbar-actions">
+                    <span class="badge badge-primary">CBU: ₱{coop_format:fmt(maps:get(<<"shareCapital">>, Member, 0))}</span>
+                    <span class="badge badge-success">Savings: ₱{coop_format:fmt(maps:get(<<"regularSavings">>, Member, 0))}</span>
+                    <span class="badge">Pts: {maps:get(<<"rewardPoints">>, Member, 0)}</span>
+                </div>
+            </header>
+            <main class="content">
+                {Children}
+            </main>
+        </div>
+    </div>.
+
+-component.
+nav_link(Props) ->
+    Href = maps:get(<<"href">>, Props, <<"/">>),
+    Active = maps:get(<<"active">>, Props, <<>>),
+    Count = maps:get(<<"count">>, Props, 0),
+    Children = maps:get(<<"children">>, Props, undefined),
+    <a class={case Active =:= Href of true -> <<"nav-link active">>; false -> <<"nav-link">> end} href={Href}>
+        <span>{Children}</span>
+        {case Count > 0 of
+            true -> <span class="nav-pill">{Count}</span>;
+            false -> undefined
+        end}
+    </a>.
+
+-component.
+sign_out_button(Props) ->
+    Class = maps:get(<<"class">>, Props, <<"btn">>),
+    Style = maps:get(<<"style">>, Props, <<>>),
+    Busy = state(false),
+    <button
+        class={Class}
+        style={Style}
+        type="button"
+        disabled={Busy}
+        onClick={fun() ->
+            Busy := true,
+            Next = coop_auth:sign_out(),
+            navigate(Next)
+        end}
+    >Sign Out</button>.

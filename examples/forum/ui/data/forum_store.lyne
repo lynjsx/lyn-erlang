@@ -1,0 +1,3112 @@
+-module(forum_store).
+
+%% ============================================================================
+%% Constants
+%% ============================================================================
+
+posts_per_page() -> 15.
+threads_per_page() -> 20.
+edit_grace_seconds() -> 300.
+rep_daily_cap() -> 200.
+min_post_length() -> 8.
+max_post_length() -> 20000.
+demo_password() -> <<"agora-demo">>.
+
+reactions() ->
+    [<<"👍">>, <<"❤️">>, <<"😄">>, <<"🎉">>, <<"🤔">>, <<"🚀">>, <<"👀">>].
+
+flag_reason_order() ->
+    [<<"spam">>, <<"rude">>, <<"off-topic">>, <<"duplicate">>, <<"other">>].
+
+flag_reasons() ->
+    #{
+        <<"spam">> => <<"Spam or advertising">>,
+        <<"rude">> => <<"Rude, abusive or harassing">>,
+        <<"off-topic">> => <<"Off-topic or in the wrong place">>,
+        <<"duplicate">> => <<"Duplicate of another thread">>,
+        <<"other">> => <<"Something else (explain)">>
+    }.
+
+watched_words() ->
+    [<<"viagra">>, <<"casino">>, <<"crypto giveaway">>, <<"free followers">>, <<"payday loan">>, <<"airdrop">>].
+
+badges_map() ->
+    #{
+        <<"first-post">> => {<<"First Post">>, <<"Wrote a first reply or thread">>, <<"bronze">>, <<"✍️">>},
+        <<"conversationalist">> => {<<"Conversationalist">>, <<"Wrote 25 posts">>, <<"silver">>, <<"💬">>},
+        <<"nice-answer">> => {<<"Nice Answer">>, <<"A post scored 3 or more">>, <<"bronze">>, <<"👍">>},
+        <<"great-answer">> => {<<"Great Answer">>, <<"A post scored 10 or more">>, <<"gold">>, <<"🏆">>},
+        <<"solver">> => {<<"Solver">>, <<"A reply was accepted as the solution">>, <<"silver">>, <<"✅">>},
+        <<"popular">> => {<<"Popular Thread">>, <<"Started a thread with 50 views">>, <<"bronze">>, <<"🔥">>},
+        <<"pollster">> => {<<"Pollster">>, <<"Started a thread with a poll">>, <<"bronze">>, <<"📊">>},
+        <<"appreciated">> => {<<"Appreciated">>, <<"Received 10 reactions">>, <<"bronze">>, <<"❤️">>},
+        <<"regular">> => {<<"Regular">>, <<"Reached trust level 3">>, <<"gold">>, <<"⭐">>},
+        <<"welcome">> => {<<"Welcome">>, <<"Joined Agora">>, <<"bronze">>, <<"👋">>}
+    }.
+
+post_interval(Trust) ->
+    case min(4, max(0, Trust)) of
+        0 -> 30;
+        1 -> 10;
+        2 -> 5;
+        3 -> 2;
+        _ -> 0
+    end.
+
+daily_thread_limit(Trust) ->
+    case min(4, max(0, Trust)) of
+        0 -> 3;
+        1 -> 10;
+        2 -> 30;
+        3 -> 100;
+        _ -> 1000
+    end.
+
+fail(Msg) ->
+    lyn_rpc_error:raise(Msg, 422).
+
+fail(Msg, Status) ->
+    lyn_rpc_error:raise(Msg, Status).
+
+marks(List) ->
+    N = max(1, length(List)),
+    iolist_to_binary(lists:join(<<", ">>, lists:duplicate(N, <<"?">>))).
+
+%% ============================================================================
+%% Auth & Request Context
+%% ============================================================================
+
+current_user() ->
+    case lyn_state:get_req(forum_user_loaded, false) of
+        true ->
+            lyn_state:get_req(forum_user, undefined);
+        false ->
+            lyn_state:put_req(forum_user_loaded, true),
+            Uid = case lyn_auth:user() of
+                #{<<"id">> := Id} when is_integer(Id) -> Id;
+                _ -> forum_format:to_int(lyn_auth:session_get(<<"uid">>, 0), 0)
+            end,
+            User = case Uid > 0 of
+                true ->
+                    case user_by_id(Uid) of
+                        undefined -> undefined;
+                        U ->
+                            touch_user(U),
+                            U
+                    end;
+                false -> undefined
+            end,
+            lyn_state:put_req(forum_user, User),
+            ensure_context_for(User),
+            User
+    end.
+
+ensure_context() ->
+    _ = current_user(),
+    ok.
+
+ensure_context_for(User) ->
+    Summary = case User of
+        undefined -> undefined;
+        U ->
+            #{
+                <<"id">> => maps:get(<<"id">>, U),
+                <<"username">> => maps:get(<<"username">>, U),
+                <<"name">> => maps:get(<<"display_name">>, U),
+                <<"initials">> => forum_format:initials(maps:get(<<"display_name">>, U)),
+                <<"hue">> => maps:get(<<"hue">>, U),
+                <<"role">> => maps:get(<<"role">>, U),
+                <<"trust">> => maps:get(<<"trust_level">>, U),
+                <<"reputation">> => maps:get(<<"reputation">>, U),
+                <<"suspended">> => is_suspended(U)
+            }
+    end,
+    Unread = case User of
+        undefined -> #{<<"notifications">> => 0, <<"messages">> => 0};
+        U2 -> unread_counts(maps:get(<<"id">>, U2))
+    end,
+    lyn_context:provide(<<"viewer">>, Summary),
+    lyn_context:provide(<<"unread">>, Unread),
+    ok.
+
+viewer_summary() ->
+    ensure_context(),
+    lyn_context:use_context(<<"viewer">>, undefined).
+
+require_user() ->
+    case current_user() of
+        undefined -> fail(<<"Sign in to do that.">>, 401);
+        U -> U
+    end.
+
+viewer_key() ->
+    case current_user() of
+        #{<<"id">> := Id} ->
+            <<"u:", (integer_to_binary(Id))/binary>>;
+        undefined ->
+            Req = lyn_page:request(),
+            Ip = case is_tuple(Req) andalso tuple_size(Req) >= 14 andalso is_binary(element(14, Req)) of
+                true -> element(14, Req);
+                false -> <<"127.0.0.1">>
+            end,
+            Ua = case Req of
+                undefined -> <<>>;
+                _ -> forum_format:to_bin(lyn_request:header(Req, <<"user-agent">>, <<>>))
+            end,
+            Hash = hex_bin(crypto:hash(sha256, <<Ip/binary, "|", Ua/binary>>)),
+            <<"a:", (binary:part(Hash, 0, 20))/binary>>
+    end.
+
+hex_bin(Bin) ->
+    <<<<(hc(X bsr 4)), (hc(X band 15))>> || <<X>> <= Bin>>.
+hc(N) when N < 10 -> $0 + N;
+hc(N) -> $a + (N - 10).
+
+sign_in(Login0, Password0, Next0) ->
+    Login = string:trim(forum_format:to_bin(Login0)),
+    Password = forum_format:to_bin(Password0),
+    Now = forum_format:now_ts(),
+    Fails = forum_format:to_int(lyn_auth:session_get(<<"login_fails">>, 0), 0),
+    Since = forum_format:to_int(lyn_auth:session_get(<<"login_first_fail">>, 0), 0),
+    case Fails >= 5 andalso (Now - Since) < 60 of
+        true ->
+            Wait = 60 - (Now - Since),
+            fail(<<"Too many attempts. Wait ", (integer_to_binary(Wait))/binary, " seconds and try again.">>, 429);
+        false -> ok
+    end,
+    case verify_login(Login, Password) of
+        undefined ->
+            Expired = (Now - Since) >= 60,
+            NextFails = case Expired of true -> 1; false -> Fails + 1 end,
+            NextSince = case Expired of true -> Now; false -> Since end,
+            lyn_auth:session_put(<<"login_fails">>, NextFails),
+            lyn_auth:session_put(<<"login_first_fail">>, NextSince),
+            fail(<<"That username or password is not right.">>, 401);
+        U ->
+            Uid = maps:get(<<"id">>, U),
+            lyn_auth:login(#{
+                <<"id">> => Uid,
+                <<"username">> => maps:get(<<"username">>, U),
+                <<"role">> => maps:get(<<"role">>, U)
+            }),
+            lyn_auth:session_put(<<"uid">>, Uid),
+            lyn_state:put_req(forum_user_loaded, true),
+            lyn_state:put_req(forum_user, U),
+            forum_format:safe_next(Next0)
+    end.
+
+sign_up(Username, DisplayName, Email, Password) ->
+    case current_user() of
+        undefined ->
+            Id = create_user(Username, DisplayName, Email, Password, <<"member">>),
+            U = user_by_id(Id),
+            lyn_auth:login(#{
+                <<"id">> => Id,
+                <<"username">> => maps:get(<<"username">>, U),
+                <<"role">> => maps:get(<<"role">>, U)
+            }),
+            lyn_auth:session_put(<<"uid">>, Id),
+            lyn_state:put_req(forum_user_loaded, true),
+            lyn_state:put_req(forum_user, U),
+            <<"/?welcome=1">>;
+        _ ->
+            <<"/">>
+    end.
+
+sign_out() ->
+    lyn_auth:logout(),
+    lyn_state:put_req(forum_user_loaded, true),
+    lyn_state:put_req(forum_user, undefined),
+    <<"/">>.
+
+demo_sign_in(Username0, Next) ->
+    Username = string:lowercase(string:trim(forum_format:to_bin(Username0))),
+    Allowed = [<<"ada">>, <<"mira">>, <<"tomas">>, <<"sam">>, <<"felix">>],
+    case lists:member(Username, Allowed) of
+        false -> fail(<<"Not a demo account.">>, 403);
+        true -> sign_in(Username, demo_password(), Next)
+    end.
+
+%% ============================================================================
+%% Users, Reputation, Trust & Badges
+%% ============================================================================
+
+user_by_id(Id) ->
+    lyn_db:query_one(<<"SELECT * FROM users WHERE id = ?">>, [Id]).
+
+user_by_name(Username) ->
+    lyn_db:query_one(<<"SELECT * FROM users WHERE username = ?">>, [string:trim(forum_format:to_bin(Username))]).
+
+is_staff(undefined) -> false;
+is_staff(#{<<"role">> := <<"admin">>}) -> true;
+is_staff(#{<<"role">> := <<"moderator">>}) -> true;
+is_staff(_) -> false.
+
+is_suspended(#{<<"suspended_until">> := Until}) ->
+    Until > forum_format:now_ts();
+is_suspended(_) -> false.
+
+public_user(U) ->
+    Name = maps:get(<<"display_name">>, U),
+    #{
+        <<"id">> => maps:get(<<"id">>, U),
+        <<"username">> => maps:get(<<"username">>, U),
+        <<"name">> => Name,
+        <<"initials">> => forum_format:initials(Name),
+        <<"role">> => maps:get(<<"role">>, U),
+        <<"reputation">> => maps:get(<<"reputation">>, U),
+        <<"trust">> => maps:get(<<"trust_level">>, U),
+        <<"hue">> => maps:get(<<"hue">>, U),
+        <<"bio">> => maps:get(<<"bio">>, U),
+        <<"location">> => maps:get(<<"location">>, U),
+        <<"postCount">> => maps:get(<<"post_count">>, U),
+        <<"threadCount">> => maps:get(<<"thread_count">>, U),
+        <<"solutionCount">> => maps:get(<<"solution_count">>, U),
+        <<"createdAt">> => maps:get(<<"created_at">>, U),
+        <<"lastSeenAt">> => maps:get(<<"last_seen_at">>, U),
+        <<"suspendedUntil">> => maps:get(<<"suspended_until">>, U)
+    }.
+
+user_ref(Username, Name, Hue) ->
+    #{
+        <<"username">> => Username,
+        <<"name">> => Name,
+        <<"initials">> => forum_format:initials(Name),
+        <<"hue">> => Hue
+    }.
+
+valid_username(Username) ->
+    re:run(Username, <<"^[A-Za-z][A-Za-z0-9_]{2,19}$">>) =/= nomatch.
+
+create_user(Username0, DisplayName0, Email0, Password0, Role) ->
+    Username = string:trim(forum_format:to_bin(Username0)),
+    DisplayName1 = string:trim(forum_format:to_bin(DisplayName0)),
+    DisplayName = case DisplayName1 of <<>> -> Username; D -> D end,
+    Email = string:trim(forum_format:to_bin(Email0)),
+    Password = forum_format:to_bin(Password0),
+    case valid_username(Username) of
+        false -> fail(<<"Usernames are 3 to 20 letters, digits or _, starting with a letter.">>);
+        true -> ok
+    end,
+    Reserved = [<<"admin">>, <<"system">>, <<"agora">>, <<"moderator">>, <<"everyone">>, <<"here">>],
+    case lists:member(string:lowercase(Username), Reserved) of
+        true -> fail(<<"That username is reserved.">>);
+        false -> ok
+    end,
+    case re:run(Email, <<"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$">>) of
+        nomatch -> fail(<<"Enter a valid email address.">>);
+        _ -> ok
+    end,
+    case byte_size(Password) < 8 of
+        true -> fail(<<"Passwords need at least 8 characters.">>);
+        false -> ok
+    end,
+    case string:length(DisplayName) > 40 of
+        true -> fail(<<"Display names are at most 40 characters.">>);
+        false -> ok
+    end,
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM users WHERE username = ?">>, [Username]) of
+        undefined -> ok;
+        _ -> fail(<<"That username is taken.">>)
+    end,
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM users WHERE email = ?">>, [Email]) of
+        undefined -> ok;
+        _ -> fail(<<"An account with that email already exists.">>)
+    end,
+    At = forum_format:now_ts(),
+    Hue = erlang:crc32(Username) rem 360,
+    Trust = case Role of <<"member">> -> 0; _ -> 4 end,
+    Hash = lyn_auth:hash_password(Password),
+    Id = lyn_db:insert_get_id(
+        <<"INSERT INTO users (username, display_name, email, password_hash, role, hue, created_at, last_seen_at, trust_level) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)">>,
+        [Username, DisplayName, Email, Hash, Role, Hue, At, At, Trust]
+    ),
+    lyn_db:execute(<<"INSERT INTO user_badges (user_id, badge, awarded_at) VALUES (?, 'welcome', ?)">>, [Id, At]),
+    Id.
+
+verify_login(Login, Password) ->
+    case lyn_db:query_one(<<"SELECT * FROM users WHERE username = ? OR email = ?">>, [Login, Login]) of
+        undefined -> undefined;
+        U ->
+            case lyn_auth:verify_password(Password, maps:get(<<"password_hash">>, U)) of
+                true -> U;
+                false -> undefined
+            end
+    end.
+
+touch_user(#{<<"id">> := Id, <<"last_seen_at">> := Last}) ->
+    Now = forum_format:now_ts(),
+    case Now - Last > 60 of
+        true -> lyn_db:execute(<<"UPDATE users SET last_seen_at = ? WHERE id = ?">>, [Now, Id]);
+        false -> ok
+    end.
+
+add_reputation(UserId, Delta0, Reason, PostId, ActorId) ->
+    At = forum_format:now_ts(),
+    Delta = case Delta0 > 0 andalso binary:match(Reason, <<"upvote">>) =:= {0, 6} of
+        true ->
+            DayStart = At - (At rem 86400),
+            #{<<"s">> := Today} = lyn_db:query_one(
+                <<"SELECT COALESCE(SUM(delta), 0) AS s FROM reputation_events WHERE user_id = ? AND reason LIKE 'upvote%' AND created_at >= ?">>,
+                [UserId, DayStart]
+            ),
+            max(0, min(Delta0, rep_daily_cap() - Today));
+        false ->
+            Delta0
+    end,
+    lyn_db:execute(
+        <<"INSERT INTO reputation_events (user_id, delta, reason, post_id, actor_id, created_at) VALUES (?, ?, ?, ?, ?, ?)">>,
+        [UserId, Delta, Reason, PostId, ActorId, At]
+    ),
+    case Delta =/= 0 of
+        true -> lyn_db:execute(<<"UPDATE users SET reputation = MAX(1, reputation + ?) WHERE id = ?">>, [Delta, UserId]);
+        false -> ok
+    end.
+
+refresh_trust(UserId) ->
+    case user_by_id(UserId) of
+        undefined -> 0;
+        U ->
+            Posts = maps:get(<<"post_count">>, U),
+            Rep = maps:get(<<"reputation">>, U),
+            OldTrust = maps:get(<<"trust_level">>, U),
+            Staff = is_staff(U),
+            Level = if
+                Staff -> 4;
+                Posts >= 50, Rep >= 250 -> 3;
+                Posts >= 15, Rep >= 50 -> 2;
+                Posts >= 3 -> 1;
+                true -> 0
+            end,
+            case Level =/= OldTrust of
+                true ->
+                    lyn_db:execute(<<"UPDATE users SET trust_level = ? WHERE id = ?">>, [Level, UserId]),
+                    case Level > OldTrust of
+                        true ->
+                            notify(UserId, <<"trust">>, undefined, undefined, undefined,
+                                <<"You reached trust level ", (integer_to_binary(Level))/binary, ". New abilities are unlocked.">>);
+                        false -> ok
+                    end;
+                false -> ok
+            end,
+            Level
+    end.
+
+award_badges(UserId) ->
+    HasRows = lyn_db:query(<<"SELECT badge FROM user_badges WHERE user_id = ?">>, [UserId]),
+    Has = [maps:get(<<"badge">>, R) || R <- HasRows],
+    case user_by_id(UserId) of
+        undefined -> [];
+        U ->
+            Posts = maps:get(<<"post_count">>, U),
+            Sols = maps:get(<<"solution_count">>, U),
+            Trust = maps:get(<<"trust_level">>, U),
+            Staff = is_staff(U),
+            Checks = [
+                {<<"first-post">>, fun() -> Posts >= 1 end},
+                {<<"conversationalist">>, fun() -> Posts >= 25 end},
+                {<<"nice-answer">>, fun() -> lyn_db:query_one(<<"SELECT 1 AS ok FROM posts WHERE user_id = ? AND score >= 3 AND deleted_at IS NULL LIMIT 1">>, [UserId]) =/= undefined end},
+                {<<"great-answer">>, fun() -> lyn_db:query_one(<<"SELECT 1 AS ok FROM posts WHERE user_id = ? AND score >= 10 AND deleted_at IS NULL LIMIT 1">>, [UserId]) =/= undefined end},
+                {<<"solver">>, fun() -> Sols >= 1 end},
+                {<<"popular">>, fun() -> lyn_db:query_one(<<"SELECT 1 AS ok FROM threads WHERE user_id = ? AND view_count >= 50 AND deleted_at IS NULL LIMIT 1">>, [UserId]) =/= undefined end},
+                {<<"pollster">>, fun() -> lyn_db:query_one(<<"SELECT 1 AS ok FROM polls p JOIN threads t ON t.id = p.thread_id WHERE t.user_id = ? LIMIT 1">>, [UserId]) =/= undefined end},
+                {<<"appreciated">>, fun() ->
+                    #{<<"n">> := N} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM reactions r JOIN posts p ON p.id = r.post_id WHERE p.user_id = ? AND r.user_id != ?">>, [UserId, UserId]),
+                    N >= 10
+                end},
+                {<<"regular">>, fun() -> Trust >= 3 andalso (not Staff) end}
+            ],
+            Now = forum_format:now_ts(),
+            lists:filtermap(
+                fun({Badge, Fn}) ->
+                    case (not lists:member(Badge, Has)) andalso Fn() of
+                        true ->
+                            lyn_db:execute(<<"INSERT OR IGNORE INTO user_badges (user_id, badge, awarded_at) VALUES (?, ?, ?)">>, [UserId, Badge, Now]),
+                            notify(UserId, <<"badge">>, undefined, undefined, undefined, Badge),
+                            {true, Badge};
+                        false -> false
+                    end
+                end,
+                Checks
+            )
+    end.
+
+settle_user(UserId) ->
+    refresh_trust(UserId),
+    award_badges(UserId),
+    ok.
+
+user_badges(UserId) ->
+    BMap = badges_map(),
+    Rows = lyn_db:query(<<"SELECT * FROM user_badges WHERE user_id = ? ORDER BY awarded_at DESC">>, [UserId]),
+    lists:map(
+        fun(R) ->
+            Code = maps:get(<<"badge">>, R),
+            {Name, Desc, Tier, Icon} = maps:get(Code, BMap, {Code, <<>>, <<"bronze">>, <<"🏅">>}),
+            #{
+                <<"badge">> => Code,
+                <<"name">> => Name,
+                <<"description">> => Desc,
+                <<"tier">> => Tier,
+                <<"icon">> => Icon,
+                <<"awardedAt">> => maps:get(<<"awarded_at">>, R)
+            }
+        end,
+        Rows
+    ).
+
+reputation_series(UserId, Days) ->
+    Now = forum_format:now_ts(),
+    Start = Now - Days * 86400,
+    #{<<"s">> := Before} = lyn_db:query_one(<<"SELECT COALESCE(SUM(delta), 0) AS s FROM reputation_events WHERE user_id = ? AND created_at < ?">>, [UserId, Start]),
+    DayRows = lyn_db:query(<<"SELECT (created_at - ?) / 86400 AS d, SUM(delta) AS s FROM reputation_events WHERE user_id = ? AND created_at >= ? GROUP BY d">>, [Start, UserId, Start]),
+    ByDay = maps:from_list([{maps:get(<<"d">>, R), maps:get(<<"s">>, R)} || R <- DayRows]),
+    {SeriesRev, _} = lists:foldl(
+        fun(D, {Acc, Total}) ->
+            Next = Total + maps:get(D, ByDay, 0),
+            {[max(1, Next) | Acc], Next}
+        end,
+        {[], 1 + Before},
+        lists:seq(0, Days - 1)
+    ),
+    lists:reverse(SeriesRev).
+
+reputation_history(UserId, Limit) ->
+    Rows = lyn_db:query(
+        <<"SELECT e.*, p.thread_id, t.title FROM reputation_events e "
+          "LEFT JOIN posts p ON p.id = e.post_id LEFT JOIN threads t ON t.id = p.thread_id "
+          "WHERE e.user_id = ? ORDER BY e.created_at DESC, e.id DESC LIMIT ?">>,
+        [UserId, Limit]
+    ),
+    [#{
+        <<"reason">> => maps:get(<<"reason">>, R),
+        <<"delta">> => maps:get(<<"delta">>, R),
+        <<"createdAt">> => maps:get(<<"created_at">>, R),
+        <<"postId">> => maps:get(<<"post_id">>, R),
+        <<"threadId">> => maps:get(<<"thread_id">>, R),
+        <<"title">> => maps:get(<<"title">>, R)
+    } || R <- Rows].
+
+leaderboard(Period, Limit) ->
+    Rows = case Period of
+        <<"all">> ->
+            lyn_db:query(<<"SELECT *, reputation AS gained FROM users ORDER BY reputation DESC, id LIMIT ?">>, [Limit]);
+        _ ->
+            Days = case Period of <<"month">> -> 30; _ -> 7 end,
+            Since = forum_format:now_ts() - Days * 86400,
+            lyn_db:query(
+                <<"SELECT u.*, SUM(e.delta) AS gained FROM reputation_events e JOIN users u ON u.id = e.user_id "
+                  "WHERE e.created_at >= ? GROUP BY u.id HAVING gained > 0 ORDER BY gained DESC, u.id LIMIT ?">>,
+                [Since, Limit]
+            )
+    end,
+    [maps:put(<<"gained">>, maps:get(<<"gained">>, U), public_user(U)) || U <- Rows].
+
+online_users() ->
+    Rows = lyn_db:query(<<"SELECT * FROM users WHERE last_seen_at >= ? ORDER BY last_seen_at DESC LIMIT 30">>, [forum_format:now_ts() - 900]),
+    [public_user(U) || U <- Rows].
+
+suggest_users(Prefix0, Limit) ->
+    Prefix = re:replace(forum_format:to_bin(Prefix0), <<"[^A-Za-z0-9_]">>, <<>>, [global, {return, binary}]),
+    Pat = <<Prefix/binary, "%">>,
+    Rows = lyn_db:query(
+        <<"SELECT * FROM users WHERE username LIKE ? OR display_name LIKE ? ORDER BY post_count DESC LIMIT ?">>,
+        [Pat, Pat, Limit]
+    ),
+    [user_ref(maps:get(<<"username">>, U), maps:get(<<"display_name">>, U), maps:get(<<"hue">>, U)) || U <- Rows].
+
+update_profile(UserId, DisplayName0, Bio0, Location0, Hue0, NotifyMentions0, NotifyReactions0) ->
+    DisplayName = string:trim(forum_format:to_bin(DisplayName0)),
+    Bio = string:trim(forum_format:to_bin(Bio0)),
+    Location = string:slice(string:trim(forum_format:to_bin(Location0)), 0, 60),
+    Hue = ((forum_format:to_int(Hue0, 200) rem 360) + 360) rem 360,
+    NM = case forum_format:to_bool(NotifyMentions0) of true -> 1; false -> 0 end,
+    NR = case forum_format:to_bool(NotifyReactions0) of true -> 1; false -> 0 end,
+    case DisplayName =:= <<>> orelse string:length(DisplayName) > 40 of
+        true -> fail(<<"Display names are 1 to 40 characters.">>);
+        false -> ok
+    end,
+    case string:length(Bio) > 600 of
+        true -> fail(<<"Bios are at most 600 characters.">>);
+        false -> ok
+    end,
+    lyn_db:execute(
+        <<"UPDATE users SET display_name = ?, bio = ?, location = ?, hue = ?, notify_mentions = ?, notify_reactions = ? WHERE id = ?">>,
+        [DisplayName, Bio, Location, Hue, NM, NR, UserId]
+    ),
+    public_user(user_by_id(UserId)).
+
+change_password(UserId, Current0, New0) ->
+    Current = forum_format:to_bin(Current0),
+    New = forum_format:to_bin(New0),
+    U = user_by_id(UserId),
+    case U =:= undefined orelse (not lyn_auth:verify_password(Current, maps:get(<<"password_hash">>, U))) of
+        true -> fail(<<"Your current password is not right.">>);
+        false -> ok
+    end,
+    case byte_size(New) < 8 of
+        true -> fail(<<"Passwords need at least 8 characters.">>);
+        false -> ok
+    end,
+    lyn_db:execute(<<"UPDATE users SET password_hash = ? WHERE id = ?">>, [lyn_auth:hash_password(New), UserId]),
+    ok.
+
+%% ============================================================================
+%% Categories
+%% ============================================================================
+
+can_see_category(Viewer, #{<<"staff_only">> := 1}) -> is_staff(Viewer);
+can_see_category(Viewer, #{<<"staffOnly">> := true}) -> is_staff(Viewer);
+can_see_category(_, _) -> true.
+
+visible_category_ids(Viewer) ->
+    Rows = case is_staff(Viewer) of
+        true -> lyn_db:query(<<"SELECT id FROM categories">>);
+        false -> lyn_db:query(<<"SELECT id FROM categories WHERE staff_only = 0">>)
+    end,
+    case [maps:get(<<"id">>, R) || R <- Rows] of
+        [] -> [0];
+        Ids -> Ids
+    end.
+
+category_view(C) ->
+    #{
+        <<"id">> => maps:get(<<"id">>, C),
+        <<"parentId">> => maps:get(<<"parent_id">>, C),
+        <<"slug">> => maps:get(<<"slug">>, C),
+        <<"name">> => maps:get(<<"name">>, C),
+        <<"description">> => maps:get(<<"description">>, C),
+        <<"color">> => maps:get(<<"color">>, C),
+        <<"minTrust">> => maps:get(<<"min_trust_to_post">>, C),
+        <<"staffOnly">> => maps:get(<<"staff_only">>, C) =:= 1,
+        <<"qa">> => maps:get(<<"qa">>, C) =:= 1,
+        <<"threadCount">> => maps:get(<<"thread_count">>, C),
+        <<"postCount">> => maps:get(<<"post_count">>, C)
+    }.
+
+category_tree(Viewer) ->
+    AllRows = [C || C <- lyn_db:query(<<"SELECT * FROM categories ORDER BY position, name">>), can_see_category(Viewer, C)],
+    LatestRows = lyn_db:query(
+        <<"SELECT t.id, t.slug, t.title, t.category_id, t.last_post_at, u.username, u.display_name, u.hue "
+          "FROM threads t JOIN users u ON u.id = t.last_post_user_id "
+          "WHERE t.deleted_at IS NULL AND t.id IN ("
+          "SELECT (SELECT id FROM threads WHERE category_id = c.id AND deleted_at IS NULL ORDER BY last_post_at DESC LIMIT 1) FROM categories c)">>
+    ),
+    LatestMap = lists:foldl(
+        fun(R, Acc) ->
+            Acc#{maps:get(<<"category_id">>, R) => #{
+                <<"id">> => maps:get(<<"id">>, R),
+                <<"slug">> => maps:get(<<"slug">>, R),
+                <<"title">> => maps:get(<<"title">>, R),
+                <<"at">> => maps:get(<<"last_post_at">>, R),
+                <<"user">> => user_ref(maps:get(<<"username">>, R), maps:get(<<"display_name">>, R), maps:get(<<"hue">>, R))
+            }}
+        end,
+        #{},
+        LatestRows
+    ),
+    Views = [
+        begin
+            V = category_view(C),
+            V#{<<"latest">> => maps:get(maps:get(<<"id">>, V), LatestMap, undefined), <<"children">> => []}
+        end
+        || C <- AllRows
+    ],
+    ChildrenByParent = lists:foldl(
+        fun(V, Acc) ->
+            case maps:get(<<"parentId">>, V) of
+                undefined -> Acc;
+                Pid -> Acc#{Pid => maps:get(Pid, Acc, []) ++ [V]}
+            end
+        end,
+        #{},
+        Views
+    ),
+    [
+        begin
+            Kids = maps:get(maps:get(<<"id">>, P), ChildrenByParent, []),
+            Tc = maps:get(<<"threadCount">>, P) + lists:sum([maps:get(<<"threadCount">>, Ch) || Ch <- Kids]),
+            Pc = maps:get(<<"postCount">>, P) + lists:sum([maps:get(<<"postCount">>, Ch) || Ch <- Kids]),
+            Latest = lists:foldl(
+                fun(Ch, Best) ->
+                    case {maps:get(<<"latest">>, Ch), Best} of
+                        {undefined, _} -> Best;
+                        {CL, undefined} -> CL;
+                        {CL, BL} ->
+                            case maps:get(<<"at">>, CL) > maps:get(<<"at">>, BL) of
+                                true -> CL;
+                                false -> BL
+                            end
+                    end
+                end,
+                maps:get(<<"latest">>, P),
+                Kids
+            ),
+            P#{<<"children">> => Kids, <<"threadCount">> => Tc, <<"postCount">> => Pc, <<"latest">> => Latest}
+        end
+        || P <- Views, maps:get(<<"parentId">>, P) =:= undefined
+    ].
+
+category_by_slug(Slug) ->
+    case lyn_db:query_one(<<"SELECT * FROM categories WHERE slug = ?">>, [forum_format:to_bin(Slug)]) of
+        undefined -> undefined;
+        C -> category_view(C)
+    end.
+
+category_parent(ParentId) when is_integer(ParentId) ->
+    lyn_db:query_one(<<"SELECT name, slug, color FROM categories WHERE id = ?">>, [ParentId]);
+category_parent(_) -> undefined.
+
+postable_categories(User) ->
+    Trust = maps:get(<<"trust_level">>, User),
+    Tree = category_tree(User),
+    lists:flatmap(
+        fun(P) ->
+            PName = maps:get(<<"name">>, P),
+            PEntry = #{
+                <<"id">> => maps:get(<<"id">>, P),
+                <<"label">> => PName,
+                <<"allowed">> => Trust >= maps:get(<<"minTrust">>, P),
+                <<"minTrust">> => maps:get(<<"minTrust">>, P),
+                <<"qa">> => maps:get(<<"qa">>, P),
+                <<"color">> => maps:get(<<"color">>, P)
+            },
+            Kids = [
+                #{
+                    <<"id">> => maps:get(<<"id">>, Ch),
+                    <<"label">> => <<PName/binary, " › ", (maps:get(<<"name">>, Ch))/binary>>,
+                    <<"allowed">> => Trust >= maps:get(<<"minTrust">>, Ch),
+                    <<"minTrust">> => maps:get(<<"minTrust">>, Ch),
+                    <<"qa">> => maps:get(<<"qa">>, Ch),
+                    <<"color">> => maps:get(<<"color">>, Ch)
+                }
+                || Ch <- maps:get(<<"children">>, P)
+            ],
+            [PEntry | Kids]
+        end,
+        Tree
+    ).
+
+%% ============================================================================
+%% Threads & Feed
+%% ============================================================================
+
+resolve_thread_id(SlugOrId) ->
+    Bin = string:trim(forum_format:to_bin(SlugOrId)),
+    case re:run(Bin, <<"^[0-9]+$">>) of
+        {match, _} ->
+            Id = binary_to_integer(Bin),
+            case lyn_db:query_one(<<"SELECT id FROM threads WHERE id = ?">>, [Id]) of
+                #{<<"id">> := Found} -> Found;
+                undefined -> undefined
+            end;
+        nomatch ->
+            case lyn_db:query_one(<<"SELECT id FROM threads WHERE slug = ?">>, [Bin]) of
+                #{<<"id">> := Found} -> Found;
+                undefined -> undefined
+            end
+    end.
+
+thread_feed(Viewer, Opts) ->
+    Sort = maps:get(<<"sort">>, Opts, <<"hot">>),
+    Page = max(1, forum_format:to_int(maps:get(<<"page">>, Opts, 1), 1)),
+    PerPage = max(1, min(100, forum_format:to_int(maps:get(<<"perPage">>, Opts, threads_per_page()), threads_per_page()))),
+    Visible = visible_category_ids(Viewer),
+    W0 = [<<"t.deleted_at IS NULL">>, <<"t.category_id IN (", (marks(Visible))/binary, ")">>],
+    P0 = Visible,
+    {W1, P1} = case is_staff(Viewer) of
+        true -> {W0, P0};
+        false ->
+            Uid = case Viewer of undefined -> 0; #{<<"id">> := I} -> I end,
+            {W0 ++ [<<"(t.first_post_id NOT IN (SELECT id FROM posts WHERE hidden_reason IS NOT NULL) OR t.user_id = ?)">>], P0 ++ [Uid]}
+    end,
+    {W2, P2} = case maps:get(<<"categoryIds">>, Opts, []) of
+        [] -> {W1, P1};
+        CatIds -> {W1 ++ [<<"t.category_id IN (", (marks(CatIds))/binary, ")">>], P1 ++ CatIds}
+    end,
+    {W3, P3} = case maps:get(<<"tag">>, Opts, <<>>) of
+        <<>> -> {W2, P2};
+        Tag -> {W2 ++ [<<"t.id IN (SELECT tt.thread_id FROM thread_tags tt JOIN tags g ON g.id = tt.tag_id WHERE g.name = ?)">>], P2 ++ [Tag]}
+    end,
+    {W4, P4} = case maps:get(<<"authorId">>, Opts, 0) of
+        AId when is_integer(AId), AId > 0 -> {W3 ++ [<<"t.user_id = ?">>], P3 ++ [AId]};
+        _ -> {W3, P3}
+    end,
+    Filter = maps:get(<<"filter">>, Opts, <<>>),
+    {W5, P5} = case Filter of
+        <<"unanswered">> -> {W4 ++ [<<"t.reply_count = 0 AND t.locked = 0">>], P4};
+        <<"solved">> -> {W4 ++ [<<"t.solved_post_id IS NOT NULL">>], P4};
+        <<"unsolved">> -> {W4 ++ [<<"t.solved_post_id IS NULL AND t.category_id IN (SELECT id FROM categories WHERE qa = 1)">>], P4};
+        <<"following">> when Viewer =/= undefined ->
+            {W4 ++ [<<"t.id IN (SELECT thread_id FROM subscriptions WHERE user_id = ? AND level IN ('watching', 'tracking'))">>], P4 ++ [maps:get(<<"id">>, Viewer)]};
+        <<"unread">> when Viewer =/= undefined ->
+            {W4 ++ [<<"t.id IN (SELECT r.thread_id FROM thread_reads r WHERE r.user_id = ? AND r.last_number < t.reply_count + 1)">>], P4 ++ [maps:get(<<"id">>, Viewer)]};
+        _ -> {W4, P4}
+    end,
+    PinFirst = case maps:get(<<"pinFirst">>, Opts, true) of true -> <<"t.pinned DESC, ">>; false -> <<>> end,
+    Order = case Sort of
+        <<"new">> -> <<"t.created_at DESC">>;
+        <<"active">> -> <<"t.last_post_at DESC">>;
+        <<"top">> -> <<"t.score DESC, t.reply_count DESC">>;
+        <<"views">> -> <<"t.view_count DESC">>;
+        _ -> <<"t.hot DESC">>
+    end,
+    WhereSql = iolist_to_binary(lists:join(<<" AND ">>, W5)),
+    #{<<"n">> := Total} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM threads t WHERE ", WhereSql/binary>>, P5),
+    Offset = (Page - 1) * PerPage,
+    Rows = lyn_db:query(
+        <<"SELECT t.*, a.username AS a_username, a.display_name AS a_name, a.hue AS a_hue, "
+          "l.username AS l_username, l.display_name AS l_name, l.hue AS l_hue, "
+          "c.name AS c_name, c.slug AS c_slug, c.color AS c_color, c.qa AS c_qa, "
+          "(SELECT body FROM posts WHERE id = t.first_post_id) AS first_body, "
+          "(SELECT 1 FROM polls WHERE thread_id = t.id) AS has_poll "
+          "FROM threads t JOIN users a ON a.id = t.user_id JOIN users l ON l.id = t.last_post_user_id JOIN categories c ON c.id = t.category_id "
+          "WHERE ", WhereSql/binary, " ORDER BY ", PinFirst/binary, Order/binary, ", t.id DESC LIMIT ? OFFSET ?">>,
+        P5 ++ [PerPage, Offset]
+    ),
+    Pages = max(1, (Total + PerPage - 1) div PerPage),
+    #{<<"threads">> => decorate_threads(Rows, Viewer), <<"total">> => Total, <<"pages">> => Pages}.
+
+decorate_threads([], _Viewer) -> [];
+decorate_threads(List, Viewer) ->
+    Ids = [maps:get(<<"id">>, T) || T <- List],
+    In = marks(Ids),
+    TagRows = lyn_db:query(<<"SELECT tt.thread_id, g.name FROM thread_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.thread_id IN (", In/binary, ") ORDER BY g.name">>, Ids),
+    TagMap = lists:foldl(
+        fun(#{<<"thread_id">> := Tid, <<"name">> := Name}, Acc) ->
+            Acc#{Tid => maps:get(Tid, Acc, []) ++ [Name]}
+        end,
+        #{},
+        TagRows
+    ),
+    PartRows = lyn_db:query(
+        <<"SELECT p.thread_id, u.username, u.display_name, u.hue, COUNT(*) AS n FROM posts p JOIN users u ON u.id = p.user_id "
+          "WHERE p.thread_id IN (", In/binary, ") AND p.deleted_at IS NULL GROUP BY p.thread_id, u.id ORDER BY n DESC">>,
+        Ids
+    ),
+    PartMap = lists:foldl(
+        fun(#{<<"thread_id">> := Tid, <<"username">> := Un, <<"display_name">> := Dn, <<"hue">> := H}, Acc) ->
+            Cur = maps:get(Tid, Acc, []),
+            case length(Cur) < 5 of
+                true -> Acc#{Tid => Cur ++ [user_ref(Un, Dn, H)]};
+                false -> Acc
+            end
+        end,
+        #{},
+        PartRows
+    ),
+    ReadMap = case Viewer of
+        undefined -> #{};
+        #{<<"id">> := Uid} ->
+            RRows = lyn_db:query(<<"SELECT thread_id, last_number FROM thread_reads WHERE user_id = ? AND thread_id IN (", In/binary, ")">>, [Uid | Ids]),
+            maps:from_list([{maps:get(<<"thread_id">>, R), maps:get(<<"last_number">>, R)} || R <- RRows])
+    end,
+    lists:map(
+        fun(T) ->
+            Id = maps:get(<<"id">>, T),
+            Replies = maps:get(<<"reply_count">>, T),
+            PostsTotal = Replies + 1,
+            Unread = case Viewer =:= undefined orelse (not maps:is_key(Id, ReadMap)) of
+                true -> undefined;
+                false -> max(0, PostsTotal - maps:get(Id, ReadMap))
+            end,
+            #{
+                <<"id">> => Id,
+                <<"slug">> => maps:get(<<"slug">>, T),
+                <<"title">> => maps:get(<<"title">>, T),
+                <<"excerpt">> => forum_markdown:excerpt(maps:get(<<"first_body">>, T, <<>>), 160),
+                <<"createdAt">> => maps:get(<<"created_at">>, T),
+                <<"lastPostAt">> => maps:get(<<"last_post_at">>, T),
+                <<"replies">> => Replies,
+                <<"views">> => maps:get(<<"view_count">>, T),
+                <<"score">> => maps:get(<<"score">>, T),
+                <<"pinned">> => maps:get(<<"pinned">>, T) =:= 1,
+                <<"locked">> => maps:get(<<"locked">>, T) =:= 1,
+                <<"solved">> => maps:get(<<"solved_post_id">>, T) =/= undefined,
+                <<"hasPoll">> => maps:get(<<"has_poll">>, T) =/= undefined,
+                <<"qa">> => maps:get(<<"c_qa">>, T) =:= 1,
+                <<"author">> => user_ref(maps:get(<<"a_username">>, T), maps:get(<<"a_name">>, T), maps:get(<<"a_hue">>, T)),
+                <<"lastPoster">> => user_ref(maps:get(<<"l_username">>, T), maps:get(<<"l_name">>, T), maps:get(<<"l_hue">>, T)),
+                <<"category">> => #{
+                    <<"id">> => maps:get(<<"category_id">>, T),
+                    <<"name">> => maps:get(<<"c_name">>, T),
+                    <<"slug">> => maps:get(<<"c_slug">>, T),
+                    <<"color">> => maps:get(<<"c_color">>, T)
+                },
+                <<"tags">> => maps:get(Id, TagMap, []),
+                <<"participants">> => maps:get(Id, PartMap, []),
+                <<"unread">> => Unread,
+                <<"lastRead">> => maps:get(Id, ReadMap, 0)
+            }
+        end,
+        List
+    ).
+
+thread_row(Id) ->
+    lyn_db:query_one(<<"SELECT * FROM threads WHERE id = ?">>, [Id]).
+
+thread_view(Id, Viewer) ->
+    Row = lyn_db:query_one(
+        <<"SELECT t.*, c.name AS c_name, c.slug AS c_slug, c.color AS c_color, c.qa AS c_qa, c.staff_only, c.parent_id AS c_parent, "
+          "(SELECT name FROM categories WHERE id = c.parent_id) AS c_parent_name, "
+          "(SELECT slug FROM categories WHERE id = c.parent_id) AS c_parent_slug, "
+          "u.username, u.display_name, u.hue "
+          "FROM threads t JOIN categories c ON c.id = t.category_id JOIN users u ON u.id = t.user_id WHERE t.id = ?">>,
+        [Id]
+    ),
+    Staff = is_staff(Viewer),
+    case Row of
+        undefined -> undefined;
+        #{<<"deleted_at">> := Del} when Del =/= undefined, not Staff -> undefined;
+        #{<<"staff_only">> := 1} when not Staff -> undefined;
+        T ->
+            Sub = case Viewer of
+                undefined -> <<"normal">>;
+                #{<<"id">> := Uid} ->
+                    case lyn_db:query_one(<<"SELECT level FROM subscriptions WHERE user_id = ? AND thread_id = ?">>, [Uid, Id]) of
+                        #{<<"level">> := L} -> L;
+                        undefined -> <<"normal">>
+                    end
+            end,
+            LastRead = case Viewer of
+                undefined -> 0;
+                #{<<"id">> := Uid2} ->
+                    case lyn_db:query_one(<<"SELECT last_number FROM thread_reads WHERE user_id = ? AND thread_id = ?">>, [Uid2, Id]) of
+                        #{<<"last_number">> := Ln} -> Ln;
+                        undefined -> 0
+                    end
+            end,
+            PollId = case lyn_db:query_one(<<"SELECT id FROM polls WHERE thread_id = ?">>, [Id]) of
+                #{<<"id">> := Pid} -> Pid;
+                undefined -> undefined
+            end,
+            #{<<"m">> := PostCount} = lyn_db:query_one(<<"SELECT COALESCE(MAX(number), 1) AS m FROM posts WHERE thread_id = ?">>, [Id]),
+            TagRows = lyn_db:query(<<"SELECT g.name FROM thread_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.thread_id = ? ORDER BY g.name">>, [Id]),
+            ParentCat = case maps:get(<<"c_parent">>, T) of
+                undefined -> undefined;
+                _ -> #{<<"name">> => maps:get(<<"c_parent_name">>, T), <<"slug">> => maps:get(<<"c_parent_slug">>, T)}
+            end,
+            Pages = max(1, (PostCount + posts_per_page() - 1) div posts_per_page()),
+            #{
+                <<"id">> => Id,
+                <<"slug">> => maps:get(<<"slug">>, T),
+                <<"title">> => maps:get(<<"title">>, T),
+                <<"createdAt">> => maps:get(<<"created_at">>, T),
+                <<"lastPostAt">> => maps:get(<<"last_post_at">>, T),
+                <<"replies">> => maps:get(<<"reply_count">>, T),
+                <<"views">> => maps:get(<<"view_count">>, T),
+                <<"score">> => maps:get(<<"score">>, T),
+                <<"pinned">> => maps:get(<<"pinned">>, T) =:= 1,
+                <<"locked">> => maps:get(<<"locked">>, T) =:= 1,
+                <<"deleted">> => maps:get(<<"deleted_at">>, T) =/= undefined,
+                <<"solvedPostId">> => maps:get(<<"solved_post_id">>, T),
+                <<"firstPostId">> => maps:get(<<"first_post_id">>, T),
+                <<"maxNumber">> => PostCount,
+                <<"pages">> => Pages,
+                <<"qa">> => maps:get(<<"c_qa">>, T) =:= 1,
+                <<"author">> => user_ref(maps:get(<<"username">>, T), maps:get(<<"display_name">>, T), maps:get(<<"hue">>, T)),
+                <<"authorId">> => maps:get(<<"user_id">>, T),
+                <<"category">> => #{
+                    <<"id">> => maps:get(<<"category_id">>, T),
+                    <<"name">> => maps:get(<<"c_name">>, T),
+                    <<"slug">> => maps:get(<<"c_slug">>, T),
+                    <<"color">> => maps:get(<<"c_color">>, T)
+                },
+                <<"parentCategory">> => ParentCat,
+                <<"tags">> => [maps:get(<<"name">>, TR) || TR <- TagRows],
+                <<"subscription">> => Sub,
+                <<"lastRead">> => LastRead,
+                <<"pollId">> => PollId,
+                <<"canModerate">> => Staff,
+                <<"isAuthor">> => Viewer =/= undefined andalso maps:get(<<"id">>, Viewer) =:= maps:get(<<"user_id">>, T)
+            }
+    end.
+
+thread_posts(Thread, Page, Viewer) ->
+    From = (Page - 1) * posts_per_page() + 1,
+    To = Page * posts_per_page(),
+    Rows = lyn_db:query(
+        <<"SELECT p.*, u.username, u.display_name, u.hue, u.role, u.trust_level, u.reputation, u.post_count, u.created_at AS u_created, u.suspended_until, "
+          "rp.number AS rp_number, ru.username AS rp_username, "
+          "(SELECT COUNT(*) FROM posts c WHERE c.reply_to_id = p.id AND c.deleted_at IS NULL) AS reply_children, "
+          "(SELECT GROUP_CONCAT(badge) FROM user_badges b WHERE b.user_id = u.id AND badge IN ('great-answer', 'regular', 'solver')) AS flair "
+          "FROM posts p JOIN users u ON u.id = p.user_id "
+          "LEFT JOIN posts rp ON rp.id = p.reply_to_id LEFT JOIN users ru ON ru.id = rp.user_id "
+          "WHERE p.thread_id = ? AND p.number BETWEEN ? AND ? ORDER BY p.number">>,
+        [maps:get(<<"id">>, Thread), From, To]
+    ),
+    decorate_posts(Rows, Viewer, Thread).
+
+decorate_posts([], _Viewer, _Thread) -> [];
+decorate_posts(List, Viewer, Thread) ->
+    Ids = [maps:get(<<"id">>, P) || P <- List],
+    In = marks(Ids),
+    RxRows = lyn_db:query(
+        <<"SELECT post_id, emoji, COUNT(*) AS n, GROUP_CONCAT(u.username, ', ') AS who "
+          "FROM reactions r JOIN users u ON u.id = r.user_id WHERE post_id IN (", In/binary, ") GROUP BY post_id, emoji">>,
+        Ids
+    ),
+    RxMap = lists:foldl(
+        fun(#{<<"post_id">> := Pid, <<"emoji">> := E, <<"n">> := N, <<"who">> := Who}, Acc) ->
+            Cur = maps:get(Pid, Acc, #{}),
+            Acc#{Pid => Cur#{E => #{<<"n">> => N, <<"who">> => Who}}}
+        end,
+        #{},
+        RxRows
+    ),
+    {MyVotes, MyRx, MyBm} = case Viewer of
+        undefined -> {#{}, #{}, #{}};
+        #{<<"id">> := Uid} ->
+            VRows = lyn_db:query(<<"SELECT post_id, value FROM votes WHERE user_id = ? AND post_id IN (", In/binary, ")">>, [Uid | Ids]),
+            MV = maps:from_list([{maps:get(<<"post_id">>, R), maps:get(<<"value">>, R)} || R <- VRows]),
+            MRRows = lyn_db:query(<<"SELECT post_id, emoji FROM reactions WHERE user_id = ? AND post_id IN (", In/binary, ")">>, [Uid | Ids]),
+            MR = lists:foldl(fun(#{<<"post_id">> := Pid, <<"emoji">> := E}, A) -> A#{Pid => [E | maps:get(Pid, A, [])]} end, #{}, MRRows),
+            BRows = lyn_db:query(<<"SELECT post_id FROM bookmarks WHERE user_id = ? AND post_id IN (", In/binary, ")">>, [Uid | Ids]),
+            MB = maps:from_list([{maps:get(<<"post_id">>, R), true} || R <- BRows]),
+            {MV, MR, MB}
+    end,
+    Staff = is_staff(Viewer),
+    Now = forum_format:now_ts(),
+    SolvedId = maps:get(<<"solvedPostId">>, Thread),
+    ThreadAuthorId = maps:get(<<"authorId">>, Thread),
+    lists:map(
+        fun(P) ->
+            Id = maps:get(<<"id">>, P),
+            Own = Viewer =/= undefined andalso maps:get(<<"id">>, Viewer) =:= maps:get(<<"user_id">>, P),
+            Deleted = maps:get(<<"deleted_at">>, P) =/= undefined,
+            HiddenReason = maps:get(<<"hidden_reason">>, P),
+            Hidden = HiddenReason =/= undefined,
+            PRx = maps:get(Id, RxMap, #{}),
+            MineE = maps:get(Id, MyRx, []),
+            RxList = lists:filtermap(
+                fun(Emoji) ->
+                    case maps:find(Emoji, PRx) of
+                        {ok, #{<<"n">> := N, <<"who">> := Who}} ->
+                            {true, #{<<"emoji">> => Emoji, <<"n">> => N, <<"who">> => Who, <<"mine">> => lists:member(Emoji, MineE)}};
+                        error -> false
+                    end
+                end,
+                reactions()
+            ),
+            CanSee = ((not Deleted) andalso (not Hidden)) orelse Staff orelse (Own andalso (not Deleted)),
+            FlairRaw = maps:get(<<"flair">>, P),
+            Flair = case FlairRaw of
+                undefined -> [];
+                <<>> -> [];
+                F -> binary:split(F, <<",">>, [global, trim_all])
+            end,
+            ReplyTo = case maps:get(<<"reply_to_id">>, P) of
+                undefined -> undefined;
+                Rid -> #{<<"id">> => Rid, <<"number">> => maps:get(<<"rp_number">>, P), <<"username">> => maps:get(<<"rp_username">>, P)}
+            end,
+            BodyText = case (Own orelse Staff) andalso (not Deleted) of true -> maps:get(<<"body">>, P); false -> <<>> end,
+            HtmlText = case CanSee of true -> maps:get(<<"html">>, P); false -> <<>> end,
+            QuoteSrc = case BodyText of <<>> -> forum_markdown:strip_tags(HtmlText); B -> B end,
+            #{
+                <<"id">> => Id,
+                <<"number">> => maps:get(<<"number">>, P),
+                <<"threadId">> => maps:get(<<"thread_id">>, P),
+                <<"html">> => HtmlText,
+                <<"body">> => BodyText,
+                <<"quote">> => string:slice(QuoteSrc, 0, 1200),
+                <<"createdAt">> => maps:get(<<"created_at">>, P),
+                <<"editedAt">> => maps:get(<<"edited_at">>, P),
+                <<"editCount">> => maps:get(<<"edit_count">>, P),
+                <<"score">> => maps:get(<<"score">>, P),
+                <<"myVote">> => maps:get(Id, MyVotes, 0),
+                <<"reactions">> => RxList,
+                <<"bookmarked">> => maps:get(Id, MyBm, false),
+                <<"replyTo">> => ReplyTo,
+                <<"replyChildren">> => maps:get(<<"reply_children">>, P),
+                <<"deleted">> => Deleted,
+                <<"hiddenReason">> => HiddenReason,
+                <<"isSolution">> => SolvedId =:= Id,
+                <<"isFirst">> => maps:get(<<"number">>, P) =:= 1,
+                <<"own">> => Own,
+                <<"author">> => #{
+                    <<"id">> => maps:get(<<"user_id">>, P),
+                    <<"username">> => maps:get(<<"username">>, P),
+                    <<"name">> => maps:get(<<"display_name">>, P),
+                    <<"initials">> => forum_format:initials(maps:get(<<"display_name">>, P)),
+                    <<"hue">> => maps:get(<<"hue">>, P),
+                    <<"role">> => maps:get(<<"role">>, P),
+                    <<"trust">> => maps:get(<<"trust_level">>, P),
+                    <<"reputation">> => maps:get(<<"reputation">>, P),
+                    <<"postCount">> => maps:get(<<"post_count">>, P),
+                    <<"joinedAt">> => maps:get(<<"u_created">>, P),
+                    <<"suspended">> => maps:get(<<"suspended_until">>, P) > Now,
+                    <<"flair">> => Flair,
+                    <<"isOp">> => maps:get(<<"user_id">>, P) =:= ThreadAuthorId
+                }
+            }
+        end,
+        List
+    ).
+
+thread_participants(ThreadId) ->
+    Rows = lyn_db:query(
+        <<"SELECT u.username, u.display_name AS name, u.hue, COUNT(*) AS n FROM posts p JOIN users u ON u.id = p.user_id "
+          "WHERE p.thread_id = ? AND p.deleted_at IS NULL GROUP BY u.id ORDER BY n DESC LIMIT 12">>,
+        [ThreadId]
+    ),
+    [R#{<<"initials">> => forum_format:initials(maps:get(<<"name">>, R))} || R <- Rows].
+
+thread_solution_summary(PostId) ->
+    lyn_db:query_one(
+        <<"SELECT p.id, p.number, p.body, u.display_name, u.username, u.hue "
+          "FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?">>,
+        [PostId]
+    ).
+
+post_location(PostId) ->
+    case lyn_db:query_one(<<"SELECT thread_id, number FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> undefined;
+        #{<<"thread_id">> := Tid, <<"number">> := Num} ->
+            #{
+                <<"threadId">> => Tid,
+                <<"number">> => Num,
+                <<"page">> => (Num + posts_per_page() - 1) div posts_per_page()
+            }
+    end.
+
+%% ============================================================================
+%% Creating / Editing / Deleting Threads & Posts
+%% ============================================================================
+
+normalize_tags(Tags0) when is_list(Tags0) ->
+    Clean = lists:foldl(
+        fun(Raw, Acc) ->
+            T0 = string:lowercase(string:trim(forum_format:to_bin(Raw))),
+            T1 = re:replace(T0, <<"[^a-z0-9+#.-]+">>, <<"-">>, [global, {return, binary}]),
+            T = string:trim(T1, both, "-"),
+            case T =/= <<>> andalso byte_size(T) =< 24 andalso (not lists:member(T, Acc)) of
+                true -> Acc ++ [T];
+                false -> Acc
+            end
+        end,
+        [],
+        Tags0
+    ),
+    case length(Clean) > 5 of
+        true -> fail(<<"Use at most 5 tags.">>);
+        false -> Clean
+    end;
+normalize_tags(_) -> [].
+
+set_thread_tags(ThreadId, Tags) ->
+    lyn_db:execute(<<"DELETE FROM thread_tags WHERE thread_id = ?">>, [ThreadId]),
+    lists:foreach(
+        fun(Name) ->
+            lyn_db:execute(<<"INSERT OR IGNORE INTO tags (name) VALUES (?)">>, [Name]),
+            lyn_db:execute(<<"INSERT OR IGNORE INTO thread_tags (thread_id, tag_id) SELECT ?, id FROM tags WHERE name = ?">>, [ThreadId, Name])
+        end,
+        Tags
+    ).
+
+unique_slug(Base) ->
+    unique_slug(Base, 1).
+
+unique_slug(Base, N) ->
+    Cand = case N of 1 -> Base; _ -> <<Base/binary, "-", (integer_to_binary(N))/binary>> end,
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM threads WHERE slug = ?">>, [Cand]) of
+        undefined -> Cand;
+        _ -> unique_slug(Base, N + 1)
+    end.
+
+create_thread(User, CategoryId, Title0, Body0, Tags0, Poll) ->
+    Title = string:trim(re:replace(forum_format:to_bin(Title0), <<"\\s+">>, <<" ">>, [global, {return, binary}])),
+    Body = string:trim(forum_format:to_bin(Body0)),
+    Cat = case lyn_db:query_one(<<"SELECT * FROM categories WHERE id = ?">>, [CategoryId]) of
+        undefined -> fail(<<"Pick a category.">>);
+        C -> C
+    end,
+    Tags = normalize_tags(Tags0),
+    assert_can_post(User, <<"thread">>, Body, Cat),
+    TLen = string:length(Title),
+    case TLen < 10 orelse TLen > 120 of
+        true -> fail(<<"Titles are 10 to 120 characters.">>);
+        false -> ok
+    end,
+    case re:run(Title, <<"[A-Z]{12,}">>) =/= nomatch andalso string:uppercase(Title) =:= Title of
+        true -> fail(<<"Please don't write titles in all caps.">>);
+        false -> ok
+    end,
+    case Poll =/= undefined andalso maps:get(<<"trust_level">>, User) < 1 of
+        true -> fail(<<"Polls unlock at trust level 1 (after 3 posts).">>);
+        false -> ok
+    end,
+    At = forum_format:now_ts(),
+    Uid = maps:get(<<"id">>, User),
+    CatId = maps:get(<<"id">>, Cat),
+    lyn_db:transaction(fun() ->
+        Slug = unique_slug(forum_format:slugify(Title)),
+        ThreadId = lyn_db:insert_get_id(
+            <<"INSERT INTO threads (slug, category_id, user_id, title, created_at, last_post_at, last_post_user_id) VALUES (?, ?, ?, ?, ?, ?, ?)">>,
+            [Slug, CatId, Uid, Title, At, At, Uid]
+        ),
+        PostId = insert_post(Uid, ThreadId, 1, Body, undefined, At),
+        lyn_db:execute(<<"UPDATE threads SET first_post_id = ?, last_post_id = ? WHERE id = ?">>, [PostId, PostId, ThreadId]),
+        set_thread_tags(ThreadId, Tags),
+        case Poll of
+            undefined -> ok;
+            P -> create_poll(ThreadId, P, At)
+        end,
+        lyn_db:execute(<<"UPDATE categories SET thread_count = thread_count + 1, post_count = post_count + 1 WHERE id = ?">>, [CatId]),
+        lyn_db:execute(<<"UPDATE users SET thread_count = thread_count + 1, post_count = post_count + 1 WHERE id = ?">>, [Uid]),
+        lyn_db:execute(<<"INSERT OR REPLACE INTO subscriptions (user_id, thread_id, level) VALUES (?, ?, 'watching')">>, [Uid, ThreadId]),
+        lyn_db:execute(<<"INSERT OR REPLACE INTO thread_reads (user_id, thread_id, last_number) VALUES (?, ?, 1)">>, [Uid, ThreadId]),
+        index_post(PostId),
+        Thread = thread_row(ThreadId),
+        Post = lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]),
+        notify_new_post(Post, Thread, forum_markdown:analyze_markdown(Body)),
+        recompute_hot(ThreadId),
+        settle_user(Uid),
+        #{<<"threadId">> => ThreadId, <<"postId">> => PostId, <<"slug">> => Slug}
+    end).
+
+insert_post(UserId, ThreadId, Number, Body, ReplyToId, At) ->
+    Html = forum_markdown:render_markdown(Body),
+    lyn_db:insert_get_id(
+        <<"INSERT INTO posts (thread_id, user_id, reply_to_id, number, body, html, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)">>,
+        [ThreadId, UserId, ReplyToId, Number, Body, Html, At]
+    ).
+
+create_post(User, ThreadId, Body0, ReplyToId0) ->
+    Body = string:trim(forum_format:to_bin(Body0)),
+    Thread = case thread_row(ThreadId) of
+        undefined -> fail(<<"That thread no longer exists.">>, 404);
+        T -> T
+    end,
+    Cat = lyn_db:query_one(<<"SELECT * FROM categories WHERE id = ?">>, [maps:get(<<"category_id">>, Thread)]),
+    case maps:get(<<"deleted_at">>, Thread) =/= undefined of
+        true -> fail(<<"That thread was deleted.">>);
+        false -> ok
+    end,
+    case maps:get(<<"locked">>, Thread) =:= 1 andalso (not is_staff(User)) of
+        true -> fail(<<"This thread is locked: only moderators can reply.">>);
+        false -> ok
+    end,
+    assert_can_post(User, <<"post">>, Body, Cat),
+    ReplyToId = case ReplyToId0 of
+        Rid when is_integer(Rid), Rid > 0 ->
+            case lyn_db:query_one(<<"SELECT 1 AS ok FROM posts WHERE id = ? AND thread_id = ?">>, [Rid, ThreadId]) of
+                undefined -> undefined;
+                _ -> Rid
+            end;
+        _ -> undefined
+    end,
+    At = forum_format:now_ts(),
+    Uid = maps:get(<<"id">>, User),
+    lyn_db:transaction(fun() ->
+        #{<<"m">> := MaxNum} = lyn_db:query_one(<<"SELECT COALESCE(MAX(number), 0) AS m FROM posts WHERE thread_id = ?">>, [ThreadId]),
+        Number = MaxNum + 1,
+        PostId = insert_post(Uid, ThreadId, Number, Body, ReplyToId, At),
+        lyn_db:execute(
+            <<"UPDATE threads SET reply_count = reply_count + 1, last_post_at = ?, last_post_user_id = ?, last_post_id = ? WHERE id = ?">>,
+            [At, Uid, PostId, ThreadId]
+        ),
+        lyn_db:execute(<<"UPDATE categories SET post_count = post_count + 1 WHERE id = ?">>, [maps:get(<<"category_id">>, Thread)]),
+        lyn_db:execute(<<"UPDATE users SET post_count = post_count + 1 WHERE id = ?">>, [Uid]),
+        lyn_db:execute(<<"INSERT OR IGNORE INTO subscriptions (user_id, thread_id, level) VALUES (?, ?, 'tracking')">>, [Uid, ThreadId]),
+        lyn_db:execute(
+            <<"INSERT INTO thread_reads (user_id, thread_id, last_number) VALUES (?, ?, ?) "
+              "ON CONFLICT (user_id, thread_id) DO UPDATE SET last_number = MAX(last_number, excluded.last_number)">>,
+            [Uid, ThreadId, Number]
+        ),
+        index_post(PostId),
+        Post = lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]),
+        notify_new_post(Post, Thread, forum_markdown:analyze_markdown(Body)),
+        recompute_hot(ThreadId),
+        settle_user(Uid),
+        Page = (Number + posts_per_page() - 1) div posts_per_page(),
+        #{<<"postId">> => PostId, <<"number">> => Number, <<"page">> => Page}
+    end).
+
+can_edit_post(User, Post, Thread) ->
+    is_staff(User) orelse (
+        maps:get(<<"user_id">>, Post) =:= maps:get(<<"id">>, User) andalso
+        maps:get(<<"deleted_at">>, Post) =:= undefined andalso
+        maps:get(<<"locked">>, Thread) =:= 0 andalso
+        (not is_suspended(User))
+    ).
+
+edit_post(User, PostId, Body0, Reason0) ->
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    Thread = thread_row(maps:get(<<"thread_id">>, Post)),
+    case can_edit_post(User, Post, Thread) of
+        false -> fail(<<"You can't edit this post.">>, 403);
+        true -> ok
+    end,
+    Body = string:trim(forum_format:to_bin(Body0)),
+    Reason = string:slice(string:trim(forum_format:to_bin(Reason0)), 0, 140),
+    case Body =:= maps:get(<<"body">>, Post) of
+        true ->
+            #{<<"html">> => maps:get(<<"html">>, Post), <<"editCount">> => maps:get(<<"edit_count">>, Post)};
+        false ->
+            assert_body_ok(User, Body),
+            Now = forum_format:now_ts(),
+            Uid = maps:get(<<"id">>, User),
+            Own = maps:get(<<"user_id">>, Post) =:= Uid,
+            InGrace = Own andalso maps:get(<<"edited_at">>, Post) =:= undefined andalso (Now - maps:get(<<"created_at">>, Post)) < edit_grace_seconds(),
+            lyn_db:transaction(fun() ->
+                case InGrace of
+                    false ->
+                        lyn_db:execute(
+                            <<"INSERT INTO post_revisions (post_id, editor_id, body, reason, created_at) VALUES (?, ?, ?, ?, ?)">>,
+                            [PostId, Uid, maps:get(<<"body">>, Post), Reason, Now]
+                        );
+                    true -> ok
+                end,
+                Html = forum_markdown:render_markdown(Body),
+                EditedAt = case InGrace of true -> undefined; false -> Now end,
+                Inc = case InGrace of true -> 0; false -> 1 end,
+                lyn_db:execute(
+                    <<"UPDATE posts SET body = ?, html = ?, edited_at = ?, edit_count = edit_count + ? WHERE id = ?">>,
+                    [Body, Html, EditedAt, Inc, PostId]
+                ),
+                index_post(PostId),
+                case Own of
+                    false -> mod_log(Uid, <<"edit_post">>, <<"post">>, PostId, Reason);
+                    true -> ok
+                end,
+                #{<<"html">> => Html, <<"editCount">> => maps:get(<<"edit_count">>, Post) + Inc}
+            end)
+    end.
+
+delete_post(User, PostId, Reason0) ->
+    Reason = forum_format:to_bin(Reason0),
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    Thread = thread_row(maps:get(<<"thread_id">>, Post)),
+    Uid = maps:get(<<"id">>, User),
+    Own = maps:get(<<"user_id">>, Post) =:= Uid,
+    Staff = is_staff(User),
+    case Staff orelse Own of
+        false -> fail(<<"You can only delete your own posts.">>, 403);
+        true -> ok
+    end,
+    case maps:get(<<"deleted_at">>, Post) =/= undefined of
+        true -> #{<<"ok">> => true, <<"redirect">> => <<>>};
+        false ->
+            case maps:get(<<"number">>, Post) of
+                1 ->
+                    case (not Staff) andalso maps:get(<<"reply_count">>, Thread) > 0 of
+                        true -> fail(<<"A thread with replies can only be deleted by a moderator. Flag it if it needs to go.">>);
+                        false -> delete_thread(User, maps:get(<<"id">>, Thread), Reason)
+                    end;
+                _ ->
+                    Tid = maps:get(<<"id">>, Thread),
+                    lyn_db:transaction(fun() ->
+                        lyn_db:execute(<<"UPDATE posts SET deleted_at = ?, deleted_by = ? WHERE id = ?">>, [forum_format:now_ts(), Uid, PostId]),
+                        lyn_db:execute(<<"UPDATE threads SET reply_count = MAX(0, reply_count - 1) WHERE id = ?">>, [Tid]),
+                        lyn_db:execute(<<"UPDATE users SET post_count = MAX(0, post_count - 1) WHERE id = ?">>, [maps:get(<<"user_id">>, Post)]),
+                        case maps:get(<<"solved_post_id">>, Thread) =:= PostId of
+                            true -> unaccept_solution(Tid);
+                            false -> ok
+                        end,
+                        refresh_last_post(Tid),
+                        index_post(PostId),
+                        case Own of
+                            false ->
+                                mod_log(Uid, <<"delete_post">>, <<"post">>, PostId, Reason),
+                                Detail = case Reason of <<>> -> <<"A moderator deleted your post.">>; _ -> <<"A moderator deleted your post: ", Reason/binary>> end,
+                                notify(maps:get(<<"user_id">>, Post), <<"mod">>, Uid, Tid, PostId, Detail);
+                            true -> ok
+                        end
+                    end),
+                    #{<<"ok">> => true, <<"redirect">> => <<>>}
+            end
+    end.
+
+restore_post(User, PostId) ->
+    require_staff(User),
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    case maps:get(<<"deleted_at">>, Post) of
+        undefined -> ok;
+        _ ->
+            Tid = maps:get(<<"thread_id">>, Post),
+            lyn_db:transaction(fun() ->
+                lyn_db:execute(<<"UPDATE posts SET deleted_at = NULL, deleted_by = NULL WHERE id = ?">>, [PostId]),
+                case maps:get(<<"number">>, Post) > 1 of
+                    true -> lyn_db:execute(<<"UPDATE threads SET reply_count = reply_count + 1 WHERE id = ?">>, [Tid]);
+                    false -> ok
+                end,
+                lyn_db:execute(<<"UPDATE users SET post_count = post_count + 1 WHERE id = ?">>, [maps:get(<<"user_id">>, Post)]),
+                refresh_last_post(Tid),
+                index_post(PostId),
+                mod_log(maps:get(<<"id">>, User), <<"restore_post">>, <<"post">>, PostId, <<>>)
+            end),
+            ok
+    end.
+
+delete_thread(User, ThreadId, Reason0) ->
+    Reason = forum_format:to_bin(Reason0),
+    Thread = case thread_row(ThreadId) of
+        undefined -> fail(<<"Thread not found.">>, 404);
+        T -> T
+    end,
+    Uid = maps:get(<<"id">>, User),
+    lyn_db:transaction(fun() ->
+        lyn_db:execute(<<"UPDATE threads SET deleted_at = ? WHERE id = ?">>, [forum_format:now_ts(), ThreadId]),
+        Posts = maps:get(<<"reply_count">>, Thread) + 1,
+        lyn_db:execute(<<"UPDATE categories SET thread_count = MAX(0, thread_count - 1), post_count = MAX(0, post_count - ?) WHERE id = ?">>, [Posts, maps:get(<<"category_id">>, Thread)]),
+        lyn_db:execute(<<"UPDATE users SET thread_count = MAX(0, thread_count - 1) WHERE id = ?">>, [maps:get(<<"user_id">>, Thread)]),
+        unindex_thread(ThreadId),
+        case maps:get(<<"user_id">>, Thread) =/= Uid of
+            true ->
+                Title = maps:get(<<"title">>, Thread),
+                LogDet = case Reason of <<>> -> Title; _ -> Reason end,
+                mod_log(Uid, <<"delete_thread">>, <<"thread">>, ThreadId, LogDet),
+                Msg = case Reason of
+                    <<>> -> <<"A moderator deleted your thread \"", Title/binary, "\".">>;
+                    _ -> <<"A moderator deleted your thread \"", Title/binary, "\": ", Reason/binary>>
+                end,
+                notify(maps:get(<<"user_id">>, Thread), <<"mod">>, Uid, undefined, undefined, Msg);
+            false -> ok
+        end
+    end),
+    #{<<"ok">> => true, <<"redirect">> => <<"/">>}.
+
+refresh_last_post(ThreadId) ->
+    case lyn_db:query_one(<<"SELECT id, user_id, created_at FROM posts WHERE thread_id = ? AND deleted_at IS NULL ORDER BY number DESC LIMIT 1">>, [ThreadId]) of
+        undefined -> ok;
+        #{<<"id">> := Pid, <<"user_id">> := Uid, <<"created_at">> := At} ->
+            lyn_db:execute(<<"UPDATE threads SET last_post_id = ?, last_post_user_id = ?, last_post_at = ? WHERE id = ?">>, [Pid, Uid, At, ThreadId])
+    end.
+
+recompute_hot(ThreadId) ->
+    case thread_row(ThreadId) of
+        undefined -> ok;
+        T ->
+            Score = maps:get(<<"score">>, T),
+            Replies = maps:get(<<"reply_count">>, T),
+            Views = maps:get(<<"view_count">>, T),
+            Created = maps:get(<<"created_at">>, T),
+            LastPost = maps:get(<<"last_post_at">>, T),
+            Eng = max(0, Score) * 3 + Replies * 2 + Views / 25.0,
+            Age = 0.4 * Created + 0.6 * LastPost,
+            Pen = case Score < 0 of true -> 1.0; false -> 0.0 end,
+            Hot = math:log10(max(1.0, 1.0 + Eng)) + (Age - 1700000000.0) / 45000.0 - Pen,
+            lyn_db:execute(<<"UPDATE threads SET hot = ? WHERE id = ?">>, [Hot, ThreadId])
+    end.
+
+%% ============================================================================
+%% Votes, Reactions, Bookmarks, Subscriptions, Solutions, Polls
+%% ============================================================================
+
+vote_post(User, PostId, Val0) ->
+    Val = max(-1, min(1, forum_format:to_int(Val0, 0))),
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    case maps:get(<<"deleted_at">>, Post) =/= undefined of
+        true -> fail(<<"That post was deleted.">>);
+        false -> ok
+    end,
+    Uid = maps:get(<<"id">>, User),
+    Author = maps:get(<<"user_id">>, Post),
+    case Author =:= Uid of
+        true -> fail(<<"You can't vote on your own post.">>);
+        false -> ok
+    end,
+    case is_suspended(User) of
+        true -> fail(<<"Suspended accounts can't vote.">>, 403);
+        false -> ok
+    end,
+    case Val =:= -1 andalso maps:get(<<"trust_level">>, User) < 2 of
+        true -> fail(<<"Down-votes unlock at trust level 2. Flag the post if it breaks the rules.">>);
+        false -> ok
+    end,
+    lyn_db:transaction(fun() ->
+        Old = case lyn_db:query_one(<<"SELECT value FROM votes WHERE post_id = ? AND user_id = ?">>, [PostId, Uid]) of
+            #{<<"value">> := V} -> V;
+            undefined -> 0
+        end,
+        case Old =:= Val of
+            true ->
+                #{<<"score">> => maps:get(<<"score">>, Post), <<"myVote">> => Val};
+            false ->
+                case Val of
+                    0 -> lyn_db:execute(<<"DELETE FROM votes WHERE post_id = ? AND user_id = ?">>, [PostId, Uid]);
+                    _ -> lyn_db:execute(<<"INSERT OR REPLACE INTO votes (post_id, user_id, value, created_at) VALUES (?, ?, ?, ?)">>, [PostId, Uid, Val, forum_format:now_ts()])
+                end,
+                Delta = Val - Old,
+                lyn_db:execute(<<"UPDATE posts SET score = score + ? WHERE id = ?">>, [Delta, PostId]),
+                case maps:get(<<"number">>, Post) of
+                    1 -> lyn_db:execute(<<"UPDATE threads SET score = score + ? WHERE id = ?">>, [Delta, maps:get(<<"thread_id">>, Post)]);
+                    _ -> ok
+                end,
+                case Old of
+                    1 -> add_reputation(Author, -10, <<"upvote removed">>, PostId, Uid);
+                    -1 ->
+                        add_reputation(Author, 2, <<"downvote removed">>, PostId, Uid),
+                        add_reputation(Uid, 1, <<"downvote cast removed">>, PostId, undefined);
+                    _ -> ok
+                end,
+                case Val of
+                    1 -> add_reputation(Author, 10, <<"upvote">>, PostId, Uid);
+                    -1 ->
+                        add_reputation(Author, -2, <<"downvote">>, PostId, Uid),
+                        add_reputation(Uid, -1, <<"downvote cast">>, PostId, undefined);
+                    _ -> ok
+                end,
+                recompute_hot(maps:get(<<"thread_id">>, Post)),
+                settle_user(Author),
+                #{<<"score">> => maps:get(<<"score">>, Post) + Delta, <<"myVote">> => Val}
+        end
+    end).
+
+toggle_reaction(User, PostId, Emoji0) ->
+    Emoji = forum_format:to_bin(Emoji0),
+    case lists:member(Emoji, reactions()) of
+        false -> fail(<<"Unknown reaction.">>);
+        true -> ok
+    end,
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    Uid = maps:get(<<"id">>, User),
+    lyn_db:transaction(fun() ->
+        case lyn_db:query_one(<<"SELECT 1 AS ok FROM reactions WHERE post_id = ? AND user_id = ? AND emoji = ?">>, [PostId, Uid, Emoji]) of
+            undefined ->
+                #{<<"n">> := Cnt} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM reactions WHERE post_id = ? AND user_id = ?">>, [PostId, Uid]),
+                case Cnt >= 3 of
+                    true -> fail(<<"Up to 3 reactions per post.">>);
+                    false -> ok
+                end,
+                lyn_db:execute(<<"INSERT INTO reactions (post_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)">>, [PostId, Uid, Emoji, forum_format:now_ts()]),
+                notify_reaction(maps:get(<<"user_id">>, Post), Uid, maps:get(<<"thread_id">>, Post), PostId, Emoji),
+                award_badges(maps:get(<<"user_id">>, Post));
+            _ ->
+                lyn_db:execute(<<"DELETE FROM reactions WHERE post_id = ? AND user_id = ? AND emoji = ?">>, [PostId, Uid, Emoji])
+        end
+    end),
+    post_reactions(PostId, Uid).
+
+post_reactions(PostId, ViewerId) ->
+    MineRows = lyn_db:query(<<"SELECT emoji FROM reactions WHERE post_id = ? AND user_id = ?">>, [PostId, ViewerId]),
+    Mine = [maps:get(<<"emoji">>, R) || R <- MineRows],
+    CountRows = lyn_db:query(
+        <<"SELECT emoji, COUNT(*) AS n, GROUP_CONCAT(u.username, ', ') AS who "
+          "FROM reactions r JOIN users u ON u.id = r.user_id WHERE post_id = ? GROUP BY emoji">>,
+        [PostId]
+    ),
+    CMap = maps:from_list([{maps:get(<<"emoji">>, R), R} || R <- CountRows]),
+    lists:filtermap(
+        fun(E) ->
+            case maps:find(E, CMap) of
+                {ok, #{<<"n">> := N, <<"who">> := Who}} ->
+                    {true, #{<<"emoji">> => E, <<"n">> => N, <<"who">> => Who, <<"mine">> => lists:member(E, Mine)}};
+                error -> false
+            end
+        end,
+        reactions()
+    ).
+
+toggle_bookmark(User, PostId, Note0) ->
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        _ -> ok
+    end,
+    Uid = maps:get(<<"id">>, User),
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM bookmarks WHERE user_id = ? AND post_id = ?">>, [Uid, PostId]) of
+        undefined ->
+            Note = string:slice(forum_format:to_bin(Note0), 0, 200),
+            lyn_db:execute(<<"INSERT INTO bookmarks (user_id, post_id, note, created_at) VALUES (?, ?, ?, ?)">>, [Uid, PostId, Note, forum_format:now_ts()]),
+            true;
+        _ ->
+            lyn_db:execute(<<"DELETE FROM bookmarks WHERE user_id = ? AND post_id = ?">>, [Uid, PostId]),
+            false
+    end.
+
+user_bookmarks(UserId) ->
+    Rows = lyn_db:query(
+        <<"SELECT b.*, p.thread_id, p.number, p.body, p.created_at AS posted_at, t.title, u.username, u.display_name, u.hue "
+          "FROM bookmarks b JOIN posts p ON p.id = b.post_id JOIN threads t ON t.id = p.thread_id JOIN users u ON u.id = p.user_id "
+          "WHERE b.user_id = ? AND p.deleted_at IS NULL AND t.deleted_at IS NULL ORDER BY b.created_at DESC">>,
+        [UserId]
+    ),
+    [#{
+        <<"postId">> => maps:get(<<"post_id">>, B),
+        <<"threadId">> => maps:get(<<"thread_id">>, B),
+        <<"title">> => maps:get(<<"title">>, B),
+        <<"number">> => maps:get(<<"number">>, B),
+        <<"excerpt">> => forum_markdown:excerpt(maps:get(<<"body">>, B), 220),
+        <<"note">> => maps:get(<<"note">>, B),
+        <<"author">> => user_ref(maps:get(<<"username">>, B), maps:get(<<"display_name">>, B), maps:get(<<"hue">>, B)),
+        <<"createdAt">> => maps:get(<<"created_at">>, B),
+        <<"postedAt">> => maps:get(<<"posted_at">>, B)
+    } || B <- Rows].
+
+set_subscription(User, ThreadId, Level0) ->
+    Level = forum_format:to_bin(Level0),
+    case lists:member(Level, [<<"watching">>, <<"tracking">>, <<"muted">>, <<"normal">>]) of
+        false -> fail(<<"Unknown notification level.">>);
+        true -> ok
+    end,
+    Uid = maps:get(<<"id">>, User),
+    case Level of
+        <<"normal">> ->
+            lyn_db:execute(<<"DELETE FROM subscriptions WHERE user_id = ? AND thread_id = ?">>, [Uid, ThreadId]);
+        _ ->
+            lyn_db:execute(<<"INSERT OR REPLACE INTO subscriptions (user_id, thread_id, level) VALUES (?, ?, ?)">>, [Uid, ThreadId, Level])
+    end,
+    Level.
+
+toggle_solution(User, PostId) ->
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    Thread = thread_row(maps:get(<<"thread_id">>, Post)),
+    Uid = maps:get(<<"id">>, User),
+    case maps:get(<<"user_id">>, Thread) =/= Uid andalso (not is_staff(User)) of
+        true -> fail(<<"Only the person who asked (or a moderator) can accept a solution.">>, 403);
+        false -> ok
+    end,
+    case maps:get(<<"number">>, Post) of
+        1 -> fail(<<"The question itself can't be its solution.">>);
+        _ -> ok
+    end,
+    Tid = maps:get(<<"id">>, Thread),
+    lyn_db:transaction(fun() ->
+        Current = maps:get(<<"solved_post_id">>, Thread),
+        case Current of
+            PostId ->
+                unaccept_solution(Tid),
+                undefined;
+            _ ->
+                case Current =/= undefined of true -> unaccept_solution(Tid); false -> ok end,
+                lyn_db:execute(<<"UPDATE threads SET solved_post_id = ? WHERE id = ?">>, [PostId, Tid]),
+                PAuthor = maps:get(<<"user_id">>, Post),
+                TAuthor = maps:get(<<"user_id">>, Thread),
+                lyn_db:execute(<<"UPDATE users SET solution_count = solution_count + 1 WHERE id = ?">>, [PAuthor]),
+                case PAuthor =/= TAuthor of
+                    true ->
+                        add_reputation(PAuthor, 15, <<"accepted answer">>, PostId, Uid),
+                        add_reputation(TAuthor, 2, <<"accepted an answer">>, PostId, undefined);
+                    false -> ok
+                end,
+                notify(PAuthor, <<"accepted">>, Uid, Tid, PostId, <<>>),
+                settle_user(PAuthor),
+                PostId
+        end
+    end).
+
+unaccept_solution(ThreadId) ->
+    case thread_row(ThreadId) of
+        #{<<"solved_post_id">> := SolId, <<"user_id">> := TAuthor} when SolId =/= undefined ->
+            Post = lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [SolId]),
+            lyn_db:execute(<<"UPDATE threads SET solved_post_id = NULL WHERE id = ?">>, [ThreadId]),
+            case Post of
+                #{<<"user_id">> := PAuthor} ->
+                    lyn_db:execute(<<"UPDATE users SET solution_count = MAX(0, solution_count - 1) WHERE id = ?">>, [PAuthor]),
+                    case PAuthor =/= TAuthor of
+                        true ->
+                            add_reputation(PAuthor, -15, <<"accepted answer removed">>, SolId, undefined),
+                            add_reputation(TAuthor, -2, <<"unaccepted an answer">>, SolId, undefined);
+                        false -> ok
+                    end;
+                undefined -> ok
+            end;
+        _ -> ok
+    end.
+
+create_poll(ThreadId, Poll, At) ->
+    Q = string:trim(forum_format:to_bin(maps:get(<<"question">>, Poll, <<>>))),
+    Opts0 = maps:get(<<"options">>, Poll, []),
+    Opts = [T || O <- Opts0, (T = string:trim(forum_format:to_bin(O))) =/= <<>>],
+    case Q =:= <<>> orelse string:length(Q) > 200 of
+        true -> fail(<<"A poll needs a question (up to 200 characters).">>);
+        false -> ok
+    end,
+    case length(Opts) < 2 orelse length(Opts) > 10 of
+        true -> fail(<<"A poll needs 2 to 10 options.">>);
+        false -> ok
+    end,
+    LowerOpts = lists:usort([string:lowercase(O) || O <- Opts]),
+    case length(LowerOpts) =/= length(Opts) of
+        true -> fail(<<"Poll options must be different from each other.">>);
+        false -> ok
+    end,
+    Days = forum_format:to_int(maps:get(<<"days">>, Poll, 0), 0),
+    Mult = case forum_format:to_bool(maps:get(<<"multiple">>, Poll, false)) of true -> 1; false -> 0 end,
+    Closes = case Days > 0 of true -> At + Days * 86400; false -> undefined end,
+    PollId = lyn_db:insert_get_id(
+        <<"INSERT INTO polls (thread_id, question, multiple, closes_at) VALUES (?, ?, ?, ?)">>,
+        [ThreadId, Q, Mult, Closes]
+    ),
+    lists:foreach(
+        fun({Idx, Label}) ->
+            lyn_db:execute(<<"INSERT INTO poll_options (poll_id, label, position) VALUES (?, ?, ?)">>, [PollId, string:slice(Label, 0, 100), Idx - 1])
+        end,
+        lists:enumerate(1, Opts)
+    ).
+
+poll_view(PollId, ViewerId) ->
+    P = case lyn_db:query_one(<<"SELECT * FROM polls WHERE id = ?">>, [PollId]) of
+        undefined -> fail(<<"Poll not found.">>, 404);
+        Row -> Row
+    end,
+    CRows = lyn_db:query(<<"SELECT option_id, COUNT(*) AS n FROM poll_votes WHERE poll_id = ? GROUP BY option_id">>, [PollId]),
+    Counts = maps:from_list([{maps:get(<<"option_id">>, R), maps:get(<<"n">>, R)} || R <- CRows]),
+    ClosesAt = maps:get(<<"closes_at">>, P),
+    Closed = maps:get(<<"closed">>, P) =:= 1 orelse (ClosesAt =/= undefined andalso ClosesAt =< forum_format:now_ts()),
+    #{<<"n">> := Voters} = lyn_db:query_one(<<"SELECT COUNT(DISTINCT user_id) AS n FROM poll_votes WHERE poll_id = ?">>, [PollId]),
+    OptRows = lyn_db:query(<<"SELECT * FROM poll_options WHERE poll_id = ? ORDER BY position">>, [PollId]),
+    MyVotes = case ViewerId of
+        undefined -> [];
+        Uid ->
+            [maps:get(<<"option_id">>, R) || R <- lyn_db:query(<<"SELECT option_id FROM poll_votes WHERE poll_id = ? AND user_id = ?">>, [PollId, Uid])]
+    end,
+    #{
+        <<"id">> => maps:get(<<"id">>, P),
+        <<"question">> => maps:get(<<"question">>, P),
+        <<"multiple">> => maps:get(<<"multiple">>, P) =:= 1,
+        <<"closed">> => Closed,
+        <<"closesAt">> => ClosesAt,
+        <<"voters">> => Voters,
+        <<"options">> => [#{
+            <<"id">> => maps:get(<<"id">>, O),
+            <<"label">> => maps:get(<<"label">>, O),
+            <<"votes">> => maps:get(maps:get(<<"id">>, O), Counts, 0)
+        } || O <- OptRows],
+        <<"myVotes">> => MyVotes
+    }.
+
+cast_poll_vote(User, PollId, OptionIds0) ->
+    Uid = maps:get(<<"id">>, User),
+    Poll = poll_view(PollId, Uid),
+    case maps:get(<<"closed">>, Poll) of
+        true -> fail(<<"This poll is closed.">>);
+        false -> ok
+    end,
+    Valid = [maps:get(<<"id">>, O) || O <- maps:get(<<"options">>, Poll)],
+    OptionIds = lists:usort([forum_format:to_int(O, 0) || O <- OptionIds0]),
+    case lists:all(fun(O) -> lists:member(O, Valid) end, OptionIds) of
+        false -> fail(<<"Unknown poll option.">>);
+        true -> ok
+    end,
+    case (not maps:get(<<"multiple">>, Poll)) andalso length(OptionIds) > 1 of
+        true -> fail(<<"Pick one option.">>);
+        false -> ok
+    end,
+    lyn_db:transaction(fun() ->
+        lyn_db:execute(<<"DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?">>, [PollId, Uid]),
+        lists:foreach(
+            fun(Oid) ->
+                lyn_db:execute(<<"INSERT INTO poll_votes (poll_id, option_id, user_id) VALUES (?, ?, ?)">>, [PollId, Oid, Uid])
+            end,
+            OptionIds
+        )
+    end),
+    poll_view(PollId, Uid).
+
+set_poll_closed(User, PollId, Closed0) ->
+    Closed = forum_format:to_bool(Closed0),
+    Owner = case lyn_db:query_one(<<"SELECT t.user_id FROM polls p JOIN threads t ON t.id = p.thread_id WHERE p.id = ?">>, [PollId]) of
+        #{<<"user_id">> := Oid} -> Oid;
+        undefined -> 0
+    end,
+    Uid = maps:get(<<"id">>, User),
+    case Owner =/= Uid andalso (not is_staff(User)) of
+        true -> fail(<<"Only the thread's author can close its poll.">>, 403);
+        false -> ok
+    end,
+    CInt = case Closed of true -> 1; false -> 0 end,
+    lyn_db:execute(<<"UPDATE polls SET closed = ?, closes_at = CASE WHEN ? = 0 THEN NULL ELSE closes_at END WHERE id = ?">>, [CInt, CInt, PollId]),
+    poll_view(PollId, Uid).
+
+mark_read(UserId, ThreadId, Number) ->
+    lyn_db:execute(
+        <<"INSERT INTO thread_reads (user_id, thread_id, last_number) VALUES (?, ?, ?) "
+          "ON CONFLICT (user_id, thread_id) DO UPDATE SET last_number = MAX(last_number, excluded.last_number)">>,
+        [UserId, ThreadId, Number]
+    ),
+    lyn_db:execute(
+        <<"UPDATE notifications SET read_at = ? WHERE user_id = ? AND thread_id = ? AND read_at IS NULL "
+          "AND post_id IN (SELECT id FROM posts WHERE thread_id = ? AND number <= ?)">>,
+        [forum_format:now_ts(), UserId, ThreadId, ThreadId, Number]
+    ),
+    ok.
+
+record_view(ThreadId, ViewerKey) ->
+    #{changes := Ch} = lyn_db:execute(<<"INSERT OR IGNORE INTO thread_views (thread_id, viewer) VALUES (?, ?)">>, [ThreadId, ViewerKey]),
+    case Ch > 0 of
+        true ->
+            lyn_db:execute(<<"UPDATE threads SET view_count = view_count + 1 WHERE id = ?">>, [ThreadId]),
+            recompute_hot(ThreadId),
+            case lyn_db:query_one(<<"SELECT user_id, view_count FROM threads WHERE id = ?">>, [ThreadId]) of
+                #{<<"user_id">> := Owner, <<"view_count">> := 50} -> award_badges(Owner);
+                _ -> ok
+            end;
+        false -> ok
+    end.
+
+thread_pulse(ThreadId, AfterNumber) ->
+    Rows = lyn_db:query(
+        <<"SELECT p.number, u.username, u.display_name, u.hue FROM posts p JOIN users u ON u.id = p.user_id "
+          "WHERE p.thread_id = ? AND p.number > ? AND p.deleted_at IS NULL ORDER BY p.number">>,
+        [ThreadId, AfterNumber]
+    ),
+    LastNum = case Rows of
+        [] -> AfterNumber;
+        _ -> maps:get(<<"number">>, lists:last(Rows))
+    end,
+    Authors = lists:usort([maps:get(<<"display_name">>, R) || R <- Rows]),
+    #{
+        <<"count">> => length(Rows),
+        <<"lastNumber">> => LastNum,
+        <<"authors">> => Authors,
+        <<"checkedAt">> => forum_format:now_ts()
+    }.
+
+%% ============================================================================
+%% Revisions & Word-level LCS Diff
+%% ============================================================================
+
+post_revisions(PostId) ->
+    Post = case lyn_db:query_one(<<"SELECT body, edited_at, user_id FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    Revs = lyn_db:query(
+        <<"SELECT r.*, u.display_name FROM post_revisions r JOIN users u ON u.id = r.editor_id WHERE post_id = ? ORDER BY r.id DESC">>,
+        [PostId]
+    ),
+    {OutRev, _} = lists:foldl(
+        fun(R, {Acc, Newer}) ->
+            OldBody = maps:get(<<"body">>, R),
+            Entry = #{
+                <<"editor">> => maps:get(<<"display_name">>, R),
+                <<"reason">> => maps:get(<<"reason">>, R),
+                <<"createdAt">> => maps:get(<<"created_at">>, R),
+                <<"when">> => forum_format:utc_rev_when(maps:get(<<"created_at">>, R)),
+                <<"ops">> => word_diff(OldBody, Newer)
+            },
+            {[Entry | Acc], OldBody}
+        end,
+        {[], maps:get(<<"body">>, Post)},
+        Revs
+    ),
+    lists:reverse(OutRev).
+
+word_diff(Old, New) ->
+    A0 = split_words(Old),
+    B0 = split_words(New),
+    {Pre, A1, B1} = strip_prefix(A0, B0, []),
+    {Suf, A2, B2} = strip_suffix(A1, B1),
+    Ops0 = case Pre of [] -> []; _ -> [{<<"=">>, iolist_to_binary(Pre)}] end,
+    Mid = lcs_diff(A2, B2),
+    Ops1 = Ops0 ++ Mid ++ case Suf of [] -> []; _ -> [{<<"=">>, iolist_to_binary(Suf)}] end,
+    Merged = merge_diff_ops(Ops1, []),
+    [#{<<"t">> => T, <<"s">> => S} || {T, S} <- Merged].
+
+split_words(Bin) ->
+    [W || W <- re:split(Bin, <<"(\\s+)">>, [{return, binary}, trim]), W =/= <<>>].
+
+strip_prefix([H | T1], [H | T2], Acc) -> strip_prefix(T1, T2, [H | Acc]);
+strip_prefix(A, B, Acc) -> {lists:reverse(Acc), A, B}.
+
+strip_suffix(A, B) ->
+    {SufRev, RA, RB} = strip_prefix(lists:reverse(A), lists:reverse(B), []),
+    {lists:reverse(SufRev), lists:reverse(RA), lists:reverse(RB)}.
+
+lcs_diff([], []) -> [];
+lcs_diff(A, []) -> [{<<"-">>, iolist_to_binary(A)}];
+lcs_diff([], B) -> [{<<"+">>, iolist_to_binary(B)}];
+lcs_diff(A, B) ->
+    N = length(A),
+    M = length(B),
+    case N * M > 40000 of
+        true -> [{<<"-">>, iolist_to_binary(A)}, {<<"+">>, iolist_to_binary(B)}];
+        false ->
+            AT = list_to_tuple(A),
+            BT = list_to_tuple(B),
+            Table = build_lcs_table(AT, BT, N, M),
+            walk_lcs(AT, BT, Table, 1, 1, N, M, [])
+    end.
+
+build_lcs_table(AT, BT, N, M) ->
+    lists:foldl(
+        fun(I, MapI) ->
+            Ai = element(I, AT),
+            lists:foldl(
+                fun(J, MapJ) ->
+                    Val = case Ai =:= element(J, BT) of
+                        true -> maps:get({I + 1, J + 1}, MapJ, 0) + 1;
+                        false -> max(maps:get({I + 1, J}, MapJ, 0), maps:get({I, J + 1}, MapJ, 0))
+                    end,
+                    MapJ#{{I, J} => Val}
+                end,
+                MapI,
+                lists:seq(M, 1, -1)
+            )
+        end,
+        #{},
+        lists:seq(N, 1, -1)
+    ).
+
+walk_lcs(_AT, _BT, _Tab, I, J, N, M, Acc) when I > N, J > M ->
+    lists:reverse(Acc);
+walk_lcs(AT, BT, Tab, I, J, N, M, Acc) when I > N ->
+    walk_lcs(AT, BT, Tab, I, J + 1, N, M, [{<<"+">>, element(J, BT)} | Acc]);
+walk_lcs(AT, BT, Tab, I, J, N, M, Acc) when J > M ->
+    walk_lcs(AT, BT, Tab, I + 1, J, N, M, [{<<"-">>, element(I, AT)} | Acc]);
+walk_lcs(AT, BT, Tab, I, J, N, M, Acc) ->
+    Ai = element(I, AT),
+    Bj = element(J, BT),
+    case Ai =:= Bj of
+        true -> walk_lcs(AT, BT, Tab, I + 1, J + 1, N, M, [{<<"=">>, Ai} | Acc]);
+        false ->
+            case maps:get({I + 1, J}, Tab, 0) >= maps:get({I, J + 1}, Tab, 0) of
+                true -> walk_lcs(AT, BT, Tab, I + 1, J, N, M, [{<<"-">>, Ai} | Acc]);
+                false -> walk_lcs(AT, BT, Tab, I, J + 1, N, M, [{<<"+">>, Bj} | Acc])
+            end
+    end.
+
+merge_diff_ops([], Acc) -> lists:reverse(Acc);
+merge_diff_ops([{T, S} | Rest], [{T, Prev} | Acc]) ->
+    merge_diff_ops(Rest, [{T, <<Prev/binary, S/binary>>} | Acc]);
+merge_diff_ops([Op | Rest], Acc) ->
+    merge_diff_ops(Rest, [Op | Acc]).
+
+%% ============================================================================
+%% Tags, Stats, Profiles
+%% ============================================================================
+
+all_tags(Viewer) ->
+    Visible = visible_category_ids(Viewer),
+    Rows = lyn_db:query(
+        <<"SELECT g.name, g.description, COUNT(t.id) AS n, SUM(CASE WHEN t.created_at >= ? THEN 1 ELSE 0 END) AS recent "
+          "FROM tags g JOIN thread_tags tt ON tt.tag_id = g.id JOIN threads t ON t.id = tt.thread_id "
+          "WHERE t.deleted_at IS NULL AND t.category_id IN (", (marks(Visible))/binary, ") "
+          "GROUP BY g.id ORDER BY n DESC, g.name">>,
+        [forum_format:now_ts() - 14 * 86400 | Visible]
+    ),
+    [#{
+        <<"name">> => maps:get(<<"name">>, R),
+        <<"description">> => maps:get(<<"description">>, R),
+        <<"count">> => maps:get(<<"n">>, R),
+        <<"recent">> => maps:get(<<"recent">>, R)
+    } || R <- Rows].
+
+trending_tags(Viewer, Limit) ->
+    Tags = all_tags(Viewer),
+    Sorted = lists:sort(
+        fun(A, B) ->
+            {maps:get(<<"recent">>, A), maps:get(<<"count">>, A)} >= {maps:get(<<"recent">>, B), maps:get(<<"count">>, B)}
+        end,
+        Tags
+    ),
+    lists:sublist(Sorted, Limit).
+
+tag_description(Name) ->
+    case lyn_db:query_one(<<"SELECT description FROM tags WHERE name = ?">>, [forum_format:to_bin(Name)]) of
+        undefined -> undefined;
+        #{<<"description">> := D} -> D
+    end.
+
+forum_stats() ->
+    Now = forum_format:now_ts(),
+    #{<<"n">> := Users} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM users">>),
+    #{<<"n">> := Threads} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM threads WHERE deleted_at IS NULL">>),
+    #{<<"n">> := Posts} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM posts WHERE deleted_at IS NULL">>),
+    #{<<"n">> := Solved} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM threads WHERE solved_post_id IS NOT NULL AND deleted_at IS NULL">>),
+    #{<<"n">> := Online} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM users WHERE last_seen_at >= ?">>, [Now - 900]),
+    #{<<"n">> := Today} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM posts WHERE created_at >= ? AND deleted_at IS NULL">>, [Now - 86400]),
+    Newest = case lyn_db:query_one(<<"SELECT username, display_name, hue FROM users ORDER BY created_at DESC, id DESC LIMIT 1">>) of
+        undefined -> undefined;
+        R -> user_ref(maps:get(<<"username">>, R), maps:get(<<"display_name">>, R), maps:get(<<"hue">>, R))
+    end,
+    #{
+        <<"users">> => Users,
+        <<"threads">> => Threads,
+        <<"posts">> => Posts,
+        <<"solved">> => Solved,
+        <<"online">> => Online,
+        <<"postsToday">> => Today,
+        <<"newest">> => Newest
+    }.
+
+user_posts(UserId, Viewer, Sort, Limit) ->
+    Visible = visible_category_ids(Viewer),
+    Order = case Sort of <<"top">> -> <<"p.score DESC, p.created_at DESC">>; _ -> <<"p.created_at DESC">> end,
+    Rows = lyn_db:query(
+        <<"SELECT p.*, t.title, t.solved_post_id, c.name AS c_name, c.color AS c_color, c.slug AS c_slug "
+          "FROM posts p JOIN threads t ON t.id = p.thread_id JOIN categories c ON c.id = t.category_id "
+          "WHERE p.user_id = ? AND p.deleted_at IS NULL AND p.hidden_reason IS NULL AND t.deleted_at IS NULL "
+          "AND t.category_id IN (", (marks(Visible))/binary, ") ORDER BY ", Order/binary, " LIMIT ?">>,
+        [UserId | Visible] ++ [Limit]
+    ),
+    [#{
+        <<"id">> => maps:get(<<"id">>, P),
+        <<"threadId">> => maps:get(<<"thread_id">>, P),
+        <<"title">> => maps:get(<<"title">>, P),
+        <<"number">> => maps:get(<<"number">>, P),
+        <<"excerpt">> => forum_markdown:excerpt(maps:get(<<"body">>, P), 240),
+        <<"score">> => maps:get(<<"score">>, P),
+        <<"createdAt">> => maps:get(<<"created_at">>, P),
+        <<"isSolution">> => maps:get(<<"solved_post_id">>, P) =:= maps:get(<<"id">>, P),
+        <<"category">> => #{
+            <<"name">> => maps:get(<<"c_name">>, P),
+            <<"color">> => maps:get(<<"c_color">>, P),
+            <<"slug">> => maps:get(<<"c_slug">>, P)
+        }
+    } || P <- Rows].
+
+user_top_tags(UserId, Limit) ->
+    Rows = lyn_db:query(
+        <<"SELECT g.name, COUNT(*) AS n, SUM(p.score) AS s "
+          "FROM posts p JOIN thread_tags tt ON tt.thread_id = p.thread_id JOIN tags g ON g.id = tt.tag_id "
+          "WHERE p.user_id = ? AND p.deleted_at IS NULL GROUP BY g.id ORDER BY s DESC, n DESC LIMIT ?">>,
+        [UserId, Limit]
+    ),
+    [#{<<"name">> => maps:get(<<"name">>, R), <<"posts">> => maps:get(<<"n">>, R), <<"score">> => maps:get(<<"s">>, R)} || R <- Rows].
+
+posting_grid(UserId) ->
+    Rows = lyn_db:query(
+        <<"SELECT CAST(strftime('%w', created_at, 'unixepoch') AS INTEGER) AS d, "
+          "CAST(strftime('%H', created_at, 'unixepoch') AS INTEGER) AS h, COUNT(*) AS n "
+          "FROM posts WHERE user_id = ? AND created_at >= ? AND deleted_at IS NULL GROUP BY d, h">>,
+        [UserId, forum_format:now_ts() - 120 * 86400]
+    ),
+    Counts = maps:from_list([{{maps:get(<<"d">>, R), maps:get(<<"h">>, R)}, maps:get(<<"n">>, R)} || R <- Rows]),
+    [[maps:get({D, H}, Counts, 0) || H <- lists:seq(0, 23)] || D <- lists:seq(0, 6)].
+
+%% ============================================================================
+%% Notifications
+%% ============================================================================
+
+notify(UserId, Type, ActorId, ThreadId, PostId, Detail) ->
+    case ActorId =/= undefined andalso ActorId =:= UserId of
+        true -> ok;
+        false ->
+            lyn_db:execute(
+                <<"INSERT INTO notifications (user_id, type, actor_id, thread_id, post_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)">>,
+                [UserId, Type, ActorId, ThreadId, PostId, Detail, forum_format:now_ts()]
+            ),
+            ok
+    end.
+
+notify_new_post(Post, Thread, Refs) ->
+    AuthorId = maps:get(<<"user_id">>, Post),
+    Tid = maps:get(<<"id">>, Thread),
+    Pid = maps:get(<<"id">>, Post),
+    Prio = fun(<<"mention">>) -> 5; (<<"quote">>) -> 4; (<<"reply_post">>) -> 3; (<<"reply">>) -> 2; (<<"watching">>) -> 1 end,
+    Want = fun(Uid, Type, Acc) ->
+        case maps:find(Uid, Acc) of
+            {ok, Prev} -> case Prio(Type) > Prio(Prev) of true -> Acc#{Uid => Type}; false -> Acc end;
+            error -> Acc#{Uid => Type}
+        end
+    end,
+    T0 = #{},
+    Mentions = maps:get(<<"mentions">>, Refs, []),
+    T1 = case Mentions of
+        [] -> T0;
+        _ ->
+            MRows = lyn_db:query(<<"SELECT id, notify_mentions FROM users WHERE username IN (", (marks(Mentions))/binary, ")">>, Mentions),
+            lists:foldl(fun(#{<<"id">> := Uid, <<"notify_mentions">> := 1}, A) -> Want(Uid, <<"mention">>, A); (_, A) -> A end, T0, MRows)
+    end,
+    Quotes = maps:get(<<"quotes">>, Refs, []),
+    T2 = case Quotes of
+        [] -> T1;
+        _ ->
+            QRows = lyn_db:query(<<"SELECT user_id FROM posts WHERE id IN (", (marks(Quotes))/binary, ")">>, Quotes),
+            lists:foldl(fun(#{<<"user_id">> := Uid}, A) -> Want(Uid, <<"quote">>, A) end, T1, QRows)
+    end,
+    T3 = case maps:get(<<"reply_to_id">>, Post) of
+        undefined -> T2;
+        Rid ->
+            case lyn_db:query_one(<<"SELECT user_id FROM posts WHERE id = ?">>, [Rid]) of
+                #{<<"user_id">> := Uid} -> Want(Uid, <<"reply_post">>, T2);
+                undefined -> T2
+            end
+    end,
+    T4 = case maps:get(<<"number">>, Post) > 1 of
+        true -> Want(maps:get(<<"user_id">>, Thread), <<"reply">>, T3);
+        false -> T3
+    end,
+    WatchRows = lyn_db:query(<<"SELECT user_id FROM subscriptions WHERE thread_id = ? AND level = 'watching'">>, [Tid]),
+    T5 = lists:foldl(fun(#{<<"user_id">> := Uid}, A) -> Want(Uid, <<"watching">>, A) end, T4, WatchRows),
+    Muted = [maps:get(<<"user_id">>, R) || R <- lyn_db:query(<<"SELECT user_id FROM subscriptions WHERE thread_id = ? AND level = 'muted'">>, [Tid])],
+    Now = forum_format:now_ts(),
+    maps:foreach(
+        fun(Uid, Type) ->
+            Skip = (Uid =:= AuthorId) orelse (lists:member(Uid, Muted) andalso Type =/= <<"mention">>),
+            case Skip of
+                true -> ok;
+                false ->
+                    lyn_db:execute(
+                        <<"INSERT INTO notifications (user_id, type, actor_id, thread_id, post_id, detail, created_at) VALUES (?, ?, ?, ?, ?, '', ?)">>,
+                        [Uid, Type, AuthorId, Tid, Pid, Now]
+                    )
+            end
+        end,
+        T5
+    ).
+
+notify_reaction(PostOwner, ActorId, ThreadId, PostId, Emoji) ->
+    case PostOwner =:= ActorId of
+        true -> ok;
+        false ->
+            case lyn_db:query_one(<<"SELECT notify_reactions FROM users WHERE id = ?">>, [PostOwner]) of
+                #{<<"notify_reactions">> := 1} ->
+                    case lyn_db:query_one(<<"SELECT id, detail FROM notifications WHERE user_id = ? AND type = 'reaction' AND post_id = ? AND read_at IS NULL">>, [PostOwner, PostId]) of
+                        #{<<"id">> := Nid, <<"detail">> := Detail} ->
+                            Parts = binary:split(Detail, <<" ">>, [global, trim_all]),
+                            Next = case lists:member(Emoji, Parts) of
+                                true -> Detail;
+                                false -> iolist_to_binary(lists:join(<<" ">>, Parts ++ [Emoji]))
+                            end,
+                            lyn_db:execute(<<"UPDATE notifications SET actor_id = ?, detail = ?, created_at = ? WHERE id = ?">>, [ActorId, Next, forum_format:now_ts(), Nid]);
+                        undefined ->
+                            notify(PostOwner, <<"reaction">>, ActorId, ThreadId, PostId, Emoji)
+                    end;
+                _ -> ok
+            end
+    end.
+
+unread_counts(UserId) ->
+    #{<<"n">> := Notifs} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL">>, [UserId]),
+    #{<<"n">> := Msgs} = lyn_db:query_one(
+        <<"SELECT COUNT(*) AS n FROM conversation_members cm JOIN messages m ON m.conversation_id = cm.conversation_id "
+          "WHERE cm.user_id = ? AND m.id > cm.last_read_id AND m.user_id != ?">>,
+        [UserId, UserId]
+    ),
+    #{<<"notifications">> => Notifs, <<"messages">> => Msgs}.
+
+notification_list(UserId, Filter, Limit) ->
+    Where = case Filter of
+        <<"unread">> -> <<"AND n.read_at IS NULL">>;
+        <<"replies">> -> <<"AND n.type IN ('reply', 'reply_post', 'quote', 'watching')">>;
+        <<"mentions">> -> <<"AND n.type = 'mention'">>;
+        <<"other">> -> <<"AND n.type IN ('reaction', 'accepted', 'badge', 'trust', 'mod')">>;
+        _ -> <<>>
+    end,
+    Rows = lyn_db:query(
+        <<"SELECT n.*, a.username AS actor_username, a.display_name AS actor_name, a.hue AS actor_hue, t.title "
+          "FROM notifications n LEFT JOIN users a ON a.id = n.actor_id LEFT JOIN threads t ON t.id = n.thread_id "
+          "WHERE n.user_id = ? ", Where/binary, " ORDER BY n.id DESC LIMIT ?">>,
+        [UserId, Limit]
+    ),
+    UserRow = user_by_id(UserId),
+    MyLower = case UserRow of
+        #{<<"username">> := Un} -> string:lowercase(Un);
+        _ -> <<>>
+    end,
+    BMap = badges_map(),
+    Now = forum_format:now_ts(),
+    lists:map(
+        fun(N) ->
+            Type = maps:get(<<"type">>, N),
+            RawDet = maps:get(<<"detail">>, N),
+            Detail = case Type of
+                <<"badge">> ->
+                    {BName, _, _, BIcon} = maps:get(RawDet, BMap, {RawDet, <<>>, <<"bronze">>, <<"🏅">>}),
+                    <<BIcon/binary, " ", BName/binary>>;
+                _ -> RawDet
+            end,
+            Actor = case maps:get(<<"actor_username">>, N) of
+                undefined -> undefined;
+                AUn -> user_ref(AUn, maps:get(<<"actor_name">>, N), maps:get(<<"actor_hue">>, N))
+            end,
+            ActorName = case Actor of undefined -> <<"Agora">>; A -> maps:get(<<"name">>, A) end,
+            PostId = maps:get(<<"post_id">>, N),
+            ThreadId = maps:get(<<"thread_id">>, N),
+            Href = if
+                PostId =/= undefined -> <<"/p/", (integer_to_binary(PostId))/binary>>;
+                ThreadId =/= undefined -> <<"/t/", (integer_to_binary(ThreadId))/binary>>;
+                Type =:= <<"badge">> orelse Type =:= <<"trust">> -> <<"/u/", MyLower/binary, "?tab=badges">>;
+                true -> <<"/notifications">>
+            end,
+            Title = case maps:get(<<"title">>, N) of undefined -> <<>>; T -> T end,
+            CreatedAt = maps:get(<<"created_at">>, N),
+            #{
+                <<"id">> => maps:get(<<"id">>, N),
+                <<"type">> => Type,
+                <<"icon">> => forum_format:notif_icon(Type),
+                <<"text">> => forum_format:notif_text(Type, ActorName, Detail),
+                <<"actor">> => Actor,
+                <<"threadId">> => ThreadId,
+                <<"postId">> => PostId,
+                <<"title">> => Title,
+                <<"detail">> => Detail,
+                <<"createdAt">> => CreatedAt,
+                <<"ago">> => forum_format:ago(CreatedAt, Now),
+                <<"read">> => maps:get(<<"read_at">>, N) =/= undefined,
+                <<"href">> => Href
+            }
+        end,
+        Rows
+    ).
+
+mark_notifications_read(UserId, []) ->
+    lyn_db:execute(<<"UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL">>, [forum_format:now_ts(), UserId]),
+    ok;
+mark_notifications_read(UserId, Ids0) ->
+    Ids = [forum_format:to_int(I, 0) || I <- Ids0],
+    lyn_db:execute(
+        <<"UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (", (marks(Ids))/binary, ")">>,
+        [forum_format:now_ts(), UserId | Ids]
+    ),
+    ok.
+
+%% ============================================================================
+%% FTS5 Search & Typeahead
+%% ============================================================================
+
+index_post(PostId) ->
+    lyn_db:execute(<<"DELETE FROM search_index WHERE post_id = ?">>, [PostId]),
+    case lyn_db:query_one(
+        <<"SELECT p.*, t.title, t.first_post_id, u.username FROM posts p JOIN threads t ON t.id = p.thread_id JOIN users u ON u.id = p.user_id WHERE p.id = ?">>,
+        [PostId]
+    ) of
+        #{<<"deleted_at">> := undefined, <<"hidden_reason">> := undefined} = P ->
+            IsFirst = maps:get(<<"first_post_id">>, P) =:= PostId,
+            IdxTitle = case IsFirst of true -> maps:get(<<"title">>, P); false -> <<>> end,
+            Kind = case IsFirst of true -> <<"thread">>; false -> <<"post">> end,
+            lyn_db:execute(
+                <<"INSERT INTO search_index (title, body, author, kind, post_id, thread_id) VALUES (?, ?, ?, ?, ?, ?)">>,
+                [IdxTitle, forum_markdown:plain_text(maps:get(<<"body">>, P)), maps:get(<<"username">>, P), Kind, PostId, maps:get(<<"thread_id">>, P)]
+            );
+        _ -> ok
+    end.
+
+unindex_thread(ThreadId) ->
+    lyn_db:execute(<<"DELETE FROM search_index WHERE thread_id = ?">>, [ThreadId]),
+    ok.
+
+parse_search(Q0) ->
+    Q = forum_format:to_bin(Q0),
+    Toks = case re:run(Q, <<"(-?)\"([^\"]+)\"|(\\S+)">>, [global, {capture, [1, 2, 3], binary}]) of
+        {match, Ms} -> Ms;
+        nomatch -> []
+    end,
+    Init = #{<<"author">> => <<>>, <<"tag">> => <<>>, <<"category">> => <<>>, <<"is">> => [], <<"after">> => 0, <<"parts">> => [], <<"words">> => []},
+    Parsed = lists:foldl(fun parse_search_tok/2, Init, Toks),
+    Parts0 = maps:get(<<"parts">>, Parsed),
+    Pos = [P || P <- Parts0, binary:match(P, <<"NOT ">>) =/= {0, 4}],
+    Neg = [P || P <- Parts0, binary:match(P, <<"NOT ">>) =:= {0, 4}],
+    Terms = case Pos of
+        [] -> <<>>;
+        _ -> iolist_to_binary(lists:join(<<" ">>, Pos ++ Neg))
+    end,
+    maps:remove(<<"parts">>, Parsed#{<<"terms">> => Terms}).
+
+parse_search_tok([NegSign, Phrase, _], Acc) when Phrase =/= <<>> ->
+    Clean = binary:replace(Phrase, <<"\"">>, <<>>, [global]),
+    Part = case NegSign of
+        <<"-">> -> <<"NOT \"", Clean/binary, "\"">>;
+        _ -> <<"\"", Clean/binary, "\"">>
+    end,
+    Words = case NegSign of
+        <<"-">> -> maps:get(<<"words">>, Acc);
+        _ -> maps:get(<<"words">>, Acc) ++ binary:split(Clean, <<" ">>, [global, trim_all])
+    end,
+    Acc#{<<"parts">> => maps:get(<<"parts">>, Acc) ++ [Part], <<"words">> => Words};
+parse_search_tok([_, _, Tok], Acc) ->
+    case re:run(Tok, <<"^(author|user|by|tag|in|is|after):(.+)$">>, [caseless, {capture, [1, 2], binary}]) of
+        {match, [Key0, Val0]} ->
+            Key = string:lowercase(Key0),
+            Val = string:lowercase(Val0),
+            case Key of
+                <<"author">> -> Acc#{<<"author">> => string:trim(Val, leading, "@")};
+                <<"user">> -> Acc#{<<"author">> => string:trim(Val, leading, "@")};
+                <<"by">> -> Acc#{<<"author">> => string:trim(Val, leading, "@")};
+                <<"tag">> -> Acc#{<<"tag">> => Val};
+                <<"in">> -> Acc#{<<"category">> => Val};
+                <<"is">> -> Acc#{<<"is">> => maps:get(<<"is">>, Acc) ++ [Val]};
+                <<"after">> -> Acc#{<<"after">> => forum_format:parse_ymd_ts(Val)};
+                _ -> Acc
+            end;
+        nomatch ->
+            {IsNeg, Raw} = case Tok of
+                <<"-", R/binary>> when byte_size(R) > 0 -> {true, R};
+                _ -> {false, Tok}
+            end,
+            Word0 = re:replace(Raw, <<"[^A-Za-z0-9_*]">>, <<>>, [global, {return, binary}]),
+            Word = re:replace(Word0, <<"\\*+">>, <<"*">>, [global, {return, binary}]),
+            case Word of
+                <<>> -> Acc;
+                <<"*">> -> Acc;
+                _ ->
+                    HasStar = binary:last(Word) =:= $*,
+                    Core = string:trim(Word, trailing, "*"),
+                    case Core of
+                        <<>> -> Acc;
+                        _ ->
+                            Quoted = case HasStar of
+                                true -> <<"\"", Core/binary, "\"*">>;
+                                false -> <<"\"", Core/binary, "\"">>
+                            end,
+                            Part = case IsNeg of true -> <<"NOT ", Quoted/binary>>; false -> Quoted end,
+                            Words = case IsNeg of true -> maps:get(<<"words">>, Acc); false -> maps:get(<<"words">>, Acc) ++ [Core] end,
+                            Acc#{<<"parts">> => maps:get(<<"parts">>, Acc) ++ [Part], <<"words">> => Words}
+                    end
+            end
+    end.
+
+mark_snippet(Bin) ->
+    Esc = lyn_html:escape(Bin),
+    S1 = binary:replace(Esc, <<1>>, <<"<mark>">>, [global]),
+    binary:replace(S1, <<2>>, <<"</mark>">>, [global]).
+
+search_forum(Q0, VisibleCatIds, Sort, Page0, PerPage, CatSlug0, Author0, Tag0) ->
+    T0 = erlang:monotonic_time(microsecond),
+    Parsed0 = parse_search(Q0),
+    Parsed1 = case CatSlug0 of <<>> -> Parsed0; C -> Parsed0#{<<"category">> => C} end,
+    Parsed2 = case Author0 of <<>> -> Parsed1; A -> Parsed1#{<<"author">> => A} end,
+    Parsed = case Tag0 of <<>> -> Parsed2; Tg -> Parsed2#{<<"tag">> => Tg} end,
+    Terms = maps:get(<<"terms">>, Parsed),
+    Auth = maps:get(<<"author">>, Parsed),
+    Tag = maps:get(<<"tag">>, Parsed),
+    Cat = maps:get(<<"category">>, Parsed),
+    IsList = maps:get(<<"is">>, Parsed),
+    After = maps:get(<<"after">>, Parsed),
+    Page = max(1, Page0),
+    case Terms =:= <<>> andalso Auth =:= <<>> andalso Tag =:= <<>> andalso Cat =:= <<>> andalso IsList =:= [] of
+        true ->
+            #{<<"results">> => [], <<"total">> => 0, <<"parsed">> => Parsed, <<"tookMs">> => 0.0};
+        false ->
+            W0 = [<<"t.deleted_at IS NULL">>, <<"p.deleted_at IS NULL">>, <<"p.hidden_reason IS NULL">>,
+                  <<"t.category_id IN (", (marks(VisibleCatIds))/binary, ")">>],
+            P0 = VisibleCatIds,
+            {From, Select, W1, P1} = case Terms of
+                <<>> ->
+                    {
+                        <<"posts p JOIN threads t ON t.id = p.thread_id">>,
+                        <<"p.id AS post_id, p.thread_id, p.number, p.created_at, p.score, p.body, NULL AS snip, NULL AS tsnip, 0 AS rank">>,
+                        W0, P0
+                    };
+                _ ->
+                    {
+                        <<"search_index s JOIN posts p ON p.id = s.post_id JOIN threads t ON t.id = p.thread_id">>,
+                        <<"p.id AS post_id, p.thread_id, p.number, p.created_at, p.score, p.body, "
+                          "snippet(search_index, 1, char(1), char(2), ' … ', 24) AS snip, "
+                          "highlight(search_index, 0, char(1), char(2)) AS tsnip, "
+                          "bm25(search_index, 6.0, 1.0) AS rank">>,
+                        W0 ++ [<<"search_index MATCH ?">>], P0 ++ [Terms]
+                    }
+            end,
+            {W2, P2} = case Auth of
+                <<>> -> {W1, P1};
+                _ -> {W1 ++ [<<"p.user_id = (SELECT id FROM users WHERE username = ?)">>], P1 ++ [Auth]}
+            end,
+            {W3, P3} = case Tag of
+                <<>> -> {W2, P2};
+                _ -> {W2 ++ [<<"t.id IN (SELECT tt.thread_id FROM thread_tags tt JOIN tags g ON g.id = tt.tag_id WHERE g.name = ?)">>], P2 ++ [Tag]}
+            end,
+            {W4, P4} = case Cat of
+                <<>> -> {W3, P3};
+                _ -> {W3 ++ [<<"(t.category_id IN (SELECT id FROM categories WHERE slug = ? OR parent_id = (SELECT id FROM categories WHERE slug = ?)))">>], P3 ++ [Cat, Cat]}
+            end,
+            {W5, P5} = case After > 0 of
+                true -> {W4 ++ [<<"p.created_at >= ?">>], P4 ++ [After]};
+                false -> {W4, P4}
+            end,
+            W6 = lists:foldl(
+                fun(Flag, Acc) ->
+                    Cond = case Flag of
+                        <<"solved">> -> <<"t.solved_post_id IS NOT NULL">>;
+                        <<"unsolved">> -> <<"t.solved_post_id IS NULL">>;
+                        <<"unanswered">> -> <<"t.reply_count = 0">>;
+                        <<"thread">> -> <<"p.id = t.first_post_id">>;
+                        <<"first">> -> <<"p.id = t.first_post_id">>;
+                        <<"pinned">> -> <<"t.pinned = 1">>;
+                        _ -> <<"1 = 1">>
+                    end,
+                    Acc ++ [Cond]
+                end,
+                W5,
+                IsList
+            ),
+            Order = case Sort of
+                <<"new">> -> <<"p.created_at DESC">>;
+                <<"top">> -> <<"p.score DESC, p.created_at DESC">>;
+                _ -> case Terms of <<>> -> <<"p.created_at DESC">>; _ -> <<"rank ASC, p.score DESC">> end
+            end,
+            WhereSql = iolist_to_binary(lists:join(<<" AND ">>, W6)),
+            #{<<"n">> := Total} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM ", From/binary, " WHERE ", WhereSql/binary>>, P5),
+            Rows = lyn_db:query(
+                <<"SELECT ", Select/binary, ", t.title, t.solved_post_id, t.reply_count, t.category_id, "
+                  "u.username, u.display_name, u.hue, c.name AS category_name, c.color AS category_color, c.slug AS category_slug "
+                  "FROM ", From/binary, " JOIN users u ON u.id = p.user_id JOIN categories c ON c.id = t.category_id "
+                  "WHERE ", WhereSql/binary, " ORDER BY ", Order/binary, " LIMIT ? OFFSET ?">>,
+                P5 ++ [PerPage, (Page - 1) * PerPage]
+            ),
+            Results = lists:map(
+                fun(R) ->
+                    TitleHtml = case maps:get(<<"tsnip">>, R) of
+                        undefined -> lyn_html:escape(maps:get(<<"title">>, R));
+                        <<>> -> lyn_html:escape(maps:get(<<"title">>, R));
+                        TS -> mark_snippet(TS)
+                    end,
+                    SnipHtml = case maps:get(<<"snip">>, R) of
+                        undefined -> lyn_html:escape(string:slice(forum_markdown:plain_text(maps:get(<<"body">>, R)), 0, 220));
+                        SN -> mark_snippet(SN)
+                    end,
+                    Pid = maps:get(<<"post_id">>, R),
+                    SolvedId = maps:get(<<"solved_post_id">>, R),
+                    #{
+                        <<"postId">> => Pid,
+                        <<"threadId">> => maps:get(<<"thread_id">>, R),
+                        <<"number">> => maps:get(<<"number">>, R),
+                        <<"titleHtml">> => TitleHtml,
+                        <<"snippetHtml">> => SnipHtml,
+                        <<"titlePlain">> => forum_markdown:strip_tags(TitleHtml),
+                        <<"snippetPlain">> => forum_markdown:strip_tags(SnipHtml),
+                        <<"createdAt">> => maps:get(<<"created_at">>, R),
+                        <<"score">> => maps:get(<<"score">>, R),
+                        <<"solved">> => SolvedId =/= undefined,
+                        <<"isSolution">> => SolvedId =:= Pid,
+                        <<"replies">> => maps:get(<<"reply_count">>, R),
+                        <<"author">> => user_ref(maps:get(<<"username">>, R), maps:get(<<"display_name">>, R), maps:get(<<"hue">>, R)),
+                        <<"category">> => #{
+                            <<"name">> => maps:get(<<"category_name">>, R),
+                            <<"color">> => maps:get(<<"category_color">>, R),
+                            <<"slug">> => maps:get(<<"category_slug">>, R)
+                        }
+                    }
+                end,
+                Rows
+            ),
+            TookMs = round((erlang:monotonic_time(microsecond) - T0) / 100.0) / 10.0,
+            #{<<"results">> => Results, <<"total">> => Total, <<"parsed">> => Parsed, <<"tookMs">> => TookMs}
+    end.
+
+mark_parts(Bin) ->
+    Chunks = binary:split(Bin, <<1>>, [global]),
+    {Parts, _} = lists:foldl(
+        fun(Chunk, {Acc, Idx}) ->
+            case Idx of
+                0 ->
+                    Acc1 = case Chunk of <<>> -> Acc; _ -> Acc ++ [#{<<"t">> => Chunk, <<"m">> => false}] end,
+                    {Acc1, 1};
+                _ ->
+                    case binary:split(Chunk, <<2>>) of
+                        [Hit, Rest] ->
+                            A1 = Acc ++ [#{<<"t">> => Hit, <<"m">> => true}],
+                            A2 = case Rest of <<>> -> A1; _ -> A1 ++ [#{<<"t">> => Rest, <<"m">> => false}] end,
+                            {A2, Idx + 1};
+                        [Hit] ->
+                            {Acc ++ [#{<<"t">> => Hit, <<"m">> => true}], Idx + 1}
+                    end
+            end
+        end,
+        {[], 0},
+        Chunks
+    ),
+    Parts.
+
+quick_suggest(Q0, VisibleCatIds) ->
+    Q = string:trim(forum_format:to_bin(Q0)),
+    case string:length(Q) < 2 of
+        true ->
+            #{<<"threads">> => [], <<"users">> => [], <<"tags">> => []};
+        false ->
+            Cleaned = re:replace(Q, <<"[^A-Za-z0-9_\\s]">>, <<" ">>, [global, {return, binary}]),
+            Words = binary:split(Cleaned, <<" ">>, [global, trim_all]),
+            Threads = case Words of
+                [] -> [];
+                _ ->
+                    InitW = lists:droplast(Words),
+                    LastW = lists:last(Words),
+                    MatchParts = [<<"\"", W/binary, "\"">> || W <- InitW] ++ [<<"\"", LastW/binary, "\"*">>],
+                    MatchExpr = <<"title : (", (iolist_to_binary(lists:join(<<" ">>, MatchParts)))/binary, ")">>,
+                    TRows = lyn_db:query(
+                        <<"SELECT s.thread_id, highlight(search_index, 0, char(1), char(2)) AS h, t.reply_count, t.solved_post_id "
+                          "FROM search_index s JOIN threads t ON t.id = s.thread_id "
+                          "WHERE search_index MATCH ? AND s.kind = 'thread' AND t.deleted_at IS NULL "
+                          "AND t.category_id IN (", (marks(VisibleCatIds))/binary, ") "
+                          "ORDER BY bm25(search_index, 6.0, 1.0) LIMIT 6">>,
+                        [MatchExpr | VisibleCatIds]
+                    ),
+                    [#{
+                        <<"id">> => maps:get(<<"thread_id">>, R),
+                        <<"parts">> => mark_parts(maps:get(<<"h">>, R)),
+                        <<"replies">> => maps:get(<<"reply_count">>, R),
+                        <<"solved">> => maps:get(<<"solved_post_id">>, R) =/= undefined
+                    } || R <- TRows]
+            end,
+            Plain = string:trim(Q, leading, "@#"),
+            TagRows = lyn_db:query(
+                <<"SELECT g.name, COUNT(tt.thread_id) AS n FROM tags g LEFT JOIN thread_tags tt ON tt.tag_id = g.id "
+                  "WHERE g.name LIKE ? GROUP BY g.id ORDER BY n DESC LIMIT 4">>,
+                [<<(string:lowercase(Plain))/binary, "%">>]
+            ),
+            #{
+                <<"threads">> => Threads,
+                <<"users">> => suggest_users(Plain, 3),
+                <<"tags">> => [#{<<"name">> => maps:get(<<"name">>, R), <<"count">> => maps:get(<<"n">>, R)} || R <- TagRows]
+            }
+    end.
+
+similar_threads(Title0, VisibleCatIds, Limit) ->
+    Stop = [<<"what">>, <<"when">>, <<"with">>, <<"from">>, <<"that">>, <<"this">>, <<"have">>, <<"does">>,
+            <<"there">>, <<"about">>, <<"should">>, <<"would">>, <<"which">>, <<"your">>],
+    Cleaned = string:lowercase(re:replace(forum_format:to_bin(Title0), <<"[^A-Za-z0-9\\s]">>, <<" ">>, [global, {return, binary}])),
+    Words = lists:sublist([W || W <- binary:split(Cleaned, <<" ">>, [global, trim_all]), byte_size(W) > 3, not lists:member(W, Stop)], 8),
+    case Words of
+        [] -> [];
+        _ ->
+            MatchExpr = <<"title : (", (iolist_to_binary(lists:join(<<" OR ">>, [<<"\"", W/binary, "\"">> || W <- Words])))/binary, ")">>,
+            Rows = lyn_db:query(
+                <<"SELECT s.thread_id, t.title, t.reply_count, t.solved_post_id "
+                  "FROM search_index s JOIN threads t ON t.id = s.thread_id "
+                  "WHERE search_index MATCH ? AND s.kind = 'thread' AND t.deleted_at IS NULL "
+                  "AND t.category_id IN (", (marks(VisibleCatIds))/binary, ") "
+                  "ORDER BY bm25(search_index, 6.0, 1.0) LIMIT ?">>,
+                [MatchExpr | VisibleCatIds] ++ [Limit]
+            ),
+            [#{
+                <<"id">> => maps:get(<<"thread_id">>, R),
+                <<"title">> => maps:get(<<"title">>, R),
+                <<"replies">> => maps:get(<<"reply_count">>, R),
+                <<"solved">> => maps:get(<<"solved_post_id">>, R) =/= undefined
+            } || R <- Rows]
+    end.
+
+%% ============================================================================
+%% Private Messages
+%% ============================================================================
+
+conversation_list(UserId) ->
+    Rows = lyn_db:query(
+        <<"SELECT c.*, cm.last_read_id, "
+          "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.id > cm.last_read_id AND m.user_id != ?) AS unread, "
+          "(SELECT body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_body, "
+          "(SELECT u.display_name FROM messages m JOIN users u ON u.id = m.user_id WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_author "
+          "FROM conversations c JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = ? "
+          "ORDER BY c.last_message_at DESC">>,
+        [UserId, UserId]
+    ),
+    [#{
+        <<"id">> => maps:get(<<"id">>, C),
+        <<"subject">> => maps:get(<<"subject">>, C),
+        <<"lastMessageAt">> => maps:get(<<"last_message_at">>, C),
+        <<"unread">> => maps:get(<<"unread">>, C),
+        <<"preview">> => forum_markdown:excerpt(case maps:get(<<"last_body">>, C) of undefined -> <<>>; B -> B end, 120),
+        <<"lastAuthor">> => case maps:get(<<"last_author">>, C) of undefined -> <<>>; A -> A end,
+        <<"members">> => conversation_members(maps:get(<<"id">>, C), UserId)
+    } || C <- Rows].
+
+conversation_members(ConversationId, ExceptUserId) ->
+    Rows = lyn_db:query(
+        <<"SELECT u.* FROM conversation_members cm JOIN users u ON u.id = cm.user_id WHERE cm.conversation_id = ? AND u.id != ? ORDER BY u.display_name">>,
+        [ConversationId, ExceptUserId]
+    ),
+    [user_ref(maps:get(<<"username">>, U), maps:get(<<"display_name">>, U), maps:get(<<"hue">>, U)) || U <- Rows].
+
+conversation_view(ConversationId, UserId) ->
+    case lyn_db:query_one(
+        <<"SELECT c.*, cm.last_read_id FROM conversations c JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = ? WHERE c.id = ?">>,
+        [UserId, ConversationId]
+    ) of
+        undefined -> undefined;
+        C ->
+            #{
+                <<"id">> => maps:get(<<"id">>, C),
+                <<"subject">> => maps:get(<<"subject">>, C),
+                <<"members">> => conversation_members(ConversationId, UserId),
+                <<"lastReadId">> => maps:get(<<"last_read_id">>, C),
+                <<"messages">> => messages_after(ConversationId, 0)
+            }
+    end.
+
+messages_after(ConversationId, AfterId) ->
+    Now = forum_format:now_ts(),
+    Rows = lyn_db:query(
+        <<"SELECT m.*, u.username, u.display_name, u.hue FROM messages m JOIN users u ON u.id = m.user_id "
+          "WHERE m.conversation_id = ? AND m.id > ? ORDER BY m.id">>,
+        [ConversationId, AfterId]
+    ),
+    [#{
+        <<"id">> => maps:get(<<"id">>, M),
+        <<"html">> => maps:get(<<"html">>, M),
+        <<"body">> => maps:get(<<"body">>, M),
+        <<"createdAt">> => maps:get(<<"created_at">>, M),
+        <<"ago">> => forum_format:ago(maps:get(<<"created_at">>, M), Now),
+        <<"author">> => user_ref(maps:get(<<"username">>, M), maps:get(<<"display_name">>, M), maps:get(<<"hue">>, M)),
+        <<"userId">> => maps:get(<<"user_id">>, M)
+    } || M <- Rows].
+
+mark_conversation_read(ConversationId, UserId) ->
+    lyn_db:execute(
+        <<"UPDATE conversation_members SET last_read_id = (SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?) WHERE conversation_id = ? AND user_id = ?">>,
+        [ConversationId, ConversationId, UserId]
+    ),
+    ok.
+
+start_conversation(User, Usernames0, Subject0, Body0) ->
+    case is_suspended(User) of
+        true -> fail(<<"Suspended accounts can't send messages.">>, 403);
+        false -> ok
+    end,
+    case maps:get(<<"trust_level">>, User) < 1 of
+        true -> fail(<<"Private messages unlock at trust level 1 (after 3 posts).">>, 403);
+        false -> ok
+    end,
+    Subject = string:trim(forum_format:to_bin(Subject0)),
+    Body = string:trim(forum_format:to_bin(Body0)),
+    case string:length(Subject) < 3 orelse string:length(Subject) > 100 of
+        true -> fail(<<"Subjects are 3 to 100 characters.">>);
+        false -> ok
+    end,
+    case string:length(Body) < 2 of
+        true -> fail(<<"Write a message.">>);
+        false -> ok
+    end,
+    Names = lists:usort([
+        Clean || Raw <- Usernames0,
+                 (Clean = string:lowercase(string:trim(string:trim(forum_format:to_bin(Raw)), leading, "@"))) =/= <<>>
+    ]),
+    case Names of
+        [] -> fail(<<"Add at least one recipient.">>);
+        _ when length(Names) > 8 -> fail(<<"Up to 8 people per conversation.">>);
+        _ -> ok
+    end,
+    Found = lyn_db:query(<<"SELECT id, username FROM users WHERE username IN (", (marks(Names))/binary, ")">>, Names),
+    FoundLower = [string:lowercase(maps:get(<<"username">>, U)) || U <- Found],
+    Missing = [N || N <- Names, not lists:member(N, FoundLower)],
+    case Missing of
+        [] -> ok;
+        _ -> fail(<<"No member named @", (iolist_to_binary(lists:join(<<", @">>, Missing)))/binary, ".">>)
+    end,
+    At = forum_format:now_ts(),
+    Uid = maps:get(<<"id">>, User),
+    lyn_db:transaction(fun() ->
+        Cid = lyn_db:insert_get_id(
+            <<"INSERT INTO conversations (subject, created_by, created_at, last_message_at) VALUES (?, ?, ?, ?)">>,
+            [Subject, Uid, At, At]
+        ),
+        Ids = lists:usort([Uid | [maps:get(<<"id">>, U) || U <- Found]]),
+        lists:foreach(fun(Id) -> lyn_db:execute(<<"INSERT INTO conversation_members (conversation_id, user_id) VALUES (?, ?)">>, [Cid, Id]) end, Ids),
+        add_message(User, Cid, Body),
+        Cid
+    end).
+
+add_message(User, ConversationId, Body0) ->
+    Uid = maps:get(<<"id">>, User),
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM conversation_members WHERE conversation_id = ? AND user_id = ?">>, [ConversationId, Uid]) of
+        undefined -> fail(<<"Conversation not found.">>, 404);
+        _ -> ok
+    end,
+    Body = string:trim(forum_format:to_bin(Body0)),
+    case Body =:= <<>> orelse string:length(Body) > 5000 of
+        true -> fail(<<"Messages are 1 to 5000 characters.">>);
+        false -> ok
+    end,
+    case is_suspended(User) of
+        true -> fail(<<"Suspended accounts can't send messages.">>, 403);
+        false -> ok
+    end,
+    At = forum_format:now_ts(),
+    Mid = lyn_db:insert_get_id(
+        <<"INSERT INTO messages (conversation_id, user_id, body, html, created_at) VALUES (?, ?, ?, ?, ?)">>,
+        [ConversationId, Uid, Body, forum_markdown:render_markdown(Body), At]
+    ),
+    lyn_db:execute(<<"UPDATE conversations SET last_message_at = ? WHERE id = ?">>, [At, ConversationId]),
+    lyn_db:execute(<<"UPDATE conversation_members SET last_read_id = ? WHERE conversation_id = ? AND user_id = ?">>, [Mid, ConversationId, Uid]),
+    hd(messages_after(ConversationId, Mid - 1)).
+
+%% ============================================================================
+%% Moderation, Rate Limits, Spam Screening & Flags
+%% ============================================================================
+
+assert_can_post(User, Kind, Body, Category) ->
+    case is_suspended(User) of
+        true ->
+            Reason = maps:get(<<"suspend_reason">>, User, <<>>),
+            Until = forum_format:utc_rev_when(maps:get(<<"suspended_until">>, User)),
+            Suffix = case Reason of <<>> -> <<".">>; R -> <<": ", R/binary>> end,
+            fail(<<"Your account is suspended until ", Until/binary, Suffix/binary>>, 403);
+        false -> ok
+    end,
+    Trust = maps:get(<<"trust_level">>, User),
+    case maps:get(<<"staff_only">>, Category) =:= 1 andalso (not is_staff(User)) of
+        true -> fail(<<"Only staff can post in ", (maps:get(<<"name">>, Category))/binary, ".">>, 403);
+        false -> ok
+    end,
+    MinTrust = maps:get(<<"min_trust_to_post">>, Category),
+    case Kind =:= <<"thread">> andalso Trust < MinTrust of
+        true ->
+            fail(<<(maps:get(<<"name">>, Category))/binary, " needs trust level ", (integer_to_binary(MinTrust))/binary,
+                   " to start threads. You are at ", (integer_to_binary(Trust))/binary, ".">>, 403);
+        false -> ok
+    end,
+    Uid = maps:get(<<"id">>, User),
+    Now = forum_format:now_ts(),
+    Last = case lyn_db:query_one(<<"SELECT MAX(created_at) AS m FROM posts WHERE user_id = ?">>, [Uid]) of
+        #{<<"m">> := M} when is_integer(M) -> M;
+        _ -> 0
+    end,
+    Wait = post_interval(Trust) - (Now - Last),
+    case Wait > 0 of
+        true -> fail(<<"You're posting quickly. Please wait ", (integer_to_binary(Wait))/binary, " s.">>, 429);
+        false -> ok
+    end,
+    case Kind of
+        <<"thread">> ->
+            #{<<"n">> := Today} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM threads WHERE user_id = ? AND created_at >= ?">>, [Uid, Now - 86400]),
+            case Today >= daily_thread_limit(Trust) of
+                true -> fail(<<"You've started ", (integer_to_binary(Today))/binary, " threads today, the limit at your trust level. Try again tomorrow.">>, 429);
+                false -> ok
+            end;
+        _ -> ok
+    end,
+    assert_body_ok(User, Body).
+
+assert_body_ok(User, Body) ->
+    Len = string:length(string:trim(Body)),
+    case Len < min_post_length() of
+        true -> fail(<<"Posts need at least ", (integer_to_binary(min_post_length()))/binary, " characters.">>);
+        false -> ok
+    end,
+    case Len > max_post_length() of
+        true -> fail(<<"Posts are at most 20,000 characters.">>);
+        false -> ok
+    end,
+    Refs = forum_markdown:analyze_markdown(Body),
+    Trust = maps:get(<<"trust_level">>, User),
+    case Trust =:= 0 andalso maps:get(<<"links">>, Refs) > 2 of
+        true -> fail(<<"New members can include up to 2 links per post.">>);
+        false -> ok
+    end,
+    case length(maps:get(<<"mentions">>, Refs)) > 10 of
+        true -> fail(<<"Mention at most 10 people per post.">>);
+        false -> ok
+    end,
+    Letters = re:replace(Body, <<"[^A-Za-z]">>, <<>>, [global, {return, binary}]),
+    case byte_size(Letters) > 40 andalso string:uppercase(Letters) =:= Letters of
+        true -> fail(<<"Please don't write in all caps.">>);
+        false -> ok
+    end,
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM posts WHERE user_id = ? AND body = ? AND created_at >= ? AND deleted_at IS NULL">>, [maps:get(<<"id">>, User), string:trim(Body), forum_format:now_ts() - 600]) of
+        undefined -> ok;
+        _ -> fail(<<"You posted exactly this a few minutes ago.">>)
+    end.
+
+screen_post(PostId) ->
+    case lyn_db:query_one(<<"SELECT body FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> false;
+        #{<<"body">> := Body} ->
+            Lower = string:lowercase(Body),
+            case lists:search(fun(W) -> binary:match(Lower, W) =/= nomatch end, watched_words()) of
+                {value, Word} ->
+                    lyn_db:execute(
+                        <<"INSERT INTO reports (post_id, reporter_id, reason, detail, created_at) VALUES (?, NULL, 'spam', ?, ?)">>,
+                        [PostId, <<"Automatic: contains the watched word \"", Word/binary, "\"">>, forum_format:now_ts()]
+                    ),
+                    lyn_db:execute(<<"UPDATE posts SET hidden_reason = 'Held for review' WHERE id = ?">>, [PostId]),
+                    index_post(PostId),
+                    true;
+                false -> false
+            end
+    end.
+
+flag_weight(User) ->
+    case is_staff(User) of
+        true -> 3;
+        false ->
+            case min(3, max(0, maps:get(<<"trust_level">>, User))) of
+                3 -> 3;
+                2 -> 2;
+                _ -> 1
+            end
+    end.
+
+flag_post(User, PostId, Reason0, Detail0) ->
+    Reason = forum_format:to_bin(Reason0),
+    Detail = string:slice(string:trim(forum_format:to_bin(Detail0)), 0, 500),
+    Reasons = flag_reasons(),
+    case maps:is_key(Reason, Reasons) of
+        false -> fail(<<"Pick a reason.">>);
+        true -> ok
+    end,
+    case Reason =:= <<"other">> andalso Detail =:= <<>> of
+        true -> fail(<<"Tell the moderators what is wrong.">>);
+        false -> ok
+    end,
+    case maps:get(<<"trust_level">>, User) < 1 andalso (not is_staff(User)) of
+        true -> fail(<<"Flagging unlocks at trust level 1 (after 3 posts).">>);
+        false -> ok
+    end,
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    Uid = maps:get(<<"id">>, User),
+    case maps:get(<<"user_id">>, Post) =:= Uid of
+        true -> fail(<<"You can't flag your own post.">>);
+        false -> ok
+    end,
+    case lyn_db:query_one(<<"SELECT 1 AS ok FROM reports WHERE post_id = ? AND reporter_id = ? AND status = 'open'">>, [PostId, Uid]) of
+        undefined -> ok;
+        _ -> fail(<<"You already flagged this post. The moderators will look at it.">>)
+    end,
+    lyn_db:transaction(fun() ->
+        lyn_db:execute(
+            <<"INSERT INTO reports (post_id, reporter_id, reason, detail, created_at) VALUES (?, ?, ?, ?, ?)">>,
+            [PostId, Uid, Reason, Detail, forum_format:now_ts()]
+        ),
+        Reporters = lyn_db:query(<<"SELECT u.* FROM reports r JOIN users u ON u.id = r.reporter_id WHERE r.post_id = ? AND r.status = 'open'">>, [PostId]),
+        Weight = lists:sum([flag_weight(R) || R <- Reporters]),
+        Hidden = case Weight >= 3 andalso maps:get(<<"hidden_reason">>, Post) =:= undefined of
+            true ->
+                RLabel = maps:get(Reason, Reasons),
+                lyn_db:execute(<<"UPDATE posts SET hidden_reason = ? WHERE id = ?">>, [<<"Hidden after community flags (", RLabel/binary, ")">>, PostId]),
+                index_post(PostId),
+                notify(maps:get(<<"user_id">>, Post), <<"mod">>, undefined, maps:get(<<"thread_id">>, Post), PostId,
+                    <<"Your post was hidden after flags from the community. A moderator will review it.">>),
+                true;
+            false -> false
+        end,
+        #{<<"hidden">> => Hidden}
+    end).
+
+mod_log(ActorId, Action, TargetType, TargetId, Detail) ->
+    lyn_db:execute(
+        <<"INSERT INTO mod_log (actor_id, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)">>,
+        [ActorId, Action, TargetType, TargetId, Detail, forum_format:now_ts()]
+    ),
+    ok.
+
+require_staff(User) ->
+    case is_staff(User) of
+        false -> fail(<<"Moderators only.">>, 403);
+        true -> ok
+    end.
+
+report_queue(Status) ->
+    Rows = lyn_db:query(
+        <<"SELECT r.post_id, GROUP_CONCAT(r.id) AS ids, GROUP_CONCAT(r.reason) AS reasons, GROUP_CONCAT(COALESCE(u.username, 'system'), ', ') AS reporters, "
+          "GROUP_CONCAT(NULLIF(r.detail, ''), ' ' || char(183) || ' ') AS details, MIN(r.created_at) AS first_at, COUNT(*) AS n, "
+          "MAX(r.resolution) AS resolution, MAX(r.resolved_at) AS resolved_at, MAX(m.display_name) AS resolver, "
+          "p.body, p.thread_id, p.number, p.hidden_reason, p.deleted_at, p.created_at AS posted_at, t.title, "
+          "a.id AS author_id, a.username AS a_username, a.display_name AS a_name, a.hue AS a_hue, a.trust_level AS a_trust, a.suspended_until AS a_susp, "
+          "(SELECT COUNT(*) FROM reports r2 JOIN posts p2 ON p2.id = r2.post_id WHERE p2.user_id = a.id AND r2.status = 'actioned') AS a_strikes "
+          "FROM reports r JOIN posts p ON p.id = r.post_id JOIN threads t ON t.id = p.thread_id JOIN users a ON a.id = p.user_id "
+          "LEFT JOIN users u ON u.id = r.reporter_id LEFT JOIN users m ON m.id = r.resolved_by "
+          "WHERE r.status = ? GROUP BY r.post_id ORDER BY n DESC, first_at ASC LIMIT 100">>,
+        [Status]
+    ),
+    ReasonsMap = flag_reasons(),
+    Now = forum_format:now_ts(),
+    lists:map(
+        fun(R) ->
+            RawR = case maps:get(<<"reasons">>, R) of undefined -> <<>>; B -> B end,
+            RList = lists:usort([maps:get(K, ReasonsMap, K) || K <- binary:split(RawR, <<",">>, [global, trim_all])]),
+            FirstAt = maps:get(<<"first_at">>, R),
+            #{
+                <<"postId">> => maps:get(<<"post_id">>, R),
+                <<"threadId">> => maps:get(<<"thread_id">>, R),
+                <<"number">> => maps:get(<<"number">>, R),
+                <<"title">> => maps:get(<<"title">>, R),
+                <<"excerpt">> => forum_markdown:excerpt(maps:get(<<"body">>, R), 400),
+                <<"count">> => maps:get(<<"n">>, R),
+                <<"reasons">> => RList,
+                <<"reasonsText">> => iolist_to_binary(lists:join(<<", ">>, RList)),
+                <<"reporters">> => case maps:get(<<"reporters">>, R) of undefined -> <<>>; Rep -> Rep end,
+                <<"details">> => case maps:get(<<"details">>, R) of undefined -> <<>>; Det -> Det end,
+                <<"firstAt">> => FirstAt,
+                <<"firstAgo">> => forum_format:ago(FirstAt, Now),
+                <<"postedAt">> => maps:get(<<"posted_at">>, R),
+                <<"hidden">> => maps:get(<<"hidden_reason">>, R) =/= undefined,
+                <<"deleted">> => maps:get(<<"deleted_at">>, R) =/= undefined,
+                <<"resolution">> => case maps:get(<<"resolution">>, R) of undefined -> <<>>; Res -> Res end,
+                <<"resolver">> => case maps:get(<<"resolver">>, R) of undefined -> <<>>; Rsv -> Rsv end,
+                <<"resolvedAt">> => case maps:get(<<"resolved_at">>, R) of undefined -> 0; Ra -> Ra end,
+                <<"author">> => #{
+                    <<"id">> => maps:get(<<"author_id">>, R),
+                    <<"username">> => maps:get(<<"a_username">>, R),
+                    <<"name">> => maps:get(<<"a_name">>, R),
+                    <<"initials">> => forum_format:initials(maps:get(<<"a_name">>, R)),
+                    <<"hue">> => maps:get(<<"a_hue">>, R),
+                    <<"trust">> => maps:get(<<"a_trust">>, R),
+                    <<"suspended">> => maps:get(<<"a_susp">>, R) > Now,
+                    <<"strikes">> => maps:get(<<"a_strikes">>, R)
+                }
+            }
+        end,
+        Rows
+    ).
+
+resolve_flags(Mod, PostId, Action0, Note0) ->
+    require_staff(Mod),
+    Action = forum_format:to_bin(Action0),
+    Note = string:trim(forum_format:to_bin(Note0)),
+    Post = case lyn_db:query_one(<<"SELECT * FROM posts WHERE id = ?">>, [PostId]) of
+        undefined -> fail(<<"Post not found.">>, 404);
+        P -> P
+    end,
+    BaseRes = case Action of
+        <<"dismiss">> -> <<"Dismissed: post restored">>;
+        <<"hide">> -> <<"Post kept hidden">>;
+        <<"delete">> -> <<"Post deleted">>;
+        _ -> fail(<<"Unknown action.">>)
+    end,
+    Resolution = case Note of <<>> -> BaseRes; _ -> <<BaseRes/binary, " — ", Note/binary>> end,
+    Status = case Action of <<"dismiss">> -> <<"dismissed">>; _ -> <<"actioned">> end,
+    ModId = maps:get(<<"id">>, Mod),
+    lyn_db:transaction(fun() ->
+        lyn_db:execute(
+            <<"UPDATE reports SET status = ?, resolved_by = ?, resolved_at = ?, resolution = ? WHERE post_id = ? AND status = 'open'">>,
+            [Status, ModId, forum_format:now_ts(), Resolution, PostId]
+        ),
+        case Action of
+            <<"dismiss">> ->
+                lyn_db:execute(<<"UPDATE posts SET hidden_reason = NULL WHERE id = ?">>, [PostId]);
+            <<"hide">> ->
+                HReason = case Note of <<>> -> <<"Hidden by a moderator">>; _ -> <<"Hidden by a moderator: ", Note/binary>> end,
+                lyn_db:execute(<<"UPDATE posts SET hidden_reason = ? WHERE id = ?">>, [HReason, PostId]),
+                Msg = case Note of <<>> -> <<"A moderator hid your post.">>; _ -> <<"A moderator hid your post: ", Note/binary>> end,
+                notify(maps:get(<<"user_id">>, Post), <<"mod">>, ModId, maps:get(<<"thread_id">>, Post), PostId, Msg);
+            <<"delete">> ->
+                delete_post(Mod, PostId, Note)
+        end,
+        index_post(PostId),
+        mod_log(ModId, <<"flags_", Action/binary>>, <<"post">>, PostId, Note)
+    end),
+    ok.
+
+set_post_hidden(Mod, PostId, Hidden0, Reason0) ->
+    require_staff(Mod),
+    Hidden = forum_format:to_bool(Hidden0),
+    Reason = string:trim(forum_format:to_bin(Reason0)),
+    Val = case Hidden of
+        false -> undefined;
+        true -> case Reason of <<>> -> <<"Hidden by a moderator">>; _ -> Reason end
+    end,
+    lyn_db:execute(<<"UPDATE posts SET hidden_reason = ? WHERE id = ?">>, [Val, PostId]),
+    index_post(PostId),
+    Act = case Hidden of true -> <<"hide_post">>; false -> <<"unhide_post">> end,
+    mod_log(maps:get(<<"id">>, Mod), Act, <<"post">>, PostId, Reason),
+    Hidden.
+
+update_thread(User, ThreadId, Changes) when is_map(Changes) ->
+    T = case thread_row(ThreadId) of
+        undefined -> fail(<<"Thread not found.">>, 404);
+        Row -> Row
+    end,
+    Staff = is_staff(User),
+    Uid = maps:get(<<"id">>, User),
+    Own = maps:get(<<"user_id">>, T) =:= Uid,
+    lists:foreach(
+        fun(K) ->
+            AuthorMay = lists:member(K, [<<"title">>, <<"tags">>]) andalso Own andalso maps:get(<<"locked">>, T) =:= 0,
+            case Staff orelse AuthorMay of
+                false -> fail(<<"You can't change that on this thread.">>, 403);
+                true -> ok
+            end
+        end,
+        maps:keys(Changes)
+    ),
+    lyn_db:transaction(fun() ->
+        Log0 = [],
+        Log1 = case maps:find(<<"pinned">>, Changes) of
+            {ok, PV} ->
+                PinBool = forum_format:to_bool(PV),
+                lyn_db:execute(<<"UPDATE threads SET pinned = ? WHERE id = ?">>, [case PinBool of true -> 1; false -> 0 end, ThreadId]),
+                Log0 ++ [case PinBool of true -> <<"pinned">>; false -> <<"unpinned">> end];
+            error -> Log0
+        end,
+        Log2 = case maps:find(<<"locked">>, Changes) of
+            {ok, LV} ->
+                LockBool = forum_format:to_bool(LV),
+                lyn_db:execute(<<"UPDATE threads SET locked = ? WHERE id = ?">>, [case LockBool of true -> 1; false -> 0 end, ThreadId]),
+                Log1 ++ [case LockBool of true -> <<"locked">>; false -> <<"unlocked">> end];
+            error -> Log1
+        end,
+        Log3 = case maps:find(<<"categoryId">>, Changes) of
+            {ok, NewCat0} ->
+                NewCat = forum_format:to_int(NewCat0, 0),
+                OldCat = maps:get(<<"category_id">>, T),
+                case NewCat =/= OldCat of
+                    true ->
+                        To = case lyn_db:query_one(<<"SELECT * FROM categories WHERE id = ?">>, [NewCat]) of
+                            undefined -> fail(<<"Unknown category.">>);
+                            C -> C
+                        end,
+                        Posts = maps:get(<<"reply_count">>, T) + 1,
+                        lyn_db:execute(<<"UPDATE threads SET category_id = ? WHERE id = ?">>, [NewCat, ThreadId]),
+                        lyn_db:execute(<<"UPDATE categories SET thread_count = thread_count - 1, post_count = post_count - ? WHERE id = ?">>, [Posts, OldCat]),
+                        lyn_db:execute(<<"UPDATE categories SET thread_count = thread_count + 1, post_count = post_count + ? WHERE id = ?">>, [Posts, NewCat]),
+                        Log2 ++ [<<"moved to ", (maps:get(<<"name">>, To))/binary>>];
+                    false -> Log2
+                end;
+            error -> Log2
+        end,
+        Log4 = case maps:find(<<"title">>, Changes) of
+            {ok, RawTitle} ->
+                Title = string:trim(re:replace(forum_format:to_bin(RawTitle), <<"\\s+">>, <<" ">>, [global, {return, binary}])),
+                Len = string:length(Title),
+                case Len < 10 orelse Len > 120 of
+                    true -> fail(<<"Titles are 10 to 120 characters.">>);
+                    false -> ok
+                end,
+                OldTitle = maps:get(<<"title">>, T),
+                case Title =/= OldTitle of
+                    true ->
+                        lyn_db:execute(<<"UPDATE threads SET title = ? WHERE id = ?">>, [Title, ThreadId]),
+                        index_post(maps:get(<<"first_post_id">>, T)),
+                        Log3 ++ [<<"retitled from \"", OldTitle/binary, "\"">>];
+                    false -> Log3
+                end;
+            error -> Log3
+        end,
+        Log5 = case maps:find(<<"tags">>, Changes) of
+            {ok, RawTags} ->
+                set_thread_tags(ThreadId, normalize_tags(RawTags)),
+                Log4 ++ [<<"retagged">>];
+            error -> Log4
+        end,
+        case Log5 =/= [] andalso Staff andalso (not Own) of
+            true -> mod_log(Uid, <<"update_thread">>, <<"thread">>, ThreadId, iolist_to_binary(lists:join(<<", ">>, Log5)));
+            false -> ok
+        end,
+        thread_row(ThreadId)
+    end).
+
+suspend_user(Mod, UserId, Days0, Reason0) ->
+    require_staff(Mod),
+    Days = max(0, min(365, forum_format:to_int(Days0, 0))),
+    Reason = string:trim(forum_format:to_bin(Reason0)),
+    U = case user_by_id(UserId) of
+        undefined -> fail(<<"User not found.">>, 404);
+        Row -> Row
+    end,
+    case is_staff(U) andalso maps:get(<<"role">>, Mod) =/= <<"admin">> of
+        true -> fail(<<"Only an admin can suspend staff.">>, 403);
+        false -> ok
+    end,
+    ModId = maps:get(<<"id">>, Mod),
+    case UserId =:= ModId of
+        true -> fail(<<"You can't suspend yourself.">>);
+        false -> ok
+    end,
+    Until = case Days > 0 of true -> forum_format:now_ts() + Days * 86400; false -> 0 end,
+    StoredReason = case Days > 0 of true -> Reason; false -> <<>> end,
+    lyn_db:execute(<<"UPDATE users SET suspended_until = ?, suspend_reason = ? WHERE id = ?">>, [Until, StoredReason, UserId]),
+    Act = case Days > 0 of true -> <<"suspend">>; false -> <<"unsuspend">> end,
+    Det = case Days > 0 of true -> <<(integer_to_binary(Days))/binary, " days: ", Reason/binary>>; false -> <<>> end,
+    mod_log(ModId, Act, <<"user">>, UserId, Det),
+    Msg = case Days > 0 of
+        true -> <<"Your account is suspended for ", (integer_to_binary(Days))/binary, " days: ", Reason/binary>>;
+        false -> <<"Your suspension was lifted.">>
+    end,
+    notify(UserId, <<"mod">>, ModId, undefined, undefined, Msg),
+    ok.
+
+set_role(Admin, UserId, Role0) ->
+    Role = forum_format:to_bin(Role0),
+    case maps:get(<<"role">>, Admin) =:= <<"admin">> of
+        false -> fail(<<"Only admins can change roles.">>, 403);
+        true -> ok
+    end,
+    case lists:member(Role, [<<"admin">>, <<"moderator">>, <<"member">>]) of
+        false -> fail(<<"Unknown role.">>);
+        true -> ok
+    end,
+    AdminId = maps:get(<<"id">>, Admin),
+    case AdminId =:= UserId of
+        true -> fail(<<"Ask another admin to change your own role.">>);
+        false -> ok
+    end,
+    lyn_db:execute(<<"UPDATE users SET role = ? WHERE id = ?">>, [Role, UserId]),
+    refresh_trust(UserId),
+    mod_log(AdminId, <<"set_role">>, <<"user">>, UserId, Role),
+    ok.
+
+mod_log_list(Limit) ->
+    Rows = lyn_db:query(
+        <<"SELECT l.*, a.display_name AS actor, "
+          "CASE WHEN l.target_type = 'user' THEN (SELECT username FROM users WHERE id = l.target_id) END AS target_username "
+          "FROM mod_log l LEFT JOIN users a ON a.id = l.actor_id ORDER BY l.id DESC LIMIT ?">>,
+        [Limit]
+    ),
+    lists:map(
+        fun(R) ->
+            TT = maps:get(<<"target_type">>, R),
+            Tid = maps:get(<<"target_id">>, R),
+            TUn = case maps:get(<<"target_username">>, R) of undefined -> <<>>; B -> B end,
+            Href = case TT of
+                <<"post">> -> <<"/p/", (integer_to_binary(Tid))/binary>>;
+                <<"thread">> -> <<"/t/", (integer_to_binary(Tid))/binary>>;
+                <<"user">> -> <<"/u/", (string:lowercase(TUn))/binary>>;
+                _ -> <<"#">>
+            end,
+            Label = case TT of
+                <<"user">> -> <<"@", (case TUn of <<>> -> <<"?">>; _ -> TUn end)/binary>>;
+                _ -> <<TT/binary, " #", (integer_to_binary(Tid))/binary>>
+            end,
+            #{
+                <<"id">> => maps:get(<<"id">>, R),
+                <<"actor">> => case maps:get(<<"actor">>, R) of undefined -> <<"system">>; A -> A end,
+                <<"action">> => binary:replace(maps:get(<<"action">>, R), <<"_">>, <<" ">>, [global]),
+                <<"targetType">> => TT,
+                <<"targetId">> => Tid,
+                <<"href">> => Href,
+                <<"targetLabel">> => Label,
+                <<"detail">> => maps:get(<<"detail">>, R),
+                <<"createdAt">> => maps:get(<<"created_at">>, R)
+            }
+        end,
+        Rows
+    ).
+
+admin_user_list(Q0, Sort) ->
+    Q = <<"%", (string:trim(forum_format:to_bin(Q0)))/binary, "%">>,
+    Order = case Sort of
+        <<"reputation">> -> <<"reputation DESC">>;
+        <<"posts">> -> <<"post_count DESC">>;
+        <<"flags">> -> <<"flags DESC, created_at DESC">>;
+        _ -> <<"created_at DESC">>
+    end,
+    Now = forum_format:now_ts(),
+    Rows = lyn_db:query(
+        <<"SELECT u.*, (SELECT COUNT(*) FROM reports r JOIN posts p ON p.id = r.post_id WHERE p.user_id = u.id) AS flags "
+          "FROM users u WHERE u.username LIKE ? OR u.display_name LIKE ? OR u.email LIKE ? ORDER BY ", Order/binary, " LIMIT 60">>,
+        [Q, Q, Q]
+    ),
+    [begin
+        PU = public_user(U),
+        PU#{
+            <<"email">> => maps:get(<<"email">>, U),
+            <<"flags">> => maps:get(<<"flags">>, U),
+            <<"suspendReason">> => maps:get(<<"suspend_reason">>, U),
+            <<"joinedAgo">> => forum_format:ago(maps:get(<<"created_at">>, U), Now),
+            <<"isSuspended">> => maps:get(<<"suspended_until">>, U) > Now
+        }
+    end || U <- Rows].
+
+mod_dashboard_counts() ->
+    Now = forum_format:now_ts(),
+    #{<<"n">> := OpenFlags} = lyn_db:query_one(<<"SELECT COUNT(DISTINCT post_id) AS n FROM reports WHERE status = 'open'">>),
+    #{<<"n">> := HiddenPosts} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM posts WHERE hidden_reason IS NOT NULL AND deleted_at IS NULL">>),
+    #{<<"n">> := Suspended} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM users WHERE suspended_until > ?">>, [Now]),
+    #{<<"n">> := NewUsers} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM users WHERE created_at >= ?">>, [Now - 7 * 86400]),
+    #{<<"n">> := Actions7d} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM mod_log WHERE created_at >= ?">>, [Now - 7 * 86400]),
+    #{
+        <<"openFlags">> => OpenFlags,
+        <<"hiddenPosts">> => HiddenPosts,
+        <<"suspended">> => Suspended,
+        <<"newUsers">> => NewUsers,
+        <<"actions7d">> => Actions7d
+    }.
+
+post_volume(Days) ->
+    Start = forum_format:now_ts() - Days * 86400,
+    Rows = lyn_db:query(<<"SELECT (created_at - ?) / 86400 AS d, COUNT(*) AS n FROM posts WHERE created_at >= ? GROUP BY d">>, [Start, Start]),
+    Map = maps:from_list([{maps:get(<<"d">>, R), maps:get(<<"n">>, R)} || R <- Rows]),
+    [maps:get(D, Map, 0) || D <- lists:seq(0, Days - 1)].

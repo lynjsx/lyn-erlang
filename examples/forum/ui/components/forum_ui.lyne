@@ -1,0 +1,241 @@
+-module(forum_ui).
+
+-component.
+avatar(Props) ->
+    Name = maps:get(<<"name">>, Props, <<>>),
+    Hue = maps:get(<<"hue">>, Props, 200),
+    Size = maps:get(<<"size">>, Props, <<"md">>),
+    Username = maps:get(<<"username">>, Props, <<>>),
+    Style = <<"--h: ", (integer_to_binary(Hue))/binary>>,
+    Cls = <<"avatar avatar-", Size/binary>>,
+    Init = forum_format:initials(Name),
+    Inner = <span class={Cls} style={Style} aria-hidden="true">{Init}</span>,
+    case Username of
+        <<>> -> Inner;
+        _ -> <a class="avatar-link" href={<<"/u/", (string:lowercase(Username))/binary>>} title={Name}>{Inner}</a>
+    end.
+
+-component.
+user_link(Props) ->
+    User = maps:get(<<"user">>, Props),
+    ShowAv = maps:get(<<"avatar">>, Props, true),
+    Size = maps:get(<<"size">>, Props, <<"sm">>),
+    Un = maps:get(<<"username">>, User),
+    Name = maps:get(<<"name">>, User),
+    Hue = maps:get(<<"hue">>, User),
+    <a class="user-link" href={<<"/u/", (string:lowercase(Un))/binary>>}>
+        {case ShowAv of
+            true -> <span class={<<"avatar avatar-", Size/binary>>} style={<<"--h: ", (integer_to_binary(Hue))/binary>>} aria-hidden="true">{forum_format:initials(Name)}</span>;
+            false -> undefined
+        end}
+        <span class="user-link-name">{Name}</span>
+    </a>.
+
+-component.
+role_badge(Props) ->
+    case maps:get(<<"role">>, Props, <<"member">>) of
+        <<"admin">> -> <span class="role role-admin" title="Administrator">Admin</span>;
+        <<"moderator">> -> <span class="role role-mod" title="Moderator">Mod</span>;
+        _ -> <></>
+    end.
+
+-component.
+trust_badge(Props) ->
+    Trust = maps:get(<<"trust">>, Props, 0),
+    TName = forum_format:trust_name(Trust),
+    <span class={<<"trust trust-", (integer_to_binary(Trust))/binary>>} title={<<"Trust level ", (integer_to_binary(Trust))/binary, ": ", TName/binary>>}>TL{Trust}{forum_format:sep()}{TName}</span>.
+
+-component.
+tag_chip(Props) ->
+    Name = maps:get(<<"name">>, Props, <<>>),
+    Link = maps:get(<<"link">>, Props, true),
+    case Link of
+        true -> <a class="tag" href={<<"/tag/", (forum_format:urlencode(Name))/binary>>}>#{Name}</a>;
+        false -> <span class="tag">#{Name}</span>
+    end.
+
+-component.
+category_chip(Props) ->
+    Cat = maps:get(<<"category">>, Props),
+    <a class="cat-chip" href={<<"/c/", (maps:get(<<"slug">>, Cat))/binary>>} style={<<"--c: ", (maps:get(<<"color">>, Cat))/binary>>}>
+        <span class="cat-dot" aria-hidden="true"></span>{maps:get(<<"name">>, Cat)}
+    </a>.
+
+-component.
+when_time(Props) ->
+    Ts = maps:get(<<"ts">>, Props, 0),
+    Prefix = maps:get(<<"prefix">>, Props, <<>>),
+    Label = forum_format:when_label(Ts, forum_format:now_ts()),
+    <time datetime={forum_format:utc_iso(Ts)} title={forum_format:utc_title(Ts)}>{Prefix}{Label}</time>.
+
+-component.
+pagination(Props) ->
+    Page = maps:get(<<"page">>, Props, 1),
+    Pages = maps:get(<<"pages">>, Props, 1),
+    Base = maps:get(<<"base">>, Props, <<"/">>),
+    Param = maps:get(<<"param">>, Props, <<"page">>),
+    case Pages =< 1 of
+        true -> <></>;
+        false ->
+            Sep = case binary:match(Base, <<"?">>) =/= nomatch of true -> <<"&">>; false -> <<"?">> end,
+            Href = fun(P) -> <<Base/binary, Sep/binary, Param/binary, "=", (integer_to_binary(P))/binary>> end,
+            RawWin = lists:usort([P || P <- [1, Page - 2, Page - 1, Page, Page + 1, Page + 2, Pages], P >= 1, P =< Pages]),
+            {ItemsRev, _} = lists:foldl(
+                fun(P, {Acc, Prev}) ->
+                    Acc1 = case P - Prev > 1 of
+                        true -> [#{<<"gap">> => true, <<"p">> => 0} | Acc];
+                        false -> Acc
+                    end,
+                    {[#{<<"gap">> => false, <<"p">> => P} | Acc1], P}
+                end,
+                {[], 0},
+                RawWin
+            ),
+            Items = lists:reverse(ItemsRev),
+            <nav class="pagination" aria-label="Pages">
+                {case Page > 1 of
+                    true -> <a class="page-link" href={Href(Page - 1)} rel="prev">← Prev</a>;
+                    false -> <span class="page-link disabled">← Prev</span>
+                end}
+                {[
+                    case maps:get(<<"gap">>, It) of
+                        true -> <span class="page-gap">…</span>;
+                        false ->
+                            PNum = maps:get(<<"p">>, It),
+                            case PNum =:= Page of
+                                true -> <span class="page-link current" aria-current="page">{PNum}</span>;
+                                false -> <a class="page-link" href={Href(PNum)}>{PNum}</a>
+                            end
+                    end
+                    || It <- Items
+                ]}
+                {case Page < Pages of
+                    true -> <a class="page-link" href={Href(Page + 1)} rel="next">Next →</a>;
+                    false -> <span class="page-link disabled">Next →</span>
+                end}
+            </nav>
+    end.
+
+-component.
+stat(Props) ->
+    Label = maps:get(<<"label">>, Props, <<>>),
+    Value = maps:get(<<"value">>, Props, <<>>),
+    Note = maps:get(<<"note">>, Props, <<>>),
+    <div class="stat">
+        <div class="stat-value">{Value}</div>
+        <div class="stat-label">{Label}</div>
+        {case Note of <<>> -> undefined; _ -> <div class="stat-note">{Note}</div> end}
+    </div>.
+
+-component.
+empty_state(Props) ->
+    Title = maps:get(<<"title">>, Props, <<>>),
+    Text = maps:get(<<"text">>, Props, <<>>),
+    Children = maps:get(<<"children">>, Props, undefined),
+    <div class="empty">
+        <div class="empty-title">{Title}</div>
+        {case Text of <<>> -> undefined; _ -> <p>{Text}</p> end}
+        {Children}
+    </div>.
+
+-component.
+sparkline(Props) ->
+    Values = maps:get(<<"values">>, Props, []),
+    Width = maps:get(<<"width">>, Props, 560),
+    Height = maps:get(<<"height">>, Props, 120),
+    Label = maps:get(<<"label">>, Props, <<>>),
+    N = length(Values),
+    case N < 2 of
+        true -> <></>;
+        false ->
+            MinV = lists:min(Values),
+            MaxV = lists:max(Values),
+            Span = max(1, MaxV - MinV),
+            Pad = 6,
+            Pts = lists:map(
+                fun({I, V}) ->
+                    X = round((Pad + I * (Width - 2 * Pad) / (N - 1)) * 10.0) / 10.0,
+                    Y = round((Height - Pad - (V - MinV) * (Height - 2 * Pad) / Span) * 10.0) / 10.0,
+                    {float_to_binary(X, [{decimals, 1}]), float_to_binary(Y, [{decimals, 1}])}
+                end,
+                lists:enumerate(0, Values)
+            ),
+            Line = iolist_to_binary(lists:join(<<" ">>, [<<X/binary, ",", Y/binary>> || {X, Y} <- Pts])),
+            PadB = integer_to_binary(Pad),
+            BotB = integer_to_binary(Height - Pad),
+            RightB = integer_to_binary(Width - Pad),
+            Area = <<PadB/binary, ",", BotB/binary, " ", Line/binary, " ", RightB/binary, ",", BotB/binary>>,
+            {Lx, Ly} = lists:last(Pts),
+            FirstV = hd(Values),
+            LastV = lists:last(Values),
+            Aria = case Label of
+                <<>> -> <<"From ", (integer_to_binary(FirstV))/binary, " to ", (integer_to_binary(LastV))/binary>>;
+                _ -> Label
+            end,
+            <figure class="sparkline">
+                <svg viewBox={<<"0 0 ", (integer_to_binary(Width))/binary, " ", (integer_to_binary(Height))/binary>>} role="img" aria-label={Aria} preserveAspectRatio="none">
+                    <polygon points={Area} class="spark-area" />
+                    <polyline points={Line} class="spark-line" fill="none" />
+                    <circle cx={Lx} cy={Ly} r="3.5" class="spark-dot" />
+                </svg>
+                <figcaption>
+                    <span>{forum_format:short_num(FirstV)}</span>
+                    <span class="muted">{Label}</span>
+                    <strong>{forum_format:short_num(LastV)}</strong>
+                </figcaption>
+            </figure>
+    end.
+
+-component.
+bars(Props) ->
+    Values = maps:get(<<"values">>, Props, [0]),
+    Height = maps:get(<<"height">>, Props, 90),
+    Label = maps:get(<<"label">>, Props, <<>>),
+    MaxV = max(1, lists:max([1 | Values])),
+    N = length(Values),
+    W = 8,
+    Gap = 3,
+    Width = N * (W + Gap),
+    BarsData = [
+        begin
+            H = max(1, round(V * (Height - 4) / MaxV)),
+            #{<<"x">> => I * (W + Gap), <<"y">> => Height - H, <<"h">> => H, <<"v">> => V, <<"day">> => N - 1 - I}
+        end
+        || {I, V} <- lists:enumerate(0, Values)
+    ],
+    <figure class="bars">
+        <svg viewBox={<<"0 0 ", (integer_to_binary(Width))/binary, " ", (integer_to_binary(Height))/binary>>} role="img" aria-label={Label}>
+            {[
+                <rect x={maps:get(<<"x">>, B)} y={maps:get(<<"y">>, B)} width={W} height={maps:get(<<"h">>, B)} rx="2">
+                    <title>{maps:get(<<"v">>, B)} posts, {case maps:get(<<"day">>, B) of 0 -> <<"today">>; D -> <<(integer_to_binary(D))/binary, " days ago">> end}</title>
+                </rect>
+                || B <- BarsData
+            ]}
+        </svg>
+        <figcaption class="muted">{Label}</figcaption>
+    </figure>.
+
+-component.
+activity_grid(Props) ->
+    Grid = maps:get(<<"grid">>, Props, []),
+    Flat = lists:flatten(Grid),
+    MaxV = max(1, lists:max([1 | Flat])),
+    Days = {<<"Sun">>, <<"Mon">>, <<"Tue">>, <<"Wed">>, <<"Thu">>, <<"Fri">>, <<"Sat">>},
+    <div class="heat" role="img" aria-label="Posting activity by weekday and hour, UTC">
+        {[
+            <div class="heat-row">
+                <span class="heat-day">{element(DIdx + 1, Days)}</span>
+                {[
+                    begin
+                        Ratio = round((Cnt / MaxV) * 100.0) / 100.0,
+                        HPad = forum_format:pad2(HIdx),
+                        DayLbl = element(DIdx + 1, Days),
+                        <span class="heat-cell" style={<<"--v: ", (float_to_binary(Ratio, [{decimals, 2}]))/binary>>} title={<<DayLbl/binary, " ", HPad/binary, ":00 — ", (integer_to_binary(Cnt))/binary, " posts">>}></span>
+                    end
+                    || {HIdx, Cnt} <- lists:enumerate(0, Row)
+                ]}
+            </div>
+            || {DIdx, Row} <- lists:enumerate(0, Grid)
+        ]}
+        <div class="heat-row heat-axis"><span class="heat-day"></span><span>0h</span><span>6h</span><span>12h</span><span>18h</span><span>23h</span></div>
+    </div>.

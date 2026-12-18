@@ -1,0 +1,12 @@
+-module(site_catalog).
+
+catalog() ->
+    #{
+        <<"green-tea">> => #{<<"sku">> => <<"green-tea">>, <<"name">> => <<"Green tea">>, <<"price">> => 450, <<"about">> => <<"Sencha from Shizuoka.">>},
+        <<"black-tea">> => #{<<"sku">> => <<"black-tea">>, <<"name">> => <<"Black tea">>, <<"price">> => 390, <<"about">> => <<"Assam, strong and malty.">>},
+        <<"mug">> => #{<<"sku">> => <<"mug">>, <<"name">> => <<"Mug">>, <<"price">> => 1200, <<"about">> => <<"Stoneware, 350 ml.">>},
+        <<"teapot">> => #{<<"sku">> => <<"teapot">>, <<"name">> => <<"Teapot">>, <<"price">> => 3400, <<"about">> => <<"Cast iron, 0.8 l.">>}
+    }.
+
+money(Cents) ->
+    <<"$", (lyn_ui:number_format(Cents / 100, 2))/binary>>.

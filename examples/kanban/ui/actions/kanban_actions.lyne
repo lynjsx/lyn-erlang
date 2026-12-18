@@ -1,0 +1,1413 @@
+-module(kanban_actions).
+
+%% SprintFlow Kanban RPC & Admin Actions:
+%%   - Auth & demo persona switching
+%%   - Full board loader, atomic drag-and-drop move/reorder, quick create, task detail CRUD
+%%   - Checklists, comments, column management
+%%   - Sprints & Backlog planning, rollover transitions, durable Queue auto-balancer
+%%   - Team workload metrics & queueable Email Digest
+%%   - Insights, CSV export queue job, cron runner & Admin Console actions
+
+%% The signed-in user. As in the other ports of this demo, a first visit is the workspace admin until they sign
+%% out, so every page can be tried without an account. A visitor who signed in and whose account is gone since
+%% (the loader in bootstrap.erl finds no row) is nobody, not that admin. For a real app, delete `demo_persona/0`.
+-rpc.
+current_user() ->
+    case lyn_auth:user() of
+        User when is_map(User) ->
+            User;
+        _ ->
+            SignedOut = lyn_auth:session_get(<<"kanban_signed_out">>, false) =:= true,
+            SignedIn = lyn_auth:session_get(<<"kanban_uid">>, undefined) =/= undefined,
+            case SignedOut orelse SignedIn of
+                true -> undefined;
+                false -> demo_persona()
+            end
+    end.
+
+demo_persona() ->
+    case lyn_query:first(lyn_query:where(lyn_query:from(<<"users">>), <<"role">>, <<"admin">>)) of
+        undefined -> undefined;
+        Row -> maps:remove(<<"password_hash">>, Row)
+    end.
+
+-rpc.
+demo_users() ->
+    Rows = lyn_query:get(lyn_query:order_by(lyn_query:from(<<"users">>), <<"id">>, <<"ASC">>)),
+    [maps:remove(<<"password_hash">>, R) || R <- Rows].
+
+-rpc.
+list_projects() ->
+    Projects = lyn_query:get(lyn_query:order_by(lyn_query:from(<<"projects">>), <<"id">>, <<"ASC">>)),
+    lists:map(
+        fun(P) ->
+            Pid = to_int(maps:get(<<"id">>, P, 0)),
+            DoneCols = lyn_query:get(
+                lyn_query:where(
+                    lyn_query:where(lyn_query:from(<<"columns">>), <<"project_id">>, Pid),
+                    <<"is_done">>, 1
+                )
+            ),
+            DoneIds = [to_int(maps:get(<<"id">>, C, 0)) || C <- DoneCols],
+            Tasks = lyn_query:get(lyn_query:where(lyn_query:from(<<"tasks">>), <<"project_id">>, Pid)),
+            OpenCount = length([T || T <- Tasks, not lists:member(to_int(maps:get(<<"column_id">>, T, 0)), DoneIds)]),
+            P#{<<"open_count">> => OpenCount, <<"total_count">> => length(Tasks)}
+        end,
+        Projects
+    ).
+
+-rpc.
+switch_user(UserId0) ->
+    UserId = to_int(UserId0),
+    case lyn_query:find(lyn_query:from(<<"users">>), UserId) of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"User account not found.">>};
+        Row ->
+            Safe = maps:remove(<<"password_hash">>, Row),
+            lyn_auth:login(Safe),
+            lyn_auth:session_put(<<"kanban_uid">>, maps:get(<<"id">>, Safe)),
+            lyn_auth:session_delete(<<"kanban_signed_out">>),
+            #{<<"ok">> => true, <<"user">> => Safe}
+    end.
+
+-rpc.
+sign_in_user(Email0, Password0) ->
+    Email = string:lowercase(string:trim(lyn:to_bin(Email0))),
+    Password = lyn:to_bin(Password0),
+    case lyn_validation:validate(
+        #{<<"email">> => Email, <<"password">> => Password},
+        #{<<"email">> => <<"required|email">>, <<"password">> => <<"required|min:4">>}
+    ) of
+        {error, _} ->
+            #{<<"ok">> => false, <<"error">> => <<"Please enter a valid email and password (demo password is demo1234).">>};
+        {ok, _} ->
+            case lyn_query:first(lyn_query:where(lyn_query:from(<<"users">>), <<"email">>, Email)) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Invalid email or password (demo password is demo1234).">>};
+                Row ->
+                    Hash = maps:get(<<"password_hash">>, Row, <<>>),
+                    case lyn_auth:verify_password(Password, Hash) of
+                        false ->
+                            #{<<"ok">> => false, <<"error">> => <<"Invalid email or password (demo password is demo1234).">>};
+                        true ->
+                            switch_user(maps:get(<<"id">>, Row))
+                    end
+            end
+    end.
+
+-rpc.
+sign_out_user() ->
+    lyn_auth:logout(),
+    lyn_auth:session_put(<<"kanban_signed_out">>, true),
+    #{<<"ok">> => true}.
+
+-rpc.
+load_board(ProjectCode0) ->
+    _ = require_user(),
+    Projects = list_projects(),
+    Code = string:uppercase(string:trim(lyn:to_bin(ProjectCode0))),
+    Project = case [P || P <- Projects, maps:get(<<"code">>, P, <<>>) =:= Code] of
+        [Found | _] -> Found;
+        [] ->
+            case Projects of
+                [First | _] -> First;
+                [] -> undefined
+            end
+    end,
+    case Project of
+        undefined ->
+            #{
+                <<"project">> => undefined,
+                <<"projects">> => [],
+                <<"columns">> => [],
+                <<"sprints">> => [],
+                <<"activeSprintId">> => 0,
+                <<"tasks">> => [],
+                <<"users">> => [],
+                <<"metrics">> => empty_metrics()
+            };
+        _ ->
+            Pid = to_int(maps:get(<<"id">>, Project, 1)),
+            Users = demo_users(),
+            UserById = maps:from_list([{to_int(maps:get(<<"id">>, U, 0)), U} || U <- Users]),
+            ColumnsRaw = lyn_query:get(
+                lyn_query:order_by(
+                    lyn_query:order_by(lyn_query:where(lyn_query:from(<<"columns">>), <<"project_id">>, Pid), <<"position">>, <<"ASC">>),
+                    <<"id">>, <<"ASC">>
+                )
+            ),
+            SprintsRaw = lyn_query:get(
+                lyn_query:order_by(lyn_query:where(lyn_query:from(<<"sprints">>), <<"project_id">>, Pid), <<"id">>, <<"DESC">>)
+            ),
+            ActiveSprintId = case [S || S <- SprintsRaw, maps:get(<<"status">>, S, <<>>) =:= <<"active">>] of
+                [AS | _] -> to_int(maps:get(<<"id">>, AS, 0));
+                [] -> 0
+            end,
+            TasksRaw = lyn_query:get(
+                lyn_query:order_by(
+                    lyn_query:order_by(lyn_query:where(lyn_query:from(<<"tasks">>), <<"project_id">>, Pid), <<"position">>, <<"ASC">>),
+                    <<"id">>, <<"ASC">>
+                )
+            ),
+            CommentCounts = count_by_key(lyn_query:get(lyn_query:from(<<"task_comments">>)), <<"task_id">>),
+            AttCounts = count_by_key(lyn_query:get(lyn_query:from(<<"task_attachments">>)), <<"task_id">>),
+            Today = today_iso(),
+            Tasks = lists:map(
+                fun(T) ->
+                    Tid = to_int(maps:get(<<"id">>, T, 0)),
+                    Aid = case maps:get(<<"assignee_id">>, T, undefined) of
+                        undefined -> 0;
+                        V -> to_int(V)
+                    end,
+                    Assignee = case Aid > 0 of true -> maps:get(Aid, UserById, undefined); false -> undefined end,
+                    Checklist = decode_checklist(maps:get(<<"checklist_json">>, T, <<"[]">>)),
+                    CheckDone = length([CI || CI <- Checklist, maps:get(<<"done">>, CI, false) =:= true]),
+                    Due = case maps:get(<<"due_date">>, T, undefined) of
+                        undefined -> <<>>;
+                        D -> lyn:to_bin(D)
+                    end,
+                    LabelsCsv = case maps:get(<<"labels">>, T, undefined) of
+                        undefined -> <<>>;
+                        Lb -> lyn:to_bin(Lb)
+                    end,
+                    Labels = [string:trim(X) || X <- binary:split(LabelsCsv, <<",">>, [global, trim_all]), string:trim(X) =/= <<>>],
+                    AssigneeName = case Assignee of
+                        undefined -> <<"Unassigned">>;
+                        A -> maps:get(<<"name">>, A, <<"Unassigned">>)
+                    end,
+                    AssigneeInitials = case Assignee of
+                        undefined -> <<"?">>;
+                        A2 -> string:uppercase(string:slice(maps:get(<<"name">>, A2, <<"?">>), 0, 2))
+                    end,
+                    AssigneeColor = case Assignee of
+                        undefined -> <<"#64748b">>;
+                        A3 -> maps:get(<<"avatar_color">>, A3, <<"#64748b">>)
+                    end,
+                    #{
+                        <<"id">> => Tid,
+                        <<"project_id">> => Pid,
+                        <<"column_id">> => to_int(maps:get(<<"column_id">>, T, 0)),
+                        <<"sprint_id">> => case maps:get(<<"sprint_id">>, T, undefined) of undefined -> 0; SV -> to_int(SV) end,
+                        <<"code">> => lyn:to_bin(maps:get(<<"code">>, T, <<>>)),
+                        <<"title">> => lyn:to_bin(maps:get(<<"title">>, T, <<>>)),
+                        <<"description">> => lyn:to_bin(maps:get(<<"description">>, T, <<>>)),
+                        <<"priority">> => lyn:to_bin(maps:get(<<"priority">>, T, <<"medium">>)),
+                        <<"type">> => lyn:to_bin(maps:get(<<"type">>, T, <<"feature">>)),
+                        <<"story_points">> => to_int(maps:get(<<"story_points">>, T, 0)),
+                        <<"assignee_id">> => Aid,
+                        <<"assignee_name">> => AssigneeName,
+                        <<"assignee_initials">> => AssigneeInitials,
+                        <<"assignee_color">> => AssigneeColor,
+                        <<"due_date">> => Due,
+                        <<"is_overdue">> => (Due =/= <<>> andalso Due < Today),
+                        <<"labels">> => Labels,
+                        <<"labels_csv">> => LabelsCsv,
+                        <<"position">> => to_int(maps:get(<<"position">>, T, 0)),
+                        <<"checklist">> => Checklist,
+                        <<"check_total">> => length(Checklist),
+                        <<"check_done">> => CheckDone,
+                        <<"comments_count">> => maps:get(Tid, CommentCounts, 0),
+                        <<"attachments_count">> => maps:get(Tid, AttCounts, 0)
+                    }
+                end,
+                TasksRaw
+            ),
+            ColIds = [to_int(maps:get(<<"id">>, C, 0)) || C <- ColumnsRaw],
+            ColLen = length(ColumnsRaw),
+            NormCols = lists:map(
+                fun({Idx, C}) ->
+                    PrevId = case Idx > 1 of true -> lists:nth(Idx - 1, ColIds); false -> 0 end,
+                    NextId = case Idx < ColLen of true -> lists:nth(Idx + 1, ColIds); false -> 0 end,
+                    #{
+                        <<"id">> => to_int(maps:get(<<"id">>, C, 0)),
+                        <<"slug">> => lyn:to_bin(maps:get(<<"slug">>, C, <<>>)),
+                        <<"name">> => lyn:to_bin(maps:get(<<"name">>, C, <<>>)),
+                        <<"color">> => lyn:to_bin(maps:get(<<"color">>, C, <<"#64748b">>)),
+                        <<"wip_limit">> => to_int(maps:get(<<"wip_limit">>, C, 0)),
+                        <<"position">> => to_int(maps:get(<<"position">>, C, 0)),
+                        <<"is_done">> => to_int(maps:get(<<"is_done">>, C, 0)) =/= 0,
+                        <<"prev_col_id">> => PrevId,
+                        <<"next_col_id">> => NextId
+                    }
+                end,
+                lists:enumerate(1, ColumnsRaw)
+            ),
+            NormSprints = [
+                #{
+                    <<"id">> => to_int(maps:get(<<"id">>, S, 0)),
+                    <<"name">> => lyn:to_bin(maps:get(<<"name">>, S, <<>>)),
+                    <<"goal">> => lyn:to_bin(maps:get(<<"goal">>, S, <<>>)),
+                    <<"start_date">> => lyn:to_bin(maps:get(<<"start_date">>, S, <<>>)),
+                    <<"end_date">> => lyn:to_bin(maps:get(<<"end_date">>, S, <<>>)),
+                    <<"status">> => lyn:to_bin(maps:get(<<"status">>, S, <<"planned">>))
+                }
+                || S <- SprintsRaw
+            ],
+            Metrics = compute_metrics(Project, NormCols, Tasks),
+            #{
+                <<"project">> => Project,
+                <<"projects">> => Projects,
+                <<"columns">> => NormCols,
+                <<"sprints">> => NormSprints,
+                <<"activeSprintId">> => ActiveSprintId,
+                <<"tasks">> => Tasks,
+                <<"users">> => Users,
+                <<"metrics">> => Metrics
+            }
+    end.
+
+-rpc.
+project_metrics(ProjectCode0) ->
+    _ = require_user(),
+    Board = load_board(ProjectCode0),
+    maps:get(<<"metrics">>, Board, empty_metrics()).
+
+-rpc.
+move_task(TaskId0, TargetColId0, BeforeTaskId0) ->
+    User = current_user(),
+    case User of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            TaskId = to_int(TaskId0),
+            TargetColId = to_int(TargetColId0),
+            BeforeTaskId = to_int(BeforeTaskId0),
+            case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                Task ->
+                    Pid = to_int(maps:get(<<"project_id">>, Task, 0)),
+                    case lyn_query:find(lyn_query:from(<<"columns">>), TargetColId) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Invalid target column for this project.">>};
+                        TargetCol ->
+                            case to_int(maps:get(<<"project_id">>, TargetCol, 0)) =:= Pid of
+                                false ->
+                                    #{<<"ok">> => false, <<"error">> => <<"Invalid target column for this project.">>};
+                                true ->
+                                    SourceColId = to_int(maps:get(<<"column_id">>, Task, 0)),
+                                    ColCount = lyn_db:transaction(fun() ->
+                                        Now = erlang:system_time(second),
+                                        DestRows = lyn_query:get(
+                                            lyn_query:order_by(
+                                                lyn_query:order_by(lyn_query:where(lyn_query:from(<<"tasks">>), <<"column_id">>, TargetColId), <<"position">>, <<"ASC">>),
+                                                <<"id">>, <<"ASC">>
+                                            )
+                                        ),
+                                        DestIds0 = [to_int(maps:get(<<"id">>, R)) || R <- DestRows, to_int(maps:get(<<"id">>, R)) =/= TaskId],
+                                        DestIds = insert_before(DestIds0, BeforeTaskId, TaskId),
+                                        lists:foreach(
+                                            fun({Pos, Id}) ->
+                                                Upd0 = #{<<"position">> => Pos * 10},
+                                                Upd = case Id =:= TaskId of
+                                                    true -> Upd0#{<<"column_id">> => TargetColId, <<"updated_at">> => Now};
+                                                    false -> Upd0
+                                                end,
+                                                lyn_query:update(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, Id), Upd)
+                                            end,
+                                            lists:enumerate(1, DestIds)
+                                        ),
+                                        case SourceColId =/= TargetColId of
+                                            true ->
+                                                SrcRows = lyn_query:get(
+                                                    lyn_query:order_by(
+                                                        lyn_query:order_by(lyn_query:where(lyn_query:from(<<"tasks">>), <<"column_id">>, SourceColId), <<"position">>, <<"ASC">>),
+                                                        <<"id">>, <<"ASC">>
+                                                    )
+                                                ),
+                                                lists:foreach(
+                                                    fun({Pos, R}) ->
+                                                        lyn_query:update(
+                                                            lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, to_int(maps:get(<<"id">>, R))),
+                                                            #{<<"position">> => Pos * 10}
+                                                        )
+                                                    end,
+                                                    lists:enumerate(1, SrcRows)
+                                                );
+                                            false ->
+                                                ok
+                                        end,
+                                        length(DestIds)
+                                    end),
+                                    Verb = case SourceColId =:= TargetColId of true -> <<"reordered">>; false -> <<"moved">> end,
+                                    VerbCap = case SourceColId =:= TargetColId of true -> <<"Reordered">>; false -> <<"Moved">> end,
+                                    ColName = lyn:to_bin(maps:get(<<"name">>, TargetCol, <<>>)),
+                                    TCode = lyn:to_bin(maps:get(<<"code">>, Task, <<>>)),
+                                    TTitle = lyn:to_bin(maps:get(<<"title">>, Task, <<>>)),
+                                    ActorName = lyn:to_bin(maps:get(<<"name">>, User, <<"Member">>)),
+                                    log_activity(Pid, TaskId, ActorName, <<Verb/binary, "_task">>,
+                                        <<VerbCap/binary, " ", TCode/binary, " (", TTitle/binary, ") in ", ColName/binary>>),
+                                    WipLimit = to_int(maps:get(<<"wip_limit">>, TargetCol, 0)),
+                                    Proj = lyn_query:find(lyn_query:from(<<"projects">>), Pid),
+                                    ProjCode = case Proj of #{<<"code">> := PC} -> PC; _ -> <<"SFL">> end,
+                                    FreshBoard = load_board(ProjCode),
+                                    #{
+                                        <<"ok">> => true,
+                                        <<"moved">> => true,
+                                        <<"wipExceeded">> => (WipLimit > 0 andalso ColCount > WipLimit),
+                                        <<"wipLimit">> => WipLimit,
+                                        <<"columnCount">> => ColCount,
+                                        <<"columnName">> => ColName,
+                                        <<"board">> => FreshBoard
+                                    }
+                            end
+                    end
+            end
+    end.
+
+-rpc.
+quick_create_task(ProjectId0, ColumnId0, Title0, SprintId0) ->
+    User = current_user(),
+    case User of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            ProjectId = to_int(ProjectId0),
+            ColumnId = to_int(ColumnId0),
+            SprintId = to_int(SprintId0),
+            Title = string:trim(lyn:to_bin(Title0)),
+            case lyn_validation:validate(#{<<"title">> => Title}, #{<<"title">> => <<"required|min:2|max:180">>}) of
+                {error, _} ->
+                    #{<<"ok">> => false, <<"error">> => <<"Task title must be at least 2 characters.">>};
+                {ok, _} ->
+                    case lyn_query:find(lyn_query:from(<<"projects">>), ProjectId) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Project not found.">>};
+                        Proj ->
+                            {NewId, Code} = lyn_db:transaction(fun() ->
+                                Seq = to_int(maps:get(<<"next_seq">>, Proj, 101)),
+                                PCode = lyn:to_bin(maps:get(<<"code">>, Proj, <<"SFL">>)),
+                                TCode = <<PCode/binary, "-", (integer_to_binary(Seq))/binary>>,
+                                lyn_query:update(lyn_query:where(lyn_query:from(<<"projects">>), <<"id">>, ProjectId), #{<<"next_seq">> => Seq + 1}),
+                                MaxRow = lyn_query:first(lyn_query:order_by(lyn_query:where(lyn_query:from(<<"tasks">>), <<"column_id">>, ColumnId), <<"position">>, <<"DESC">>)),
+                                NextPos = case MaxRow of undefined -> 10; R -> to_int(maps:get(<<"position">>, R, 0)) + 10 end,
+                                Now = erlang:system_time(second),
+                                Id = lyn_query:insert_get_id(lyn_query:from(<<"tasks">>), #{
+                                    <<"project_id">> => ProjectId,
+                                    <<"column_id">> => ColumnId,
+                                    <<"sprint_id">> => case SprintId > 0 of true -> SprintId; false -> undefined end,
+                                    <<"code">> => TCode,
+                                    <<"title">> => Title,
+                                    <<"description">> => <<>>,
+                                    <<"priority">> => <<"medium">>,
+                                    <<"type">> => <<"feature">>,
+                                    <<"story_points">> => 3,
+                                    <<"assignee_id">> => undefined,
+                                    <<"reporter_id">> => to_int(maps:get(<<"id">>, User, 1)),
+                                    <<"due_date">> => undefined,
+                                    <<"labels">> => <<>>,
+                                    <<"position">> => NextPos,
+                                    <<"checklist_json">> => <<"[]">>,
+                                    <<"created_at">> => Now,
+                                    <<"updated_at">> => Now
+                                }),
+                                {Id, TCode}
+                            end),
+                            ActorName = lyn:to_bin(maps:get(<<"name">>, User, <<"Member">>)),
+                            log_activity(ProjectId, NewId, ActorName, <<"created_task">>, <<"Created ", Code/binary, " (", Title/binary, ")">>),
+                            FreshBoard = load_board(maps:get(<<"code">>, Proj, <<"SFL">>)),
+                            #{<<"ok">> => true, <<"id">> => NewId, <<"code">> => Code, <<"board">> => FreshBoard}
+                    end
+            end
+    end.
+
+-rpc.
+get_task_detail(TaskId0) ->
+    _ = require_user(),
+    TaskId = to_int(TaskId0),
+    case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+        T ->
+            Users = maps:from_list([{to_int(maps:get(<<"id">>, U, 0)), U} || U <- demo_users()]),
+            Comments = lists:map(
+                fun(C) ->
+                    Author = maps:get(to_int(maps:get(<<"user_id">>, C, 0)), Users, #{<<"name">> => <<"Member">>, <<"avatar_color">> => <<"#64748b">>}),
+                    #{
+                        <<"id">> => to_int(maps:get(<<"id">>, C, 0)),
+                        <<"author">> => lyn:to_bin(maps:get(<<"name">>, Author, <<"Member">>)),
+                        <<"avatar_color">> => lyn:to_bin(maps:get(<<"avatar_color">>, Author, <<"#64748b">>)),
+                        <<"body">> => lyn:to_bin(maps:get(<<"body">>, C, <<>>)),
+                        <<"at">> => format_ts(maps:get(<<"created_at">>, C, 0))
+                    }
+                end,
+                lyn_query:get(lyn_query:order_by(lyn_query:where(lyn_query:from(<<"task_comments">>), <<"task_id">>, TaskId), <<"created_at">>, <<"ASC">>))
+            ),
+            Attachments = lists:map(
+                fun(A) ->
+                    Aid = to_int(maps:get(<<"id">>, A, 0)),
+                    Sz = to_int(maps:get(<<"size_bytes">>, A, 0)),
+                    #{
+                        <<"id">> => Aid,
+                        <<"file_name">> => lyn:to_bin(maps:get(<<"file_name">>, A, <<>>)),
+                        <<"mime_type">> => lyn:to_bin(maps:get(<<"mime_type">>, A, <<"application/octet-stream">>)),
+                        <<"size_kb">> => max(1, round(Sz / 1024)),
+                        <<"download_url">> => <<"/api/attachments/", (integer_to_binary(Aid))/binary, "/download">>
+                    }
+                end,
+                lyn_query:get(lyn_query:order_by(lyn_query:where(lyn_query:from(<<"task_attachments">>), <<"task_id">>, TaskId), <<"created_at">>, <<"DESC">>))
+            ),
+            #{
+                <<"ok">> => true,
+                <<"id">> => to_int(maps:get(<<"id">>, T, 0)),
+                <<"code">> => lyn:to_bin(maps:get(<<"code">>, T, <<>>)),
+                <<"project_id">> => to_int(maps:get(<<"project_id">>, T, 1)),
+                <<"column_id">> => to_int(maps:get(<<"column_id">>, T, 0)),
+                <<"sprint_id">> => case maps:get(<<"sprint_id">>, T, undefined) of undefined -> 0; SV -> to_int(SV) end,
+                <<"title">> => lyn:to_bin(maps:get(<<"title">>, T, <<>>)),
+                <<"description">> => lyn:to_bin(maps:get(<<"description">>, T, <<>>)),
+                <<"priority">> => lyn:to_bin(maps:get(<<"priority">>, T, <<"medium">>)),
+                <<"type">> => lyn:to_bin(maps:get(<<"type">>, T, <<"feature">>)),
+                <<"story_points">> => to_int(maps:get(<<"story_points">>, T, 3)),
+                <<"assignee_id">> => case maps:get(<<"assignee_id">>, T, undefined) of undefined -> 0; AV -> to_int(AV) end,
+                <<"due_date">> => case maps:get(<<"due_date">>, T, undefined) of undefined -> <<>>; DV -> lyn:to_bin(DV) end,
+                <<"labels">> => lyn:to_bin(maps:get(<<"labels">>, T, <<>>)),
+                <<"checklist">> => decode_checklist(maps:get(<<"checklist_json">>, T, <<"[]">>)),
+                <<"comments">> => Comments,
+                <<"attachments">> => Attachments
+            }
+    end.
+
+-rpc.
+save_task_detail(TaskId0, Title0, Desc0, ColId0, SprintId0, Prio0, Type0, Pts0, AssigneeId0, Due0, Labels0) ->
+    User = current_user(),
+    case User of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            TaskId = to_int(TaskId0),
+            Title = string:trim(lyn:to_bin(Title0)),
+            Prio = string:lowercase(string:trim(lyn:to_bin(Prio0))),
+            Type = string:lowercase(string:trim(lyn:to_bin(Type0))),
+            Pts = max(0, min(40, to_int(Pts0))),
+            case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                Task ->
+                    case lyn_validation:validate(
+                        #{<<"title">> => Title, <<"priority">> => Prio, <<"type">> => Type},
+                        #{<<"title">> => <<"required|min:2|max:180">>, <<"priority">> => <<"required|in:urgent,high,medium,low">>, <<"type">> => <<"required|in:feature,bug,chore,spike">>}
+                    ) of
+                        {error, _} ->
+                            #{<<"ok">> => false, <<"error">> => <<"Please provide a valid title (2-180 chars), priority, and type.">>};
+                        {ok, _} ->
+                            ColId = to_int(ColId0),
+                            SprintId = to_int(SprintId0),
+                            AssigneeId = to_int(AssigneeId0),
+                            Due = string:trim(lyn:to_bin(Due0)),
+                            Labels = string:trim(lyn:to_bin(Labels0)),
+                            lyn_query:update(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, TaskId), #{
+                                <<"title">> => Title,
+                                <<"description">> => string:trim(lyn:to_bin(Desc0)),
+                                <<"column_id">> => ColId,
+                                <<"sprint_id">> => case SprintId > 0 of true -> SprintId; false -> undefined end,
+                                <<"priority">> => Prio,
+                                <<"type">> => Type,
+                                <<"story_points">> => Pts,
+                                <<"assignee_id">> => case AssigneeId > 0 of true -> AssigneeId; false -> undefined end,
+                                <<"due_date">> => case Due =/= <<>> of true -> Due; false -> undefined end,
+                                <<"labels">> => Labels,
+                                <<"updated_at">> => erlang:system_time(second)
+                            }),
+                            Pid = to_int(maps:get(<<"project_id">>, Task, 1)),
+                            TCode = lyn:to_bin(maps:get(<<"code">>, Task, <<>>)),
+                            log_activity(Pid, TaskId, lyn:to_bin(maps:get(<<"name">>, User, <<"Member">>)), <<"updated_task">>,
+                                <<"Updated ", TCode/binary, " (", Title/binary, ")">>),
+                            ProjCode = project_code_by_id(Pid),
+                            #{<<"ok">> => true, <<"board">> => load_board(ProjCode)}
+                    end
+            end
+    end.
+
+-rpc.
+delete_task(TaskId0) ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, User} ->
+            TaskId = to_int(TaskId0),
+            case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                Task ->
+                    Pid = to_int(maps:get(<<"project_id">>, Task, 1)),
+                    lyn_db:transaction(fun() ->
+                        lyn_query:delete(lyn_query:where(lyn_query:from(<<"task_comments">>), <<"task_id">>, TaskId)),
+                        lyn_query:delete(lyn_query:where(lyn_query:from(<<"task_attachments">>), <<"task_id">>, TaskId)),
+                        lyn_query:delete(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, TaskId))
+                    end),
+                    TCode = lyn:to_bin(maps:get(<<"code">>, Task, <<>>)),
+                    TTitle = lyn:to_bin(maps:get(<<"title">>, Task, <<>>)),
+                    log_activity(Pid, undefined, lyn:to_bin(maps:get(<<"name">>, User, <<"Lead">>)), <<"deleted_task">>,
+                        <<"Deleted ", TCode/binary, " (", TTitle/binary, ")">>),
+                    #{<<"ok">> => true, <<"board">> => load_board(project_code_by_id(Pid))}
+            end
+    end.
+
+-rpc.
+add_checklist_item(TaskId0, Text0) ->
+    User = current_user(),
+    case User of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            TaskId = to_int(TaskId0),
+            Text = string:trim(lyn:to_bin(Text0)),
+            case Text of
+                <<>> ->
+                    #{<<"ok">> => false, <<"error">> => <<"Subtask text cannot be empty.">>};
+                _ ->
+                    case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                        Task ->
+                            Items = decode_checklist(maps:get(<<"checklist_json">>, Task, <<"[]">>)) ++ [#{<<"text">> => Text, <<"done">> => false}],
+                            lyn_query:update(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, TaskId), #{
+                                <<"checklist_json">> => lyn_json:encode(Items),
+                                <<"updated_at">> => erlang:system_time(second)
+                            }),
+                            Pid = to_int(maps:get(<<"project_id">>, Task, 1)),
+                            TCode = lyn:to_bin(maps:get(<<"code">>, Task, <<>>)),
+                            log_activity(Pid, TaskId, lyn:to_bin(maps:get(<<"name">>, User, <<"Member">>)), <<"checklist">>,
+                                <<"Added subtask to ", TCode/binary>>),
+                            #{<<"ok">> => true, <<"checklist">> => Items, <<"board">> => load_board(project_code_by_id(Pid))}
+                    end
+            end
+    end.
+
+-rpc.
+toggle_checklist_item(TaskId0, Index0) ->
+    case current_user() of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            TaskId = to_int(TaskId0),
+            Idx = to_int(Index0),
+            case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                Task ->
+                    Items0 = decode_checklist(maps:get(<<"checklist_json">>, Task, <<"[]">>)),
+                    Items = [
+                        case I =:= Idx of
+                            true -> Item#{<<"done">> => not (maps:get(<<"done">>, Item, false) =:= true)};
+                            false -> Item
+                        end
+                        || {I, Item} <- lists:enumerate(0, Items0)
+                    ],
+                    lyn_query:update(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, TaskId), #{
+                        <<"checklist_json">> => lyn_json:encode(Items),
+                        <<"updated_at">> => erlang:system_time(second)
+                    }),
+                    Pid = to_int(maps:get(<<"project_id">>, Task, 1)),
+                    #{<<"ok">> => true, <<"checklist">> => Items, <<"board">> => load_board(project_code_by_id(Pid))}
+            end
+    end.
+
+-rpc.
+add_task_comment(TaskId0, Body0) ->
+    User = current_user(),
+    case User of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            TaskId = to_int(TaskId0),
+            Body = string:trim(lyn:to_bin(Body0)),
+            case Body of
+                <<>> ->
+                    #{<<"ok">> => false, <<"error">> => <<"Comment cannot be empty.">>};
+                _ ->
+                    case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                        Task ->
+                            lyn_query:insert(lyn_query:from(<<"task_comments">>), #{
+                                <<"task_id">> => TaskId,
+                                <<"user_id">> => to_int(maps:get(<<"id">>, User, 1)),
+                                <<"body">> => Body,
+                                <<"created_at">> => erlang:system_time(second)
+                            }),
+                            Pid = to_int(maps:get(<<"project_id">>, Task, 1)),
+                            TCode = lyn:to_bin(maps:get(<<"code">>, Task, <<>>)),
+                            log_activity(Pid, TaskId, lyn:to_bin(maps:get(<<"name">>, User, <<"Member">>)), <<"commented">>,
+                                <<"Commented on ", TCode/binary>>),
+                            Detail = get_task_detail(TaskId),
+                            #{
+                                <<"ok">> => true,
+                                <<"comments">> => maps:get(<<"comments">>, Detail, []),
+                                <<"board">> => load_board(project_code_by_id(Pid))
+                            }
+                    end
+            end
+    end.
+
+-rpc.
+save_board_column(ProjectId0, ColumnId0, Name0, Color0, WipLimit0) ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, User} ->
+            ProjectId = to_int(ProjectId0),
+            ColumnId = to_int(ColumnId0),
+            Name = string:trim(lyn:to_bin(Name0)),
+            WipLimit = max(0, min(50, to_int(WipLimit0))),
+            case byte_size(Name) >= 2 andalso byte_size(Name) =< 40 of
+                false ->
+                    #{<<"ok">> => false, <<"error">> => <<"Column name must be 2 to 40 characters.">>};
+                true ->
+                    ColorTrim = string:trim(lyn:to_bin(Color0)),
+                    Hex = case re:run(ColorTrim, <<"^#[0-9a-fA-F]{6}$">>) of
+                        {match, _} -> ColorTrim;
+                        nomatch -> <<"#6366f1">>
+                    end,
+                    ActorName = lyn:to_bin(maps:get(<<"name">>, User, <<"Lead">>)),
+                    SavedId = case ColumnId > 0 of
+                        true ->
+                            lyn_query:update(lyn_query:where(lyn_query:from(<<"columns">>), <<"id">>, ColumnId), #{
+                                <<"name">> => Name,
+                                <<"color">> => Hex,
+                                <<"wip_limit">> => WipLimit
+                            }),
+                            log_activity(ProjectId, undefined, ActorName, <<"updated_column">>,
+                                <<"Updated column '", Name/binary, "' (WIP ", (integer_to_binary(WipLimit))/binary, ")">>),
+                            ColumnId;
+                        false ->
+                            MaxRow = lyn_query:first(lyn_query:order_by(lyn_query:where(lyn_query:from(<<"columns">>), <<"project_id">>, ProjectId), <<"position">>, <<"DESC">>)),
+                            NextPos = case MaxRow of undefined -> 10; R -> to_int(maps:get(<<"position">>, R, 0)) + 10 end,
+                            Slug = <<(lyn_ui:slugify(Name))/binary, "_", (integer_to_binary(erlang:unique_integer([positive]) rem 9999))/binary>>,
+                            NewId = lyn_query:insert_get_id(lyn_query:from(<<"columns">>), #{
+                                <<"project_id">> => ProjectId,
+                                <<"slug">> => Slug,
+                                <<"name">> => Name,
+                                <<"color">> => Hex,
+                                <<"wip_limit">> => WipLimit,
+                                <<"position">> => NextPos,
+                                <<"is_done">> => 0
+                            }),
+                            log_activity(ProjectId, undefined, ActorName, <<"created_column">>,
+                                <<"Added board column '", Name/binary, "'">>),
+                            NewId
+                    end,
+                    #{<<"ok">> => true, <<"id">> => SavedId, <<"board">> => load_board(project_code_by_id(ProjectId))}
+            end
+    end.
+
+-rpc.
+load_sprints_overview(ProjectCode0) ->
+    _ = require_user(),
+    Board = load_board(ProjectCode0),
+    Proj = maps:get(<<"project">>, Board, undefined),
+    case Proj of
+        undefined ->
+            #{<<"project">> => undefined, <<"projects">> => [], <<"sprints">> => [], <<"backlog">> => [], <<"activeSprintId">> => 0};
+        _ ->
+            DoneColIds = [maps:get(<<"id">>, C) || C <- maps:get(<<"columns">>, Board, []), maps:get(<<"is_done">>, C, false) =:= true],
+            AllTasks = [
+                T#{<<"is_done">> => lists:member(maps:get(<<"column_id">>, T, 0), DoneColIds)}
+                || T <- maps:get(<<"tasks">>, Board, [])
+            ],
+            Backlog = [T || T <- AllTasks, maps:get(<<"sprint_id">>, T, 0) =:= 0],
+            Sprints = lists:map(
+                fun(S) ->
+                    Sid = maps:get(<<"id">>, S, 0),
+                    Items = [T || T <- AllTasks, maps:get(<<"sprint_id">>, T, 0) =:= Sid],
+                    TotalPts = lists:sum([maps:get(<<"story_points">>, T, 0) || T <- Items]),
+                    DonePts = lists:sum([maps:get(<<"story_points">>, T, 0) || T <- Items, maps:get(<<"is_done">>, T, false) =:= true]),
+                    Pct = case TotalPts > 0 of true -> round((DonePts / TotalPts) * 100); false -> 0 end,
+                    S#{<<"tasks">> => Items, <<"total_pts">> => TotalPts, <<"done_pts">> => DonePts, <<"pct">> => Pct}
+                end,
+                maps:get(<<"sprints">>, Board, [])
+            ),
+            #{
+                <<"project">> => Proj,
+                <<"projects">> => maps:get(<<"projects">>, Board, []),
+                <<"sprints">> => Sprints,
+                <<"backlog">> => Backlog,
+                <<"activeSprintId">> => maps:get(<<"activeSprintId">>, Board, 0)
+            }
+    end.
+
+-rpc.
+assign_task_sprint(TaskId0, SprintId0) ->
+    User = current_user(),
+    case User of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        _ ->
+            TaskId = to_int(TaskId0),
+            SprintId = to_int(SprintId0),
+            case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Task not found.">>};
+                Task ->
+                    lyn_query:update(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, TaskId), #{
+                        <<"sprint_id">> => case SprintId > 0 of true -> SprintId; false -> undefined end,
+                        <<"updated_at">> => erlang:system_time(second)
+                    }),
+                    Pid = to_int(maps:get(<<"project_id">>, Task, 1)),
+                    TCode = lyn:to_bin(maps:get(<<"code">>, Task, <<>>)),
+                    Summary = case SprintId > 0 of
+                        true -> <<"Moved ", TCode/binary, " into sprint #", (integer_to_binary(SprintId))/binary>>;
+                        false -> <<"Moved ", TCode/binary, " to backlog">>
+                    end,
+                    log_activity(Pid, TaskId, lyn:to_bin(maps:get(<<"name">>, User, <<"Member">>)), <<"sprint_move">>, Summary),
+                    #{<<"ok">> => true, <<"overview">> => load_sprints_overview(project_code_by_id(Pid))}
+            end
+    end.
+
+-rpc.
+create_sprint(ProjectId0, Name0, Goal0, StartDate0, EndDate0) ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, User} ->
+            ProjectId = to_int(ProjectId0),
+            Name = string:trim(lyn:to_bin(Name0)),
+            Goal = string:trim(lyn:to_bin(Goal0)),
+            StartDate = string:trim(lyn:to_bin(StartDate0)),
+            EndDate = string:trim(lyn:to_bin(EndDate0)),
+            case byte_size(Name) >= 2 andalso StartDate =/= <<>> andalso EndDate =/= <<>> of
+                false ->
+                    #{<<"ok">> => false, <<"error">> => <<"Sprint name, start date, and end date are required.">>};
+                true ->
+                    Id = lyn_query:insert_get_id(lyn_query:from(<<"sprints">>), #{
+                        <<"project_id">> => ProjectId,
+                        <<"name">> => Name,
+                        <<"goal">> => Goal,
+                        <<"start_date">> => StartDate,
+                        <<"end_date">> => EndDate,
+                        <<"status">> => <<"planned">>
+                    }),
+                    log_activity(ProjectId, undefined, lyn:to_bin(maps:get(<<"name">>, User, <<"Lead">>)), <<"created_sprint">>,
+                        <<"Planned sprint '", Name/binary, "'">>),
+                    #{<<"ok">> => true, <<"id">> => Id, <<"overview">> => load_sprints_overview(project_code_by_id(ProjectId))}
+            end
+    end.
+
+-rpc.
+transition_sprint(SprintId0, Status0) ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, User} ->
+            SprintId = to_int(SprintId0),
+            Status = string:lowercase(string:trim(lyn:to_bin(Status0))),
+            case lyn_query:find(lyn_query:from(<<"sprints">>), SprintId) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Sprint not found.">>};
+                Sprint ->
+                    Pid = to_int(maps:get(<<"project_id">>, Sprint, 1)),
+                    RolledOver = lyn_db:transaction(fun() ->
+                        case Status of
+                            <<"active">> ->
+                                lyn_query:update(
+                                    lyn_query:where(lyn_query:where(lyn_query:from(<<"sprints">>), <<"project_id">>, Pid), <<"status">>, <<"active">>),
+                                    #{<<"status">> => <<"completed">>}
+                                ),
+                                lyn_query:update(lyn_query:where(lyn_query:from(<<"sprints">>), <<"id">>, SprintId), #{<<"status">> => <<"active">>}),
+                                0;
+                            <<"completed">> ->
+                                lyn_query:update(lyn_query:where(lyn_query:from(<<"sprints">>), <<"id">>, SprintId), #{<<"status">> => <<"completed">>}),
+                                DoneCols = lyn_query:get(lyn_query:where(lyn_query:where(lyn_query:from(<<"columns">>), <<"project_id">>, Pid), <<"is_done">>, 1)),
+                                DoneIds = [to_int(maps:get(<<"id">>, C, 0)) || C <- DoneCols],
+                                NextSprint = lyn_query:first(
+                                    lyn_query:order_by(
+                                        lyn_query:where(lyn_query:where(lyn_query:from(<<"sprints">>), <<"project_id">>, Pid), <<"status">>, <<"planned">>),
+                                        <<"id">>, <<"ASC">>
+                                    )
+                                ),
+                                NextSprintId = case NextSprint of undefined -> undefined; NS -> to_int(maps:get(<<"id">>, NS, 0)) end,
+                                SprintTasks = lyn_query:get(lyn_query:where(lyn_query:from(<<"tasks">>), <<"sprint_id">>, SprintId)),
+                                Now = erlang:system_time(second),
+                                lists:foldl(
+                                    fun(T, Acc) ->
+                                        case lists:member(to_int(maps:get(<<"column_id">>, T, 0)), DoneIds) of
+                                            true -> Acc;
+                                            false ->
+                                                lyn_query:update(lyn_query:where(lyn_query:from(<<"tasks">>), <<"id">>, to_int(maps:get(<<"id">>, T))), #{
+                                                    <<"sprint_id">> => NextSprintId,
+                                                    <<"updated_at">> => Now
+                                                }),
+                                                Acc + 1
+                                        end
+                                    end,
+                                    0,
+                                    SprintTasks
+                                );
+                            _ ->
+                                0
+                        end
+                    end),
+                    SName = lyn:to_bin(maps:get(<<"name">>, Sprint, <<>>)),
+                    RollNote = case RolledOver > 0 of
+                        true -> <<" (", (integer_to_binary(RolledOver))/binary, " unfinished rolled over)">>;
+                        false -> <<>>
+                    end,
+                    log_activity(Pid, undefined, lyn:to_bin(maps:get(<<"name">>, User, <<"Lead">>)), <<"sprint_", Status/binary>>,
+                        <<"Marked '", SName/binary, "' as ", Status/binary, RollNote/binary>>),
+                    #{
+                        <<"ok">> => true,
+                        <<"status">> => Status,
+                        <<"rolledOver">> => RolledOver,
+                        <<"overview">> => load_sprints_overview(project_code_by_id(Pid))
+                    }
+            end
+    end.
+
+-rpc.
+load_team_workload() ->
+    _ = require_user(),
+    Users = demo_users(),
+    DoneCols = lyn_query:get(lyn_query:where(lyn_query:from(<<"columns">>), <<"is_done">>, 1)),
+    DoneIds = [to_int(maps:get(<<"id">>, C, 0)) || C <- DoneCols],
+    Tasks = lyn_query:get(lyn_query:from(<<"tasks">>)),
+    InitStats = maps:from_list([
+        {to_int(maps:get(<<"id">>, U, 0)), #{<<"open_tasks">> => 0, <<"open_pts">> => 0, <<"done_pts">> => 0, <<"urgent">> => 0, <<"bugs">> => 0}}
+        || U <- Users
+    ]),
+    {StatsMap, UnassignedCount, UnassignedPts} = lists:foldl(
+        fun(T, {SAcc, UCount, UPts}) ->
+            Aid = case maps:get(<<"assignee_id">>, T, undefined) of undefined -> 0; V -> to_int(V) end,
+            IsDone = lists:member(to_int(maps:get(<<"column_id">>, T, 0)), DoneIds),
+            Pts = to_int(maps:get(<<"story_points">>, T, 0)),
+            case Aid > 0 andalso maps:is_key(Aid, SAcc) of
+                false ->
+                    case IsDone of
+                        true -> {SAcc, UCount, UPts};
+                        false -> {SAcc, UCount + 1, UPts + Pts}
+                    end;
+                true ->
+                    St = maps:get(Aid, SAcc),
+                    St1 = case IsDone of
+                        true ->
+                            St#{<<"done_pts">> => maps:get(<<"done_pts">>, St) + Pts};
+                        false ->
+                            UrgAdd = case maps:get(<<"priority">>, T, <<>>) =:= <<"urgent">> of true -> 1; false -> 0 end,
+                            BugAdd = case maps:get(<<"type">>, T, <<>>) =:= <<"bug">> of true -> 1; false -> 0 end,
+                            St#{
+                                <<"open_tasks">> => maps:get(<<"open_tasks">>, St) + 1,
+                                <<"open_pts">> => maps:get(<<"open_pts">>, St) + Pts,
+                                <<"urgent">> => maps:get(<<"urgent">>, St) + UrgAdd,
+                                <<"bugs">> => maps:get(<<"bugs">>, St) + BugAdd
+                            }
+                    end,
+                    {maps:put(Aid, St1, SAcc), UCount, UPts}
+            end
+        end,
+        {InitStats, 0, 0},
+        Tasks
+    ),
+    Members = lists:map(
+        fun(U) ->
+            Uid = to_int(maps:get(<<"id">>, U, 0)),
+            St = maps:get(Uid, StatsMap),
+            Cap = max(1, to_int(maps:get(<<"capacity_pts">>, U, 20))),
+            OpenPts = maps:get(<<"open_pts">>, St, 0),
+            Pct = round((OpenPts / Cap) * 100),
+            Status = if
+                Pct > 100 -> <<"overloaded">>;
+                Pct >= 75 -> <<"optimal">>;
+                true -> <<"available">>
+            end,
+            maps:merge(U, St#{<<"utilization_pct">> => Pct, <<"status">> => Status})
+        end,
+        Users
+    ),
+    MailLogPath = filename:join(kanban_data_dir(), "mail.log"),
+    MailRaw = case file:read_file(MailLogPath) of {ok, Bin} -> Bin; _ -> <<>> end,
+    RecentMails = [string:trim(M) || M <- binary:split(MailRaw, <<"\n---\n">>, [global, trim_all]), string:trim(M) =/= <<>>],
+    LastDigest = case RecentMails of
+        [] -> <<>>;
+        _ ->
+            Last = lists:last(RecentMails),
+            string:slice(Last, 0, 500)
+    end,
+    #{
+        <<"members">> => Members,
+        <<"unassignedCount">> => UnassignedCount,
+        <<"unassignedPts">> => UnassignedPts,
+        <<"sentDigestsCount">> => length(RecentMails),
+        <<"lastDigest">> => LastDigest
+    }.
+
+-rpc.
+send_sprint_digest(RecipientEmail0) ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Email = string:trim(lyn:to_bin(RecipientEmail0)),
+            case lyn_validation:validate(#{<<"email">> => Email}, #{<<"email">> => <<"required|email">>}) of
+                {error, _} ->
+                    #{<<"ok">> => false, <<"error">> => <<"Please enter a valid recipient email address.">>};
+                {ok, _} ->
+                    Team = load_team_workload(),
+                    ActorName = lyn:to_bin(maps:get(<<"name">>, Actor, <<"Lead">>)),
+                    Header = <<"SprintFlow Team Workload Digest (triggered by ", ActorName/binary, "):">>,
+                    MemberLines = [
+                        <<"- ", (lyn:to_bin(maps:get(<<"name">>, M)))/binary, " (", (lyn:to_bin(maps:get(<<"title">>, M)))/binary, "): ",
+                          (integer_to_binary(maps:get(<<"open_pts">>, M, 0)))/binary, "/",
+                          (integer_to_binary(maps:get(<<"capacity_pts">>, M, 20)))/binary, " pts (",
+                          (integer_to_binary(maps:get(<<"utilization_pct">>, M, 0)))/binary, "%) ", 194, 183, " ",
+                          (integer_to_binary(maps:get(<<"open_tasks">>, M, 0)))/binary, " open tasks">>
+                        || M <- maps:get(<<"members">>, Team, [])
+                    ],
+                    Footer = <<"Unassigned backlog/sprint tasks: ",
+                        (integer_to_binary(maps:get(<<"unassignedCount">>, Team, 0)))/binary, " (",
+                        (integer_to_binary(maps:get(<<"unassignedPts">>, Team, 0)))/binary, " pts)">>,
+                    TextBody = iolist_to_binary(lists:join(<<"\n">>, [Header, <<>>] ++ MemberLines ++ [<<>>, Footer])),
+                    Subject = <<"SprintFlow Workload Digest — "/utf8, (today_iso())/binary>>,
+                    JobId = lyn_mail:queue(#{
+                        <<"from">> => <<"digest@sprintflow.io">>,
+                        <<"to">> => Email,
+                        <<"subject">> => Subject,
+                        <<"text">> => TextBody,
+                        <<"html">> => <<"<h2>SprintFlow Workload Digest</h2><pre>", (lyn_html:escape(TextBody))/binary, "</pre>">>
+                    }),
+                    _ = lyn_queue:run_next(<<"default">>),
+                    LogEntry = <<"To: ", Email/binary, "\nSubject: ", Subject/binary, "\n\n", TextBody/binary, "\n---\n">>,
+                    MailLogPath = filename:join(kanban_data_dir(), "mail.log"),
+                    _ = filelib:ensure_dir(MailLogPath),
+                    _ = file:write_file(MailLogPath, LogEntry, [append]),
+                    log_activity(1, undefined, ActorName, <<"sent_digest">>, <<"Queued & delivered sprint digest email to ", Email/binary>>),
+                    #{<<"ok">> => true, <<"jobId">> => JobId, <<"to">> => Email, <<"team">> => load_team_workload()}
+            end
+    end.
+
+-rpc.
+load_insights(ProjectCode0) ->
+    _ = require_user(),
+    Board = load_board(ProjectCode0),
+    Proj = maps:get(<<"project">>, Board, undefined),
+    Pid = case Proj of #{<<"id">> := Id} -> to_int(Id); _ -> 1 end,
+    Tasks = maps:get(<<"tasks">>, Board, []),
+    PrioCounts = lists:foldl(
+        fun(T, Acc) ->
+            P = maps:get(<<"priority">>, T, <<"medium">>),
+            case maps:is_key(P, Acc) of true -> Acc#{P => maps:get(P, Acc) + 1}; false -> Acc end
+        end,
+        #{<<"urgent">> => 0, <<"high">> => 0, <<"medium">> => 0, <<"low">> => 0},
+        Tasks
+    ),
+    TypeCounts = lists:foldl(
+        fun(T, Acc) ->
+            Ty = maps:get(<<"type">>, T, <<"feature">>),
+            case maps:is_key(Ty, Acc) of true -> Acc#{Ty => maps:get(Ty, Acc) + 1}; false -> Acc end
+        end,
+        #{<<"feature">> => 0, <<"bug">> => 0, <<"chore">> => 0, <<"spike">> => 0},
+        Tasks
+    ),
+    ActRows = lyn_query:get(
+        lyn_query:limit(
+            lyn_query:order_by(lyn_query:where(lyn_query:from(<<"activities">>), <<"project_id">>, Pid), <<"created_at">>, <<"DESC">>),
+            20
+        )
+    ),
+    Activities = [
+        #{
+            <<"id">> => to_int(maps:get(<<"id">>, A, 0)),
+            <<"actor">> => lyn:to_bin(maps:get(<<"actor_name">>, A, <<"System">>)),
+            <<"action">> => lyn:to_bin(maps:get(<<"action">>, A, <<>>)),
+            <<"summary">> => lyn:to_bin(maps:get(<<"summary">>, A, <<>>)),
+            <<"at">> => format_ts(maps:get(<<"created_at">>, A, 0))
+        }
+        || A <- ActRows
+    ],
+    ScheduledTasks = lists:map(
+        fun(ST) ->
+            Name = maps:get(name, ST, <<"task">>),
+            Expr = maps:get(cron, ST, <<"* * * * *">>),
+            Desc = case Name of
+                <<"prune-live-events">> -> <<"Prune expired realtime live() cursor events">>;
+                <<"overdue-task-audit">> -> <<"Log weekday morning overdue-task audit">>;
+                _ -> <<"Scheduled background task">>
+            end,
+            NextRun = case Expr of
+                <<"0 * * * *">> -> <<(today_iso())/binary, " (hourly)">>;
+                <<"30 8 * * 1-5">> -> <<(today_iso())/binary, " 08:30">>;
+                _ -> today_iso()
+            end,
+            #{<<"name">> => Name, <<"expression">> => Expr, <<"description">> => Desc, <<"nextRun">> => NextRun}
+        end,
+        lyn_schedule:tasks()
+    ),
+    #{
+        <<"project">> => Proj,
+        <<"projects">> => maps:get(<<"projects">>, Board, []),
+        <<"totalTasks">> => length(Tasks),
+        <<"priorities">> => PrioCounts,
+        <<"types">> => TypeCounts,
+        <<"activities">> => Activities,
+        <<"recentJobs">> => list_recent_jobs(8),
+        <<"scheduledTasks">> => ScheduledTasks
+    }.
+
+-rpc.
+dispatch_auto_balance(ProjectId0) ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            ProjectId = to_int(ProjectId0),
+            JobId = lyn_queue:enqueue(<<"auto_balance_sprint">>, #{
+                <<"project_id">> => ProjectId,
+                <<"actor">> => lyn:to_bin(maps:get(<<"name">>, Actor, <<"Lead">>))
+            }),
+            record_job_owner(JobId, to_int(maps:get(<<"id">>, Actor, 1))),
+            _ = process_kanban_jobs(3),
+            #{
+                <<"ok">> => true,
+                <<"jobId">> => JobId,
+                <<"job">> => load_job(JobId),
+                <<"overview">> => load_sprints_overview(project_code_by_id(ProjectId))
+            }
+    end.
+
+-rpc.
+dispatch_project_export(ProjectId0) ->
+    case current_user() of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Please sign in first.">>};
+        Actor ->
+            ProjectId = to_int(ProjectId0),
+            JobId = lyn_queue:enqueue(<<"export_project_csv">>, #{
+                <<"project_id">> => ProjectId,
+                <<"actor">> => lyn:to_bin(maps:get(<<"name">>, Actor, <<"Member">>))
+            }),
+            record_job_owner(JobId, to_int(maps:get(<<"id">>, Actor, 1))),
+            _ = process_kanban_jobs(3),
+            #{
+                <<"ok">> => true,
+                <<"jobId">> => JobId,
+                <<"job">> => load_job(JobId),
+                <<"insights">> => load_insights(project_code_by_id(ProjectId))
+            }
+    end.
+
+-rpc.
+process_kanban_jobs(Max0) ->
+    _ = require_user(),
+    Max = max(1, min(20, to_int(Max0))),
+    Processed = run_up_to(Max, 0),
+    #{<<"ok">> => true, <<"processed">> => Processed, <<"recent">> => list_recent_jobs(10)}.
+
+-rpc.
+list_recent_jobs(Limit0) ->
+    Limit = max(1, min(50, to_int(Limit0))),
+    Mine = [R || R <- lyn_queue:list(Limit * 5), owns_job(to_int(maps:get(<<"id">>, R, 0)))],
+    [normalize_job_row(R) || R <- lists:sublist(Mine, Limit)].
+
+%% Whether the signed-in user started the job: its row holds messages and download links, so nobody sees
+%% another user's.
+owns_job(JobId) ->
+    case {current_user(), lyn_query:first(lyn_query:where(lyn_query:from(<<"kanban_job_meta">>), <<"job_id">>, JobId))} of
+        {#{<<"id">> := Me}, #{<<"owner_id">> := Owner}} -> to_int(Me) =:= to_int(Owner);
+        _ -> false
+    end.
+
+-rpc.
+load_job(JobId0) ->
+    JobId = to_int(JobId0),
+    case owns_job(JobId) andalso lyn_queue:status(JobId) of
+        Row when is_map(Row) -> normalize_job_row(Row);
+        _ -> undefined
+    end.
+
+-rpc.
+trigger_scheduled_tasks() ->
+    case require_lead_user() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, _} ->
+            Ran = lists:map(
+                fun(#{name := Name, fun_ref := Fun}) ->
+                    _ = Fun(),
+                    Name
+                end,
+                lyn_schedule:tasks()
+            ),
+            #{<<"ok">> => true, <<"ran">> => Ran}
+    end.
+
+%% --- Admin Console Actions (`/_lyn/admin`) ---
+
+-admin(#{title => <<"Workspace Diagnostics">>, group => <<"Operations">>, description => <<"Runtime environment, SQLite counts, and queue summary">>}).
+admin_workspace_info() ->
+    lyn_queue:ensure_table(),
+    #{
+        <<"application">> => <<"SprintFlow Kanban (Lyn Erlang)">>,
+        <<"otp_release">> => list_to_binary(erlang:system_info(otp_release)),
+        <<"projects">> => lyn_query:count(lyn_query:from(<<"projects">>)),
+        <<"sprints">> => lyn_query:count(lyn_query:from(<<"sprints">>)),
+        <<"tasks">> => lyn_query:count(lyn_query:from(<<"tasks">>)),
+        <<"users">> => lyn_query:count(lyn_query:from(<<"users">>)),
+        <<"activities">> => lyn_query:count(lyn_query:from(<<"activities">>)),
+        <<"jobs">> => lyn_query:count(lyn_query:from(<<"lyn_jobs">>))
+    }.
+
+-admin(#{title => <<"Run Overdue Task Audit">>, group => <<"Operations">>, description => <<"Scan all projects for overdue tasks and write an audit entry">>}).
+admin_run_overdue_audit() ->
+    Today = today_iso(),
+    Overdue = lyn_query:count(lyn_query:where(lyn_query:from(<<"tasks">>), <<"due_date">>, <<"<">>, Today)),
+    Actor = case current_user() of #{<<"name">> := N} -> N; _ -> <<"Admin Console">> end,
+    log_activity(1, undefined, Actor, <<"overdue_audit">>,
+        <<"Manual admin audit found ", (integer_to_binary(Overdue))/binary, " overdue task(s)">>),
+    #{<<"ok">> => true, <<"date">> => Today, <<"overdueTasks">> => Overdue}.
+
+-admin(#{title => <<"Workspace Members">>, group => <<"Users & Team">>, description => <<"Browse all registered SprintFlow accounts">>}).
+admin_list_users() ->
+    demo_users().
+
+-admin(#{title => <<"Tasks Directory">>, group => <<"Tasks & Audit">>, description => <<"Cross-column task inventory">>}).
+admin_list_tasks() ->
+    Rows = lyn_query:get(lyn_query:order_by(lyn_query:from(<<"tasks">>), <<"id">>, <<"ASC">>)),
+    [
+        #{
+            <<"id">> => to_int(maps:get(<<"id">>, T, 0)),
+            <<"code">> => lyn:to_bin(maps:get(<<"code">>, T, <<>>)),
+            <<"title">> => lyn:to_bin(maps:get(<<"title">>, T, <<>>)),
+            <<"priority">> => lyn:to_bin(maps:get(<<"priority">>, T, <<>>)),
+            <<"story_points">> => to_int(maps:get(<<"story_points">>, T, 0)),
+            <<"due_date">> => maps:get(<<"due_date">>, T, undefined)
+        }
+        || T <- Rows
+    ].
+
+-admin(#{title => <<"Workspace Audit Log">>, group => <<"Tasks & Audit">>, description => <<"Recent chronological activity stream">>}).
+admin_activity_log() ->
+    Rows = lyn_query:get(lyn_query:limit(lyn_query:order_by(lyn_query:from(<<"activities">>), <<"id">>, <<"DESC">>), 30)),
+    [
+        #{
+            <<"id">> => to_int(maps:get(<<"id">>, R, 0)),
+            <<"actor">> => lyn:to_bin(maps:get(<<"actor_name">>, R, <<"System">>)),
+            <<"action">> => lyn:to_bin(maps:get(<<"action">>, R, <<>>)),
+            <<"summary">> => lyn:to_bin(maps:get(<<"summary">>, R, <<>>)),
+            <<"created_at">> => format_ts(maps:get(<<"created_at">>, R, 0))
+        }
+        || R <- Rows
+    ].
+
+%% --- Internal helpers ---
+
+%% For functions that only read: the user, or a 401 that the page shows
+require_user() ->
+    case current_user() of
+        undefined -> lyn_rpc_error:unauthorized(<<"Please sign in first.">>);
+        User -> User
+    end.
+
+require_lead_user() ->
+    case current_user() of
+        undefined ->
+            {error, <<"Please sign in first.">>};
+        U ->
+            Role = string:lowercase(lyn:to_bin(maps:get(<<"role">>, U, <<>>))),
+            case Role =:= <<"admin">> orelse Role =:= <<"lead">> of
+                true -> {ok, U};
+                false -> {error, <<"Admin or Lead role required for this action.">>}
+            end
+    end.
+
+compute_metrics(Project, NormCols, Tasks) ->
+    DoneIds = [maps:get(<<"id">>, C) || C <- NormCols, maps:get(<<"is_done">>, C, false) =:= true],
+    ColCounts = count_by_key(Tasks, <<"column_id">>),
+    {WipAlerts, ColStats} = lists:foldl(
+        fun(C, {WAcc, ListAcc}) ->
+            Cid = maps:get(<<"id">>, C),
+            Cnt = maps:get(Cid, ColCounts, 0),
+            Wip = maps:get(<<"wip_limit">>, C, 0),
+            Exc = Wip > 0 andalso Cnt > Wip,
+            Stat = #{
+                <<"id">> => Cid,
+                <<"name">> => maps:get(<<"name">>, C),
+                <<"color">> => maps:get(<<"color">>, C),
+                <<"count">> => Cnt,
+                <<"wipLimit">> => Wip,
+                <<"exceeded">> => Exc
+            },
+            {case Exc of true -> WAcc + 1; false -> WAcc end, ListAcc ++ [Stat]}
+        end,
+        {0, []},
+        NormCols
+    ),
+    {TotalPts, DonePts, OpenCnt, DoneCnt, OverdueCnt, UnassignedCnt} = lists:foldl(
+        fun(T, {TP, DP, OC, DC, OV, UN}) ->
+            Pts = maps:get(<<"story_points">>, T, 0),
+            IsDone = lists:member(maps:get(<<"column_id">>, T, 0), DoneIds),
+            case IsDone of
+                true ->
+                    {TP + Pts, DP + Pts, OC, DC + 1, OV, UN};
+                false ->
+                    UnAdd = case maps:get(<<"assignee_id">>, T, 0) =:= 0 of true -> 1; false -> 0 end,
+                    OvAdd = case maps:get(<<"is_overdue">>, T, false) of true -> 1; false -> 0 end,
+                    {TP + Pts, DP, OC + 1, DC, OV + OvAdd, UN + UnAdd}
+            end
+        end,
+        {0, 0, 0, 0, 0, 0},
+        Tasks
+    ),
+    Pct = case TotalPts > 0 of true -> round((DonePts / TotalPts) * 100); false -> 0 end,
+    #{
+        <<"projectCode">> => lyn:to_bin(maps:get(<<"code">>, Project, <<"SFL">>)),
+        <<"projectName">> => lyn:to_bin(maps:get(<<"name">>, Project, <<"SprintFlow">>)),
+        <<"totalTasks">> => length(Tasks),
+        <<"openTasks">> => OpenCnt,
+        <<"doneTasks">> => DoneCnt,
+        <<"totalPoints">> => TotalPts,
+        <<"donePoints">> => DonePts,
+        <<"completionPct">> => Pct,
+        <<"overdueTasks">> => OverdueCnt,
+        <<"unassignedTasks">> => UnassignedCnt,
+        <<"wipAlerts">> => WipAlerts,
+        <<"columns">> => ColStats
+    }.
+
+empty_metrics() ->
+    #{
+        <<"projectCode">> => <<"SFL">>,
+        <<"projectName">> => <<"SprintFlow">>,
+        <<"totalTasks">> => 0,
+        <<"openTasks">> => 0,
+        <<"doneTasks">> => 0,
+        <<"totalPoints">> => 0,
+        <<"donePoints">> => 0,
+        <<"completionPct">> => 0,
+        <<"overdueTasks">> => 0,
+        <<"unassignedTasks">> => 0,
+        <<"wipAlerts">> => 0,
+        <<"columns">> => []
+    }.
+
+insert_before(List, BeforeId, TaskId) when BeforeId =< 0; BeforeId =:= TaskId ->
+    List ++ [TaskId];
+insert_before(List, BeforeId, TaskId) ->
+    insert_before_loop(List, BeforeId, TaskId, []).
+
+insert_before_loop([], _BeforeId, TaskId, Acc) ->
+    lists:reverse([TaskId | Acc]);
+insert_before_loop([H | T], BeforeId, TaskId, Acc) when H =:= BeforeId ->
+    lists:reverse(Acc) ++ [TaskId, H | T];
+insert_before_loop([H | T], BeforeId, TaskId, Acc) ->
+    insert_before_loop(T, BeforeId, TaskId, [H | Acc]).
+
+normalize_job_row(R) ->
+    JobId = to_int(maps:get(<<"id">>, R, 0)),
+    MetaRow = lyn_query:first(lyn_query:where(lyn_query:from(<<"kanban_job_meta">>), <<"job_id">>, JobId)),
+    ResultMap = case MetaRow of
+        #{<<"result_json">> := RJ} ->
+            case lyn_json:decode_safe(RJ) of {ok, M} when is_map(M) -> M; _ -> #{} end;
+        _ -> #{}
+    end,
+    Status0 = lyn:to_bin(maps:get(<<"status">>, R, <<"pending">>)),
+    Status = case Status0 of <<"pending">> -> <<"queued">>; Other -> Other end,
+    Step = case lyn:to_bin(maps:get(<<"progress_msg">>, R, <<>>)) of
+        <<>> -> Status;
+        S -> S
+    end,
+    #{
+        <<"jobId">> => JobId,
+        <<"job">> => lyn:to_bin(maps:get(<<"job">>, R, <<"background_job">>)),
+        <<"status">> => Status,
+        <<"progress">> => to_int(maps:get(<<"progress">>, R, 0)),
+        <<"message">> => Step,
+        <<"step">> => Step,
+        <<"error">> => case maps:get(<<"last_error">>, R, undefined) of undefined -> <<>>; E -> lyn:to_bin(E) end,
+        <<"result">> => ResultMap,
+        <<"summary">> => lyn:to_bin(maps:get(<<"summary">>, ResultMap, <<>>)),
+        <<"downloadUrl">> => lyn:to_bin(maps:get(<<"downloadUrl">>, ResultMap, <<>>)),
+        <<"created_at">> => lyn:to_bin(maps:get(<<"created_at">>, R, <<>>))
+    }.
+
+record_job_owner(JobId, OwnerId) ->
+    lyn_db:execute(
+        <<"INSERT INTO kanban_job_meta (job_id, owner_id, result_json) VALUES (?, ?, '{}') "
+          "ON CONFLICT(job_id) DO UPDATE SET owner_id = excluded.owner_id">>,
+        [JobId, OwnerId]
+    ),
+    ok.
+
+run_up_to(0, Done) -> Done;
+run_up_to(N, Done) ->
+    case lyn_queue:run_next(<<"default">>) of
+        empty -> Done;
+        _ -> run_up_to(N - 1, Done + 1)
+    end.
+
+project_code_by_id(Pid) ->
+    case lyn_query:find(lyn_query:from(<<"projects">>), Pid) of
+        #{<<"code">> := C} -> lyn:to_bin(C);
+        _ -> <<"SFL">>
+    end.
+
+decode_checklist(Json) when is_binary(Json) ->
+    case lyn_json:decode_safe(Json) of
+        {ok, L} when is_list(L) -> L;
+        _ -> []
+    end;
+decode_checklist(_) ->
+    [].
+
+count_by_key(Rows, Key) ->
+    lists:foldl(
+        fun(R, Acc) ->
+            Id = to_int(maps:get(Key, R, 0)),
+            Acc#{Id => maps:get(Id, Acc, 0) + 1}
+        end,
+        #{},
+        Rows
+    ).
+
+log_activity(ProjectId, TaskId, Actor, Action, Summary) ->
+    lyn_query:insert(lyn_query:from(<<"activities">>), #{
+        <<"project_id">> => ProjectId,
+        <<"task_id">> => TaskId,
+        <<"actor_name">> => Actor,
+        <<"action">> => Action,
+        <<"summary">> => Summary,
+        <<"created_at">> => erlang:system_time(second)
+    }),
+    ok.
+
+kanban_data_dir() ->
+    case lyn_state:get_global(kanban, data_dir) of
+        Bin when is_binary(Bin), byte_size(Bin) > 0 -> binary_to_list(Bin);
+        _ ->
+            case os:getenv("KANBAN_DATA_DIR") of
+                D when is_list(D), D =/= "" -> D;
+                _ -> filename:absname("data")
+            end
+    end.
+
+today_iso() ->
+    {{Y, M, D}, _} = calendar:universal_time(),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
+
+format_ts(Ts) when is_integer(Ts) ->
+    Secs = Ts + calendar:datetime_to_gregorian_seconds({{1970, 1, 1}, {0, 0, 0}}),
+    {{_Y, M, D}, {H, Mi, _S}} = calendar:gregorian_seconds_to_datetime(Secs),
+    Mon = month_abbr(M),
+    iolist_to_binary(io_lib:format("~s ~B, ~2..0B:~2..0B", [Mon, D, H, Mi]));
+format_ts(_) ->
+    <<>>.
+
+month_abbr(1) -> <<"Jan">>;
+month_abbr(2) -> <<"Feb">>;
+month_abbr(3) -> <<"Mar">>;
+month_abbr(4) -> <<"Apr">>;
+month_abbr(5) -> <<"May">>;
+month_abbr(6) -> <<"Jun">>;
+month_abbr(7) -> <<"Jul">>;
+month_abbr(8) -> <<"Aug">>;
+month_abbr(9) -> <<"Sep">>;
+month_abbr(10) -> <<"Oct">>;
+month_abbr(11) -> <<"Nov">>;
+month_abbr(12) -> <<"Dec">>;
+month_abbr(_) -> <<"Jan">>.
+
+to_int(N) when is_integer(N) -> N;
+to_int(F) when is_float(F) -> trunc(F);
+to_int(B) when is_binary(B) ->
+    try binary_to_integer(string:trim(B)) catch _:_ -> 0 end;
+to_int(L) when is_list(L) ->
+    try list_to_integer(string:trim(L)) catch _:_ -> 0 end;
+to_int(_) -> 0.

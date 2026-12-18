@@ -1,0 +1,144 @@
+-module(roster_jobs).
+
+-page("/jobs").
+jobs_index() ->
+    User = roster_actions:current_persona(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    lyn_page:title(<<"Background Jobs — ShiftGrid">>),
+    Jobs = live(roster_actions:my_recent_jobs(12)),
+    Working = state(false),
+    WorkErr = state(undefined),
+    Toast = context(<<"toast">>, <<>>),
+    MidDot = bootstrap:dot(),
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <h1>Background Job Monitor</h1>
+                <p class="muted">Durable background jobs processed over Lyn Queue + <code>live()</code>.</p>
+            </div>
+            <div class="head-actions">
+                <button
+                    type="button"
+                    class="btn btn-ghost"
+                    disabled={Working}
+                    onClick={fun() ->
+                        Working := true,
+                        WorkErr := undefined,
+                        Res = roster_actions:process_queued_jobs(5),
+                        Jobs := maps:get(<<"recent">>, Res, []),
+                        Proc = maps:get(<<"processed">>, Res, 0),
+                        Toast := (<<"Queue worker processed ", (integer_to_binary(Proc))/binary, " job(s).">>),
+                        Working := false
+                    end}
+                >
+                    {case Working of
+                        true -> <<"Running Worker...">>;
+                        false -> <<"↻ Run Queue Worker">>
+                    end}
+                </button>
+                <a href="/" class="btn btn-ghost">← Back to Roster</a>
+                <a href="/analytics" class="btn btn-primary">Budget & Payroll</a>
+            </div>
+        </header>
+
+        {case WorkErr =/= undefined andalso WorkErr =/= <<>> of
+            true -> <div class="alert alert-danger">{WorkErr}</div>;
+            false -> undefined
+        end}
+
+        <section class="panel">
+            <h2>Recent Durable Queue Jobs ({length(Jobs)})</h2>
+            {case length(Jobs) =:= 0 of
+                true ->
+                    <p class="muted">No background jobs run yet. Trigger "Auto-Fill Open Shifts" on the Roster or "Export Payroll CSV" on Budget & Payroll.</p>;
+                false ->
+                    <div class="req-list">
+                        {[
+                            <div key={maps:get(<<"jobId">>, J)} class="req-card row-between">
+                                <div>
+                                    <strong>#{maps:get(<<"jobId">>, J)}{MidDot}{maps:get(<<"name">>, J)}</strong>
+                                    <div class="small muted">{maps:get(<<"message">>, J, maps:get(<<"status">>, J, <<>>))}</div>
+                                </div>
+                                <div class="row-gap">
+                                    <span class={classes([<<"pill">>, <<"pill-", (maps:get(<<"status">>, J, <<"pending">>))/binary>>])}>
+                                        {string:uppercase(maps:get(<<"status">>, J, <<"pending">>))} {maps:get(<<"progress">>, J, 0)}%
+                                    </span>
+                                    <a href={<<"/jobs/", (integer_to_binary(maps:get(<<"jobId">>, J)))/binary>>} class="btn btn-sm btn-ghost">Open</a>
+                                </div>
+                            </div>
+                            || J <- Jobs
+                        ]}
+                    </div>
+            end}
+        </section>
+    </div>.
+
+-page("/jobs/:jobId::int").
+job_detail(Props) ->
+    JobId = bootstrap:to_int(maps:get(<<"jobId">>, Props, 0)),
+    Owns = roster_actions:owns_job(JobId),
+    case Owns of
+        true ->
+            lyn_page:title(<<"Job #", (integer_to_binary(JobId))/binary, " — ShiftGrid">>),
+            _ = roster_actions:process_queued_jobs(3);
+        false ->
+            lyn_page:title(<<"Not Found — ShiftGrid">>)
+    end,
+    Working = state(false),
+    WorkErr = state(undefined),
+    Toast = context(<<"toast">>, <<>>),
+    MidDot = bootstrap:dot(),
+
+    <div class="page">
+        {case Owns of
+            true ->
+                <>
+                    <header class="page-head">
+                        <div>
+                            <h1>Background Job Monitor</h1>
+                            <p class="muted">Live progress pushed over Lyn Queue + <code>live("job:{JobId}")</code>.</p>
+                        </div>
+                        <div class="head-actions">
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                disabled={Working}
+                                onClick={fun() ->
+                                    Working := true,
+                                    WorkErr := undefined,
+                                    Res = roster_actions:process_queued_jobs(3),
+                                    Proc = maps:get(<<"processed">>, Res, 0),
+                                    Toast := (<<"Processed ", (integer_to_binary(Proc))/binary, " queued job(s).">>),
+                                    Working := false,
+                                    location:reload()
+                                end}
+                            >
+                                {case Working of
+                                    true -> <<"Running Worker...">>;
+                                    false -> <<"↻ Run Queue Worker">>
+                                end}
+                            </button>
+                            <a href="/" class="btn btn-ghost">← Back to Roster</a>
+                            <a href="/analytics" class="btn btn-primary">Budget & Payroll</a>
+                        </div>
+                    </header>
+
+                    {case WorkErr =/= undefined andalso WorkErr =/= <<>> of
+                        true -> <div class="alert alert-danger">{WorkErr}</div>;
+                        false -> undefined
+                    end}
+
+                    <JobProgressBar jobId={JobId} label="ShiftGrid Job" />
+                </>;
+            false ->
+                <section class="empty-page">
+                    <h1>404{MidDot}Job Not Found</h1>
+                    <p class="muted">Job #{JobId} was not found or belongs to another account.</p>
+                    <a href="/jobs" class="btn btn-primary">View Your Jobs</a>
+                </section>
+        end}
+    </div>.

@@ -1,0 +1,29 @@
+-module(coop_loans).
+-page("/loans").
+
+loans() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            case coop_store:get_loan_page_data(maps:get(<<"id">>, M)) of
+                undefined ->
+                    lyn_page:redirect(<<"/login">>),
+                    <<>>;
+                Data ->
+                    FirstCfgId = case maps:get(<<"configs">>, Data, []) of
+                        [C0 | _] -> maps:get(<<"id">>, C0, 1);
+                        [] -> 1
+                    end,
+                    Quote = coop_store:preview_loan_quote(FirstCfgId, 20000, 12, 0),
+                    <Shell
+                        title="Loans & Co-Makers"
+                        subtitle="Configurable loan calculator, co-maker guarantees, approvals & repayments"
+                        activePath="/loans"
+                        member={maps:get(<<"member">>, Data)}
+                        badges={coop_auth:member_badges(maps:get(<<"id">>, M))}
+                    >
+                        <LoansPortal initial={Data} initialQuote={Quote} />
+                        <CoMakerCheck />
+                    </Shell>
+            end
+    end.

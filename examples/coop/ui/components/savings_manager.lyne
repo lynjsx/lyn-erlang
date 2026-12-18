@@ -1,0 +1,338 @@
+-module(coop_savings_manager).
+
+%% The Savings & CBU page's teller: deposits, withdrawals, transfers between accounts,
+%% and (for staff and directors) posting interest and dividends.
+
+savings_result(M, Res) ->
+    case maps:get(<<"ok">>, Res, false) of
+        true -> Res#{<<"data">> => coop_store:get_savings_page_data(maps:get(<<"id">>, M))};
+        false -> Res
+    end.
+
+-rpc.
+savings_deposit(TargetMemberId, AccountType, Amount, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> savings_result(M, coop_store:deposit_savings(maps:get(<<"id">>, M), TargetMemberId, AccountType, Amount, Note))
+    end.
+
+-rpc.
+savings_withdraw(AccountType, Amount, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> savings_result(M, coop_store:withdraw_savings(maps:get(<<"id">>, M), AccountType, Amount, Note))
+    end.
+
+-rpc.
+savings_transfer(FromAccount, ToAccount, Amount) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> savings_result(M, coop_store:transfer_savings(maps:get(<<"id">>, M), FromAccount, ToAccount, Amount))
+    end.
+
+-rpc.
+savings_post_dividends(SavingsPct, CbuPct) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> savings_result(M, coop_store:distribute_dividends(maps:get(<<"id">>, M), SavingsPct, CbuPct))
+    end.
+
+-component.
+savings_manager(Initial) ->
+    InitMember = maps:get(<<"member">>, Initial, #{}),
+    Data = state(Initial),
+    Tab = state(<<"deposit">>),
+    TargetMemberId = state(maps:get(<<"id">>, InitMember, 1)),
+    DepAccount = state(<<"regular_savings">>),
+    DepAmount = state(<<"2000">>),
+    DepNote = state(<<>>),
+    WdrAccount = state(<<"regular_savings">>),
+    WdrAmount = state(<<"1000">>),
+    WdrNote = state(<<>>),
+    TrFrom = state(<<"regular_savings">>),
+    TrTo = state(<<"share_capital">>),
+    TrAmount = state(<<"1500">>),
+    DivSavingsRate = state(<<"1.5">>),
+    DivCbuRate = state(<<"4">>),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+
+    CanAdmin = (maps:get(<<"isEmployee">>, InitMember, false) =:= true) orelse
+               (maps:get(<<"isDirector">>, InitMember, false) =:= true),
+    Member = maps:get(<<"member">>, Data, #{}),
+    Txns = maps:get(<<"transactions">>, Data, []),
+    AllMembers = maps:get(<<"allMembers">>, Data, []),
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        <div class="grid grid-3">
+            <div class="stat-card">
+                <span class="stat-label">Share Capital (CBU)</span>
+                <span class="stat-value">₱{Fmt(maps:get(<<"shareCapital">>, Member, 0))}</span>
+                <span class="stat-note">Determines maximum loan borrowing capacity</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Regular Savings</span>
+                <span class="stat-value">₱{Fmt(maps:get(<<"regularSavings">>, Member, 0))}</span>
+                <span class="stat-note">Withdrawable & usable for Store / Loan payments</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Time Deposit</span>
+                <span class="stat-value">₱{Fmt(maps:get(<<"timeDeposit">>, Member, 0))}</span>
+                <span class="stat-note">Higher-yield locked cooperative savings</span>
+            </div>
+        </div>
+
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="card">
+            <div class="tabs" style="margin-bottom:16px;">
+                <button type="button" class={case Tab =:= <<"deposit">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"deposit">> end}>Deposit Funds</button>
+                <button type="button" class={case Tab =:= <<"withdraw">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"withdraw">> end}>Withdraw Funds</button>
+                <button type="button" class={case Tab =:= <<"transfer">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"transfer">> end}>Transfer Accounts</button>
+                {case CanAdmin of
+                    true -> <button type="button" class={case Tab =:= <<"dividends">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"dividends">> end}>Post Interest & Dividends</button>;
+                    false -> undefined
+                end}
+            </div>
+
+            {case Tab of
+                <<"deposit">> ->
+                    <form class="form-grid" onSubmit={fun(E) ->
+                        e_prevent(E),
+                        Busy := true,
+                        Res = coop_savings_manager:savings_deposit(TargetMemberId, DepAccount, DepAmount, DepNote),
+                        Busy := false,
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                DepNote := <<>>,
+                                FeedbackTone := <<"success">>,
+                                Feedback := <<"Deposit recorded successfully.">>,
+                                Data := maps:get(<<"data">>, Res);
+                            false ->
+                                Feedback := maps:get(<<"error">>, Res, <<"Deposit failed.">>),
+                                FeedbackTone := <<"danger">>
+                        end
+                    end}>
+                        {case CanAdmin of
+                            true ->
+                                <div class="field">
+                                    <label for="dep-member">Member Account (Teller)</label>
+                                    <select id="dep-member" value={integer_to_binary(TargetMemberId)} onChange={fun(E) -> TargetMemberId := binary_to_integer(e_value(E)) end}>
+                                        {[
+                                            <option key={maps:get(<<"id">>, Mem)} value={integer_to_binary(maps:get(<<"id">>, Mem))}>
+                                                {maps:get(<<"name">>, Mem)} ({maps:get(<<"memberCode">>, Mem)})
+                                            </option>
+                                            || Mem <- AllMembers
+                                        ]}
+                                    </select>
+                                </div>;
+                            false -> undefined
+                        end}
+                        <div class="field">
+                            <label for="dep-acct">Target Account</label>
+                            <select id="dep-acct" value={DepAccount} onChange={fun(E) -> DepAccount := e_value(E) end}>
+                                <option value="regular_savings">Regular Savings</option>
+                                <option value="share_capital">Share Capital (CBU)</option>
+                                <option value="time_deposit">Time Deposit</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="dep-amt">Amount (₱)</label>
+                            <input id="dep-amt" type="number" min="100" step="100" value={DepAmount} onInput={fun(E) -> DepAmount := e_value(E) end} required />
+                        </div>
+                        <div class="field">
+                            <label for="dep-note">Reference / Note</label>
+                            <input id="dep-note" value={DepNote} onInput={fun(E) -> DepNote := e_value(E) end} placeholder="Payroll deduction / Cash deposit" />
+                        </div>
+                        <div class="field full">
+                            <button class="btn btn-primary" type="submit" disabled={Busy}>Record Deposit</button>
+                        </div>
+                    </form>;
+                <<"withdraw">> ->
+                    <form class="form-grid" onSubmit={fun(E) ->
+                        e_prevent(E),
+                        Busy := true,
+                        Res = coop_savings_manager:savings_withdraw(WdrAccount, WdrAmount, WdrNote),
+                        Busy := false,
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                WdrNote := <<>>,
+                                FeedbackTone := <<"success">>,
+                                Feedback := <<"Withdrawal processed.">>,
+                                Data := maps:get(<<"data">>, Res);
+                            false ->
+                                Feedback := maps:get(<<"error">>, Res, <<"Withdrawal failed.">>),
+                                FeedbackTone := <<"danger">>
+                        end
+                    end}>
+                        <div class="field">
+                            <label for="wdr-acct">Source Account</label>
+                            <select id="wdr-acct" value={WdrAccount} onChange={fun(E) -> WdrAccount := e_value(E) end}>
+                                <option value="regular_savings">Regular Savings (₱{Fmt(maps:get(<<"regularSavings">>, Member, 0))})</option>
+                                <option value="time_deposit">Time Deposit (₱{Fmt(maps:get(<<"timeDeposit">>, Member, 0))})</option>
+                                <option value="share_capital">Share Capital (min ₱1,000 retained)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="wdr-amt">Amount (₱)</label>
+                            <input id="wdr-amt" type="number" min="100" step="100" value={WdrAmount} onInput={fun(E) -> WdrAmount := e_value(E) end} required />
+                        </div>
+                        <div class="field full">
+                            <label for="wdr-note">Purpose / Note</label>
+                            <input id="wdr-note" value={WdrNote} onInput={fun(E) -> WdrNote := e_value(E) end} placeholder="Personal withdrawal" />
+                        </div>
+                        <div class="field full">
+                            <button class="btn btn-primary" type="submit" disabled={Busy}>Process Withdrawal</button>
+                        </div>
+                    </form>;
+                <<"transfer">> ->
+                    <form class="form-grid" onSubmit={fun(E) ->
+                        e_prevent(E),
+                        Busy := true,
+                        Res = coop_savings_manager:savings_transfer(TrFrom, TrTo, TrAmount),
+                        Busy := false,
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                FeedbackTone := <<"success">>,
+                                Feedback := <<"Internal account transfer completed.">>,
+                                Data := maps:get(<<"data">>, Res);
+                            false ->
+                                Feedback := maps:get(<<"error">>, Res, <<"Transfer failed.">>),
+                                FeedbackTone := <<"danger">>
+                        end
+                    end}>
+                        <div class="field">
+                            <label for="tr-from">From Account</label>
+                            <select id="tr-from" value={TrFrom} onChange={fun(E) -> TrFrom := e_value(E) end}>
+                                <option value="regular_savings">Regular Savings</option>
+                                <option value="time_deposit">Time Deposit</option>
+                                <option value="share_capital">Share Capital (CBU)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="tr-to">To Account</label>
+                            <select id="tr-to" value={TrTo} onChange={fun(E) -> TrTo := e_value(E) end}>
+                                <option value="share_capital">Share Capital (CBU)</option>
+                                <option value="regular_savings">Regular Savings</option>
+                                <option value="time_deposit">Time Deposit</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="tr-amt">Transfer Amount (₱)</label>
+                            <input id="tr-amt" type="number" min="100" step="100" value={TrAmount} onInput={fun(E) -> TrAmount := e_value(E) end} required />
+                        </div>
+                        <div class="field full">
+                            <button class="btn btn-primary" type="submit" disabled={Busy}>Transfer Funds</button>
+                        </div>
+                    </form>;
+                _ ->
+                    <form class="form-grid" onSubmit={fun(E) ->
+                        e_prevent(E),
+                        Busy := true,
+                        Res = coop_savings_manager:savings_post_dividends(DivSavingsRate, DivCbuRate),
+                        Busy := false,
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                Posted = maps:get(<<"totalPosted">>, Res, 0),
+                                FeedbackTone := <<"success">>,
+                                Feedback := (<<"Posted ₱"/utf8, (Fmt(Posted))/binary, " in member interest & dividends.">>),
+                                Data := maps:get(<<"data">>, Res);
+                            false ->
+                                Feedback := maps:get(<<"error">>, Res, <<"Dividend posting failed.">>),
+                                FeedbackTone := <<"danger">>
+                        end
+                    end}>
+                        <div class="field">
+                            <label for="div-sav">Regular Savings Interest Rate (%)</label>
+                            <input id="div-sav" type="number" step="0.1" min="0" value={DivSavingsRate} onInput={fun(E) -> DivSavingsRate := e_value(E) end} required />
+                        </div>
+                        <div class="field">
+                            <label for="div-cbu">Share Capital Dividend Rate (%)</label>
+                            <input id="div-cbu" type="number" step="0.1" min="0" value={DivCbuRate} onInput={fun(E) -> DivCbuRate := e_value(E) end} required />
+                        </div>
+                        <div class="field full">
+                            <button class="btn btn-primary" type="submit" disabled={Busy}>Credit Interest & Dividends to All Active Members</button>
+                        </div>
+                    </form>
+            end}
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <h2 class="card-title">Recent Savings & CBU Ledger</h2>
+                <a class="btn btn-sm" href="/balances">Full Balance View</a>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Date</th>
+                            <th>Ref</th>
+                            <th>Account</th>
+                            <th>Type</th>
+                            <th>Note</th>
+                            <th class="num">Amount</th>
+                            <th class="num">Balance</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {[
+                            <tr key={maps:get(<<"id">>, T)}>
+                                <td class="mono">{string:slice(maps:get(<<"createdAt">>, T, <<>>), 0, 10)}</td>
+                                <td class="mono">{maps:get(<<"reference">>, T, <<>>)}</td>
+                                <td><span class="badge">{maps:get(<<"accountType">>, T, <<>>)}</span></td>
+                                <td>{maps:get(<<"txnType">>, T, <<>>)}</td>
+                                <td>{maps:get(<<"note">>, T, <<>>)}</td>
+                                <td class="num">₱{Fmt(maps:get(<<"amount">>, T, 0))}</td>
+                                <td class="num"><strong>₱{Fmt(maps:get(<<"balanceAfter">>, T, 0))}</strong></td>
+                            </tr>
+                            || T <- Txns
+                        ]}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>.

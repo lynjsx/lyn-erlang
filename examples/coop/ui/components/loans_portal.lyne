@@ -1,0 +1,587 @@
+-module(coop_loans_portal).
+
+%% The Loans & Co-Makers page: apply with a live amortization quote, follow and repay
+%% my loans, and answer co-maker guarantee requests.
+
+loans_result(M, Res) ->
+    case maps:get(<<"ok">>, Res, false) of
+        true -> Res#{<<"data">> => coop_store:get_loan_page_data(maps:get(<<"id">>, M))};
+        false -> Res
+    end.
+
+-rpc.
+loans_quote(ConfigId, Principal, TermMonths) ->
+    case coop_auth:require_active_member() of
+        undefined -> null;
+        _ ->
+            case coop_store:preview_loan_quote(ConfigId, Principal, TermMonths, 0) of
+                undefined -> null;
+                Q -> Q
+            end
+    end.
+
+-rpc.
+loans_apply(ConfigId, Principal, TermMonths, Purpose, CoMakerIds) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            loans_result(M, coop_store:apply_for_loan(maps:get(<<"id">>, M), #{
+                <<"configId">> => ConfigId,
+                <<"principal">> => Principal,
+                <<"termMonths">> => TermMonths,
+                <<"purpose">> => Purpose,
+                <<"coMakerIds">> => CoMakerIds
+            }))
+    end.
+
+-rpc.
+loans_co_maker_decision(RequestId, Decision, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> loans_result(M, coop_store:respond_co_maker(maps:get(<<"id">>, M), RequestId, Decision, Note))
+    end.
+
+-rpc.
+loans_repay(LoanId, Source) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> loans_result(M, coop_store:repay_loan_installment(maps:get(<<"id">>, M), LoanId, Source))
+    end.
+
+-component.
+loans_portal(Initial, InitialQuote) ->
+    InitConfigs = maps:get(<<"configs">>, Initial, []),
+    FirstCfgId = case InitConfigs of
+        [C0 | _] -> maps:get(<<"id">>, C0, 1);
+        [] -> 1
+    end,
+    Data = state(Initial),
+    ActiveTab = state(<<"apply">>),
+    SelectedConfigId = state(FirstCfgId),
+    Principal = state(<<"20000">>),
+    TermMonths = state(<<"12">>),
+    Purpose = state(<<>>),
+    SelectedCoMakers = state([]),
+    ExpandedLoanId = state(0),
+    CoMakerNote = state(<<>>),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+    Quote = state(InitialQuote),
+    Dot = <<194, 183>>,
+
+    ToNum = case Data of _ -> fun(V) ->
+        case is_number(V) of
+            true -> V;
+            false ->
+                case is_binary(V) of
+                    true ->
+                        case string:to_float(V) of
+                            {error, _} ->
+                                case string:to_integer(V) of
+                                    {error, _} -> 0.0;
+                                    {Iv, _} -> Iv + 0.0
+                                end;
+                            {Fv, _} -> Fv
+                        end;
+                    false -> 0.0
+                end
+        end
+    end end,
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    Configs = maps:get(<<"configs">>, Data, []),
+    ActiveConfigs = lists:filter(fun(C) -> maps:get(<<"active">>, C, false) =:= true end, Configs),
+    MatchedCfgs = lists:filter(fun(C) -> maps:get(<<"id">>, C) =:= SelectedConfigId end, ActiveConfigs),
+    CurrentCfg = case MatchedCfgs of
+        [MC | _] -> MC;
+        [] ->
+            case ActiveConfigs of
+                [AC | _] -> AC;
+                [] -> undefined
+            end
+    end,
+    MinCbuNeeded = case CurrentCfg of
+        undefined -> 0;
+        _ -> round(ToNum(Principal) * maps:get(<<"minShareCapitalRatio">>, CurrentCfg, 0))
+    end,
+    IncomingCoMaker = maps:get(<<"incomingCoMaker">>, Data, []),
+    PendingCoMakerCount = length(lists:filter(fun(R) -> maps:get(<<"status">>, R) =:= <<"pending">> end, IncomingCoMaker)),
+    MyLoans = maps:get(<<"myLoans">>, Data, []),
+    CoMakerDetails = maps:get(<<"coMakerDetails">>, Data, []),
+    Peers = maps:get(<<"peers">>, Data, []),
+    Member = maps:get(<<"member">>, Data, #{}),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="tabs">
+            <button type="button" class={case ActiveTab =:= <<"apply">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> ActiveTab := <<"apply">> end}>Apply & Loan Calculator</button>
+            <button type="button" class={case ActiveTab =:= <<"myloans">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> ActiveTab := <<"myloans">> end}>My Loans ({length(MyLoans)})</button>
+            <button type="button" class={case ActiveTab =:= <<"comakers">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> ActiveTab := <<"comakers">> end}>Co-Maker Requests ({PendingCoMakerCount} pending)</button>
+        </div>
+
+        {case ActiveTab of
+            <<"apply">> ->
+                <div class="grid grid-2">
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Configurable Loan Application</h2>
+                                <div class="card-sub">Rates, terms, CBU ratio & required co-makers are configured by Coop Staff / Board</div>
+                            </div>
+                            <a class="btn btn-sm" href="/appliances">Appliance Loans</a>
+                        </div>
+
+                        <form class="form-grid" onSubmit={fun(E) ->
+                            e_prevent(E),
+                            case CurrentCfg =/= undefined andalso CurrentCfg =/= null of
+                                true ->
+                                    Busy := true,
+                                    Res = coop_loans_portal:loans_apply(maps:get(<<"id">>, CurrentCfg), Principal, TermMonths, Purpose, SelectedCoMakers),
+                                    Busy := false,
+                                    case maps:get(<<"ok">>, Res, false) of
+                                        true ->
+                                            LoanNo = maps:get(<<"loanNumber">>, Res, <<>>),
+                                            Purpose := <<>>,
+                                            SelectedCoMakers := [],
+                                            FeedbackTone := <<"success">>,
+                                            Feedback := (<<"Loan ", LoanNo/binary, " submitted! Awaiting co-maker / staff approval.">>),
+                                            ActiveTab := <<"myloans">>,
+                                            Data := maps:get(<<"data">>, Res);
+                                        false ->
+                                            FeedbackTone := <<"danger">>,
+                                            Feedback := maps:get(<<"error">>, Res, <<"Loan submission failed.">>)
+                                    end;
+                                false -> ok
+                            end
+                        end}>
+                            <div class="field full">
+                                <label for="ln-cfg">Loan Product</label>
+                                <select id="ln-cfg" value={integer_to_binary(SelectedConfigId)} onChange={fun(E) ->
+                                    NewId = binary_to_integer(e_value(E)),
+                                    SelectedConfigId := NewId,
+                                    Quote := coop_loans_portal:loans_quote(NewId, Principal, TermMonths)
+                                end}>
+                                    {[
+                                        <option key={maps:get(<<"id">>, C)} value={integer_to_binary(maps:get(<<"id">>, C))}>
+                                            {maps:get(<<"name">>, C)} ({maps:get(<<"interestRateAnnual">>, C)}% {maps:get(<<"interestMethod">>, C)})
+                                        </option>
+                                        || C <- ActiveConfigs
+                                    ]}
+                                </select>
+                            </div>
+
+                            {case CurrentCfg =/= undefined andalso CurrentCfg =/= null of
+                                true ->
+                                    <div class="field full">
+                                        <div class="alert alert-info">
+                                            <strong>{maps:get(<<"code">>, CurrentCfg)} Rules:</strong> Amount ₱{Fmt(maps:get(<<"minAmount">>, CurrentCfg))}–₱{Fmt(maps:get(<<"maxAmount">>, CurrentCfg))} {Dot} Term {maps:get(<<"minTermMonths">>, CurrentCfg)}–{maps:get(<<"maxTermMonths">>, CurrentCfg)} mos {Dot} Fee {maps:get(<<"processingFeePct">>, CurrentCfg)}% {Dot} Co-makers required: <strong>{maps:get(<<"requiredCoMakers">>, CurrentCfg)}</strong> {Dot} Board approval above ₱{Fmt(maps:get(<<"boardApprovalAbove">>, CurrentCfg))}
+                                        </div>
+                                    </div>;
+                                false -> undefined
+                            end}
+
+                            <div class="field">
+                                <label for="ln-amt">Loan Amount (₱)</label>
+                                <input id="ln-amt" type="number" min="1000" step="500" value={Principal} onInput={fun(E) ->
+                                    NewP = e_value(E),
+                                    Principal := NewP,
+                                    Quote := coop_loans_portal:loans_quote(SelectedConfigId, NewP, TermMonths)
+                                end} required />
+                                <span class="card-sub">Required CBU: ₱{Fmt(MinCbuNeeded)} (Your CBU: ₱{Fmt(maps:get(<<"shareCapital">>, Member, 0))})</span>
+                            </div>
+
+                            <div class="field">
+                                <label for="ln-term">Term (Months)</label>
+                                <input id="ln-term" type="number" min="1" max="60" value={TermMonths} onInput={fun(E) ->
+                                    NewT = e_value(E),
+                                    TermMonths := NewT,
+                                    Quote := coop_loans_portal:loans_quote(SelectedConfigId, Principal, NewT)
+                                end} required />
+                            </div>
+
+                            <div class="field full">
+                                <label for="ln-purpose">Loan Purpose</label>
+                                <input id="ln-purpose" value={Purpose} onInput={fun(E) -> Purpose := e_value(E) end} placeholder="Education, medical, home improvement, livelihood..." required />
+                            </div>
+
+                            <div class="field full">
+                                <label>Select Co-Makers ({length(SelectedCoMakers)} selected)</label>
+                                <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:4px;">
+                                    {[
+                                        <button
+                                            key={maps:get(<<"id">>, Peer)}
+                                            type="button"
+                                            class={case lists:member(maps:get(<<"id">>, Peer), SelectedCoMakers) of true -> <<"btn btn-primary btn-sm">>; false -> <<"btn btn-sm">> end}
+                                            onClick={fun() ->
+                                                Pid = maps:get(<<"id">>, Peer),
+                                                case lists:member(Pid, SelectedCoMakers) of
+                                                    true -> SelectedCoMakers := lists:filter(fun(X) -> X =/= Pid end, SelectedCoMakers);
+                                                    false -> SelectedCoMakers := SelectedCoMakers ++ [Pid]
+                                                end
+                                            end}
+                                        >
+                                            {case lists:member(maps:get(<<"id">>, Peer), SelectedCoMakers) of true -> <<"✓ "/utf8>>; false -> <<"+ ">> end}{maps:get(<<"name">>, Peer)} ({maps:get(<<"memberCode">>, Peer)})
+                                        </button>
+                                        || Peer <- Peers
+                                    ]}
+                                </div>
+                            </div>
+
+                            <div class="field full">
+                                <button class="btn btn-primary" type="submit" disabled={Busy}>Submit Loan Application</button>
+                            </div>
+                        </form>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Live Amortization Quote</h2>
+                                <div class="card-sub">Calculated server-side from active loan rules</div>
+                            </div>
+                        </div>
+                        {case Quote =:= undefined orelse Quote =:= null of
+                            true ->
+                                <div class="empty-state">Calculating loan quote...</div>;
+                            false ->
+                                <div style="display:flex; flex-direction:column; gap:14px;">
+                                    <div class="grid grid-2">
+                                        <div class="stat-card">
+                                            <span class="stat-label">Monthly Payment</span>
+                                            <span class="stat-value">₱{Fmt(maps:get(<<"monthlyPayment">>, maps:get(<<"quote">>, Quote, #{}), 0))}</span>
+                                        </div>
+                                        <div class="stat-card">
+                                            <span class="stat-label">Net Cash Proceeds</span>
+                                            <span class="stat-value">₱{Fmt(maps:get(<<"netProceeds">>, maps:get(<<"quote">>, Quote, #{}), 0))}</span>
+                                            <span class="stat-note">Processing fee: ₱{Fmt(maps:get(<<"processingFee">>, maps:get(<<"quote">>, Quote, #{}), 0))}</span>
+                                        </div>
+                                    </div>
+                                    <table>
+                                        <tbody>
+                                            <tr>
+                                                <td>Total Interest ({maps:get(<<"interestRateAnnual">>, maps:get(<<"quote">>, Quote, #{}), 0)}% {maps:get(<<"interestMethod">>, maps:get(<<"quote">>, Quote, #{}), <<>>)})</td>
+                                                <td class="num">₱{Fmt(maps:get(<<"totalInterest">>, maps:get(<<"quote">>, Quote, #{}), 0))}</td>
+                                            </tr>
+                                            <tr>
+                                                <td>Total Payable</td>
+                                                <td class="num"><strong>₱{Fmt(maps:get(<<"totalPayable">>, maps:get(<<"quote">>, Quote, #{}), 0))}</strong></td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                    <div class="table-wrap" style="max-height:260px; overflow-y:auto;">
+                                        <table>
+                                            <thead>
+                                                <tr>
+                                                    <th>#</th>
+                                                    <th>Due Date</th>
+                                                    <th class="num">Principal</th>
+                                                    <th class="num">Interest</th>
+                                                    <th class="num">Total</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {[
+                                                    <tr key={maps:get(<<"installment">>, Row)}>
+                                                        <td>{maps:get(<<"installment">>, Row)}</td>
+                                                        <td class="mono">{maps:get(<<"dueDate">>, Row)}</td>
+                                                        <td class="num">₱{Fmt(maps:get(<<"principal">>, Row, 0))}</td>
+                                                        <td class="num">₱{Fmt(maps:get(<<"interest">>, Row, 0))}</td>
+                                                        <td class="num">₱{Fmt(maps:get(<<"total">>, Row, 0))}</td>
+                                                    </tr>
+                                                    || Row <- maps:get(<<"schedule">>, Quote, [])
+                                                ]}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                        end}
+                    </div>
+                </div>;
+            <<"myloans">> ->
+                <div class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">My Loan Applications & Repayment Schedules</h2>
+                    </div>
+                    {case length(MyLoans) =:= 0 of
+                        true ->
+                            <div class="empty-state">You have not applied for any loans yet.</div>;
+                        false ->
+                            <div style="display:flex; flex-direction:column; gap:14px;">
+                                {[
+                                    <div key={maps:get(<<"id">>, L)} class="card" style="background:var(--surface-alt);">
+                                        <div class="card-header">
+                                            <div>
+                                                <strong>{maps:get(<<"loanNumber">>, L)}</strong> {Dot} {maps:get(<<"configName">>, L)}
+                                                {case maps:get(<<"isAppliance">>, L, false) =:= true andalso maps:get(<<"applianceName">>, L, null) =/= null andalso maps:get(<<"applianceName">>, L, <<>>) =/= <<>> of
+                                                    true -> <span class="badge badge-info" style="margin-left:8px;">{maps:get(<<"applianceName">>, L)}</span>;
+                                                    false -> undefined
+                                                end}
+                                                <div class="card-sub">{maps:get(<<"purpose">>, L)} {Dot} Applied {string:slice(maps:get(<<"createdAt">>, L, <<>>), 0, 10)}</div>
+                                            </div>
+                                            <div class="row-actions">
+                                                <span class={case maps:get(<<"status">>, L) of
+                                                    <<"active">> -> <<"badge badge-success">>;
+                                                    <<"paid">> -> <<"badge badge-success">>;
+                                                    <<"rejected">> -> <<"badge badge-danger">>;
+                                                    _ -> <<"badge badge-warning">>
+                                                end}>
+                                                    {maps:get(<<"status">>, L)}
+                                                </span>
+                                                {case length(maps:get(<<"schedule">>, L, [])) > 0 of
+                                                    true ->
+                                                        <button type="button" class="btn btn-sm" onClick={fun() ->
+                                                            Lid = maps:get(<<"id">>, L),
+                                                            ExpandedLoanId := case ExpandedLoanId =:= Lid of true -> 0; false -> Lid end
+                                                        end}>
+                                                            {case ExpandedLoanId =:= maps:get(<<"id">>, L) of true -> <<"Hide Schedule">>; false -> <<"View Schedule">> end}
+                                                        </button>;
+                                                    false -> undefined
+                                                end}
+                                            </div>
+                                        </div>
+
+                                        <div class="grid grid-4" style="margin-bottom:10px;">
+                                            <div><span class="card-sub">Principal</span><div><strong>₱{Fmt(maps:get(<<"principal">>, L, 0))}</strong></div></div>
+                                            <div><span class="card-sub">Monthly Due</span><div><strong>₱{Fmt(maps:get(<<"monthlyPayment">>, L, 0))}</strong></div></div>
+                                            <div><span class="card-sub">Remaining</span><div><strong>₱{Fmt(maps:get(<<"remainingBalance">>, L, 0))}</strong></div></div>
+                                            <div>
+                                                <span class="card-sub">Co-Makers</span>
+                                                <div>
+                                                    <strong>
+                                                        {case lists:filter(fun(Cm) -> maps:get(<<"loanId">>, Cm) =:= maps:get(<<"id">>, L) end, CoMakerDetails) of
+                                                            [] -> <<"None">>;
+                                                            LoanCms ->
+                                                                iolist_to_binary(lists:join(<<", ">>, [
+                                                                    <<(maps:get(<<"coMakerName">>, Cm))/binary, " (", (maps:get(<<"status">>, Cm))/binary, ")">>
+                                                                    || Cm <- LoanCms
+                                                                ]))
+                                                        end}
+                                                    </strong>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        {case maps:get(<<"rejectionReason">>, L, null) of
+                                            null -> undefined;
+                                            undefined -> undefined;
+                                            <<>> -> undefined;
+                                            Reason -> <div class="alert alert-danger" style="margin-bottom:10px;">{Reason}</div>
+                                        end}
+
+                                        {case maps:get(<<"status">>, L) =:= <<"active">> of
+                                            true ->
+                                                <div class="row-actions">
+                                                    <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                        Busy := true,
+                                                        Res = coop_loans_portal:loans_repay(maps:get(<<"id">>, L), <<"savings">>),
+                                                        Busy := false,
+                                                        case maps:get(<<"ok">>, Res, false) of
+                                                            true ->
+                                                                FeedbackTone := <<"success">>,
+                                                                Feedback := <<"Installment payment recorded!">>,
+                                                                Data := maps:get(<<"data">>, Res);
+                                                            false ->
+                                                                FeedbackTone := <<"danger">>,
+                                                                Feedback := maps:get(<<"error">>, Res, <<"Payment failed.">>)
+                                                        end
+                                                    end}>Pay Next Installment from Savings</button>
+                                                    <button type="button" class="btn btn-sm" disabled={Busy} onClick={fun() ->
+                                                        Busy := true,
+                                                        Res = coop_loans_portal:loans_repay(maps:get(<<"id">>, L), <<"cash">>),
+                                                        Busy := false,
+                                                        case maps:get(<<"ok">>, Res, false) of
+                                                            true ->
+                                                                FeedbackTone := <<"success">>,
+                                                                Feedback := <<"Installment payment recorded!">>,
+                                                                Data := maps:get(<<"data">>, Res);
+                                                            false ->
+                                                                FeedbackTone := <<"danger">>,
+                                                                Feedback := maps:get(<<"error">>, Res, <<"Payment failed.">>)
+                                                        end
+                                                    end}>Record Cash Counter Payment</button>
+                                                </div>;
+                                            false -> undefined
+                                        end}
+
+                                        {case ExpandedLoanId =:= maps:get(<<"id">>, L) andalso length(maps:get(<<"schedule">>, L, [])) > 0 of
+                                            true ->
+                                                <div class="table-wrap" style="margin-top:12px;">
+                                                    <table>
+                                                        <thead>
+                                                            <tr>
+                                                                <th>#</th>
+                                                                <th>Due Date</th>
+                                                                <th class="num">Principal</th>
+                                                                <th class="num">Interest</th>
+                                                                <th class="num">Total Due</th>
+                                                                <th>Status</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                            {[
+                                                                <tr key={maps:get(<<"installment">>, Row)}>
+                                                                    <td>{maps:get(<<"installment">>, Row)}</td>
+                                                                    <td class="mono">{maps:get(<<"dueDate">>, Row)}</td>
+                                                                    <td class="num">₱{Fmt(maps:get(<<"principal">>, Row, 0))}</td>
+                                                                    <td class="num">₱{Fmt(maps:get(<<"interest">>, Row, 0))}</td>
+                                                                    <td class="num">₱{Fmt(maps:get(<<"total">>, Row, 0))}</td>
+                                                                    <td>
+                                                                        <span class={case maps:get(<<"paid">>, Row, false) of true -> <<"badge badge-success">>; false -> <<"badge badge-warning">> end}>
+                                                                            {case maps:get(<<"paid">>, Row, false) of true -> <<"Paid">>; false -> <<"Due">> end}
+                                                                        </span>
+                                                                    </td>
+                                                                </tr>
+                                                                || Row <- maps:get(<<"schedule">>, L, [])
+                                                            ]}
+                                                        </tbody>
+                                                    </table>
+                                                </div>;
+                                            false -> undefined
+                                        end}
+                                    </div>
+                                    || L <- MyLoans
+                                ]}
+                            </div>
+                    end}
+                </div>;
+            _ ->
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">Co-Maker Guarantee Requests</h2>
+                            <div class="card-sub">Loans where fellow members nominated you as a co-maker</div>
+                        </div>
+                    </div>
+                    <div class="field" style="max-width:420px; margin-bottom:12px;">
+                        <label for="cm-note">Optional Note for Response</label>
+                        <input id="cm-note" value={CoMakerNote} onInput={fun(E) -> CoMakerNote := e_value(E) end} placeholder="e.g., Confirmed borrower repayment capacity" />
+                    </div>
+                    {case length(IncomingCoMaker) =:= 0 of
+                        true ->
+                            <div class="empty-state">No co-maker requests assigned to you.</div>;
+                        false ->
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Loan #</th>
+                                            <th>Borrower</th>
+                                            <th class="num">Guaranteed Amount</th>
+                                            <th>Status</th>
+                                            <th>Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {[
+                                            <tr key={maps:get(<<"id">>, R)}>
+                                                <td class="mono">{maps:get(<<"loanNumber">>, R)}</td>
+                                                <td>{maps:get(<<"borrowerName">>, R)}</td>
+                                                <td class="num">₱{Fmt(maps:get(<<"guaranteedAmount">>, R, 0))}</td>
+                                                <td>
+                                                    <span class={case maps:get(<<"status">>, R) of
+                                                        <<"accepted">> -> <<"badge badge-success">>;
+                                                        <<"declined">> -> <<"badge badge-danger">>;
+                                                        _ -> <<"badge badge-warning">>
+                                                    end}>
+                                                        {maps:get(<<"status">>, R)}
+                                                    </span>
+                                                </td>
+                                                <td>
+                                                    {case maps:get(<<"status">>, R) =:= <<"pending">> of
+                                                        true ->
+                                                            <div class="row-actions">
+                                                                <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                                    Busy := true,
+                                                                    Res = coop_loans_portal:loans_co_maker_decision(maps:get(<<"id">>, R), <<"accept">>, CoMakerNote),
+                                                                    Busy := false,
+                                                                    case maps:get(<<"ok">>, Res, false) of
+                                                                        true ->
+                                                                            CoMakerNote := <<>>,
+                                                                            FeedbackTone := <<"success">>,
+                                                                            Feedback := <<"Co-maker guarantee accepted.">>,
+                                                                            Data := maps:get(<<"data">>, Res);
+                                                                        false ->
+                                                                            FeedbackTone := <<"danger">>,
+                                                                            Feedback := maps:get(<<"error">>, Res, <<"Could not update co-maker status.">>)
+                                                                    end
+                                                                end}>Accept</button>
+                                                                <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                                    Busy := true,
+                                                                    Res = coop_loans_portal:loans_co_maker_decision(maps:get(<<"id">>, R), <<"decline">>, CoMakerNote),
+                                                                    Busy := false,
+                                                                    case maps:get(<<"ok">>, Res, false) of
+                                                                        true ->
+                                                                            CoMakerNote := <<>>,
+                                                                            FeedbackTone := <<"success">>,
+                                                                            Feedback := <<"Co-maker guarantee declined.">>,
+                                                                            Data := maps:get(<<"data">>, Res);
+                                                                        false ->
+                                                                            FeedbackTone := <<"danger">>,
+                                                                            Feedback := maps:get(<<"error">>, Res, <<"Could not update co-maker status.">>)
+                                                                    end
+                                                                end}>Decline</button>
+                                                            </div>;
+                                                        false ->
+                                                            <span class="muted">
+                                                                {case maps:get(<<"note">>, R, null) of
+                                                                    null -> <<"Responded">>;
+                                                                    undefined -> <<"Responded">>;
+                                                                    <<>> -> <<"Responded">>;
+                                                                    N -> N
+                                                                end}
+                                                            </span>
+                                                    end}
+                                                </td>
+                                            </tr>
+                                            || R <- IncomingCoMaker
+                                        ]}
+                                    </tbody>
+                                </table>
+                            </div>
+                    end}
+                </div>
+        end}
+    </div>.

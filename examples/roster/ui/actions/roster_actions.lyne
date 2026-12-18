@@ -1,0 +1,1551 @@
+-module(roster_actions).
+
+%% Server RPC Actions for ShiftGrid (Team Roster):
+%%   - Persona & session auth (instant demo onboarding + Sign In / Switch Role / Sign Out)
+%%   - Weekly roster matrix, conflict preview, shift CRUD, claiming open shifts, publish & copy week
+%%   - Swap & time-off approval queue
+%%   - Staff & department directory management
+%%   - Budget analytics, durable background jobs, and live progress
+
+%% ============================================================================
+%% Auth & Persona Helpers
+%% ============================================================================
+
+%% The signed-in employee. As in the other ports of this demo, a first visit is the operations manager until they
+%% sign out, so every page can be tried without an account. A visitor who signed in and whose account is gone or
+%% switched off since (the loader in bootstrap.erl finds no row) is nobody, not that manager. For a real app,
+%% delete `demo_persona/0`.
+-rpc.
+current_persona() ->
+    case lyn_auth:user() of
+        User when is_map(User) ->
+            safe_emp(User);
+        _ ->
+            SignedOut = lyn_auth:session_get(<<"roster_signed_out">>, false) =:= true,
+            SignedIn = lyn_auth:session_get(<<"roster_uid">>, undefined) =/= undefined,
+            case SignedOut orelse SignedIn of
+                true -> undefined;
+                false -> demo_persona()
+            end
+    end.
+
+demo_persona() ->
+    case lyn_query:first(lyn_query:where(lyn_db:table(<<"employees">>), <<"role">>, <<"manager">>)) of
+        undefined -> undefined;
+        Row -> safe_emp(Row)
+    end.
+
+-rpc.
+demo_accounts() ->
+    Rows = lyn_query:get(
+        lyn_query:order_by(
+            lyn_query:where(lyn_db:table(<<"employees">>), <<"active">>, 1),
+            <<"id">>, <<"ASC">>
+        )
+    ),
+    [safe_emp(R) || R <- Rows].
+
+-rpc.
+switch_persona(EmployeeId0) ->
+    EmpId = bootstrap:to_int(EmployeeId0),
+    case lyn_query:first(lyn_query:where(lyn_db:table(<<"employees">>), <<"id">>, EmpId)) of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Employee account not found.">>};
+        #{<<"active">> := 0} ->
+            #{<<"ok">> => false, <<"error">> => <<"This account is switched off.">>};
+        Row ->
+            Safe = safe_emp(Row),
+            lyn_auth:login(Safe),
+            lyn_auth:session_put(<<"roster_uid">>, maps:get(<<"id">>, Safe)),
+            lyn_auth:session_delete(<<"roster_signed_out">>),
+            #{<<"ok">> => true, <<"user">> => Safe}
+    end.
+
+-rpc.
+sign_in_employee(Email0, Password0) ->
+    Email = string:lowercase(string:trim(bootstrap:to_bin(Email0))),
+    Password = bootstrap:to_bin(Password0),
+    case lyn_validation:validate(
+        #{<<"email">> => Email, <<"password">> => Password},
+        #{<<"email">> => <<"required|email">>, <<"password">> => <<"required|min:4">>}
+    ) of
+        {error, Errs} ->
+            #{<<"ok">> => false, <<"error">> => first_validation_error(Errs)};
+        {ok, _} ->
+            case lyn_query:first(lyn_query:where(lyn_db:table(<<"employees">>), <<"email">>, Email)) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Invalid email or password (demo password is demo1234).">>};
+                Row ->
+                    StoredHash = maps:get(<<"password_hash">>, Row, <<>>),
+                    case lyn_auth:verify_password(Password, StoredHash) of
+                        false ->
+                            #{<<"ok">> => false, <<"error">> => <<"Invalid email or password (demo password is demo1234).">>};
+                        true ->
+                            switch_persona(maps:get(<<"id">>, Row))
+                    end
+            end
+    end.
+
+-rpc.
+sign_out_employee() ->
+    lyn_auth:logout(),
+    lyn_auth:session_put(<<"roster_signed_out">>, true),
+    true.
+
+-rpc.
+pending_approvals_count() ->
+    Swaps = lyn_query:count(lyn_query:where(lyn_db:table(<<"swap_requests">>), <<"status">>, <<"pending">>)),
+    Off = lyn_query:count(lyn_query:where(lyn_db:table(<<"time_off">>), <<"status">>, <<"pending">>)),
+    Swaps + Off.
+
+%% ============================================================================
+%% Weekly Roster Matrix & Forecast
+%% ============================================================================
+
+-rpc.
+list_week_roster(Week0) ->
+    _ = require_persona(),
+    Monday = bootstrap:monday_of(bootstrap:to_bin(Week0)),
+    Sunday = bootstrap:add_days(Monday, 6),
+    Days = bootstrap:week_days(Monday),
+
+    Departments = [
+        normalize_dept(D)
+        || D <- lyn_query:get(lyn_query:order_by(lyn_db:table(<<"departments">>), <<"id">>, <<"ASC">>))
+    ],
+    DeptById = maps:from_list([{maps:get(<<"id">>, D), D} || D <- Departments]),
+
+    EmpQ0 = lyn_db:table(<<"employees">>),
+    EmpQ1 = lyn_query:where(EmpQ0, <<"active">>, 1),
+    EmpQ2 = lyn_query:order_by(EmpQ1, <<"department_id">>, <<"ASC">>),
+    EmpQ3 = lyn_query:order_by(EmpQ2, <<"name">>, <<"ASC">>),
+    Employees = [safe_emp(E) || E <- lyn_query:get(EmpQ3)],
+
+    ShQ0 = lyn_db:table(<<"shifts">>),
+    ShQ1 = lyn_query:where(ShQ0, <<"work_date">>, <<">=">>, Monday),
+    ShQ2 = lyn_query:where(ShQ1, <<"work_date">>, <<"<=">>, Sunday),
+    ShQ3 = lyn_query:order_by(ShQ2, <<"work_date">>, <<"ASC">>),
+    ShQ4 = lyn_query:order_by(ShQ3, <<"start_time">>, <<"ASC">>),
+    Shifts = lyn_query:get(ShQ4),
+
+    OffQ0 = lyn_db:table(<<"time_off">>),
+    OffQ1 = lyn_query:where(OffQ0, <<"status">>, <<"approved">>),
+    OffQ2 = lyn_query:where(OffQ1, <<"start_date">>, <<"<=">>, Sunday),
+    OffQ3 = lyn_query:where(OffQ2, <<"end_date">>, <<">=">>, Monday),
+    ApprovedOff = lyn_query:get(OffQ3),
+
+    OffByEmpDate = lists:foldl(
+        fun(Off, Acc) ->
+            EId = bootstrap:to_int(maps:get(<<"employee_id">>, Off, 0)),
+            SDate = bootstrap:to_bin(maps:get(<<"start_date">>, Off, <<>>)),
+            EDate = bootstrap:to_bin(maps:get(<<"end_date">>, Off, <<>>)),
+            TypeUp = string:uppercase(bootstrap:to_bin(maps:get(<<"type">>, Off, <<"pto">>))),
+            EmpOff0 = maps:get(EId, Acc, #{}),
+            EmpOff1 = lists:foldl(
+                fun(D, MAcc) ->
+                    DDate = maps:get(<<"date">>, D),
+                    case DDate >= SDate andalso DDate =< EDate of
+                        true -> MAcc#{DDate => TypeUp};
+                        false -> MAcc
+                    end
+                end,
+                EmpOff0,
+                Days
+            ),
+            Acc#{EId => EmpOff1}
+        end,
+        #{},
+        ApprovedOff
+    ),
+
+    InitOpenByDate = maps:from_list([{maps:get(<<"date">>, D), []} || D <- Days]),
+    DefaultDept = #{<<"code">> => <<"GEN">>, <<"name">> => <<"General">>, <<"color">> => <<"#64748b">>},
+
+    {EmpShifts, OpenByDate, DailyAssigned, DailyOpen, TotalAssigned, TotalOpen, TotalDraft, TotalPublished} =
+        lists:foldl(
+            fun(S, {ESAcc, OpenAcc, DAsgnAcc, DOpenAcc, TAsgn, TOpen, TDraft, TPub}) ->
+                DeptId = bootstrap:to_int(maps:get(<<"department_id">>, S, 0)),
+                Dept = maps:get(DeptId, DeptById, DefaultDept),
+                StartT = bootstrap:to_bin(maps:get(<<"start_time">>, S, <<"00:00">>)),
+                EndT = bootstrap:to_bin(maps:get(<<"end_time">>, S, <<"00:00">>)),
+                Brk = bootstrap:to_int(maps:get(<<"break_mins">>, S, 0)),
+                Hours = bootstrap:paid_hours(StartT, EndT, Brk),
+                RawEmpId = maps:get(<<"employee_id">>, S, undefined),
+                IsOpen = RawEmpId =:= undefined orelse RawEmpId =:= null,
+                EmpIdInt = case IsOpen of true -> 0; false -> bootstrap:to_int(RawEmpId) end,
+                WD = bootstrap:to_bin(maps:get(<<"work_date">>, S, <<>>)),
+                Status = bootstrap:to_bin(maps:get(<<"status">>, S, <<"draft">>)),
+                Item = #{
+                    <<"id">> => bootstrap:to_int(maps:get(<<"id">>, S, 0)),
+                    <<"employee_id">> => EmpIdInt,
+                    <<"department_id">> => DeptId,
+                    <<"dept_code">> => maps:get(<<"code">>, Dept),
+                    <<"dept_name">> => maps:get(<<"name">>, Dept),
+                    <<"dept_color">> => maps:get(<<"color">>, Dept),
+                    <<"work_date">> => WD,
+                    <<"start_time">> => StartT,
+                    <<"end_time">> => EndT,
+                    <<"break_mins">> => Brk,
+                    <<"hours">> => Hours,
+                    <<"shift_type">> => bootstrap:to_bin(maps:get(<<"shift_type">>, S, <<"morning">>)),
+                    <<"status">> => Status,
+                    <<"notes">> => bootstrap:to_bin(maps:get(<<"notes">>, S, <<>>))
+                },
+                TDraft1 = case Status =:= <<"draft">> of true -> TDraft + 1; false -> TDraft end,
+                TPub1 = case Status =:= <<"published">> of true -> TPub + 1; false -> TPub end,
+                case IsOpen of
+                    true ->
+                        OpenList = maps:get(WD, OpenAcc, []) ++ [Item],
+                        {
+                            ESAcc,
+                            OpenAcc#{WD => OpenList},
+                            DAsgnAcc,
+                            DOpenAcc#{WD => maps:get(WD, DOpenAcc, 0) + 1},
+                            TAsgn,
+                            TOpen + 1,
+                            TDraft1,
+                            TPub1
+                        };
+                    false ->
+                        EmpMap0 = maps:get(EmpIdInt, ESAcc, #{}),
+                        DayList = maps:get(WD, EmpMap0, []) ++ [Item],
+                        {
+                            ESAcc#{EmpIdInt => EmpMap0#{WD => DayList}},
+                            OpenAcc,
+                            DAsgnAcc#{WD => maps:get(WD, DAsgnAcc, 0) + 1},
+                            DOpenAcc,
+                            TAsgn + 1,
+                            TOpen,
+                            TDraft1,
+                            TPub1
+                        }
+                end
+            end,
+            {#{}, InitOpenByDate, #{}, #{}, 0, 0, 0, 0},
+            Shifts
+        ),
+
+    {EmpRowsRev, TotalHours, TotalOvertime, TotalCost} = lists:foldl(
+        fun(E, {RowsAcc, THAcc, TOtAcc, TCAcc}) ->
+            EId = maps:get(<<"id">>, E),
+            DeptId = maps:get(<<"department_id">>, E),
+            Dept = maps:get(DeptId, DeptById, DefaultDept),
+            EmpDayMap = maps:get(EId, EmpShifts, #{}),
+            {ByDate, HrsRaw} = lists:foldl(
+                fun(D, {BDAcc, HAcc}) ->
+                    DDate = maps:get(<<"date">>, D),
+                    List = maps:get(DDate, EmpDayMap, []),
+                    DayHrs = lists:foldl(fun(Sh, A) -> A + maps:get(<<"hours">>, Sh, 0.0) end, 0.0, List),
+                    {BDAcc#{DDate => List}, HAcc + DayHrs}
+                end,
+                {#{}, 0.0},
+                Days
+            ),
+            Hrs = bootstrap:round_n(HrsRaw, 1),
+            Cap = bootstrap:to_float(maps:get(<<"max_hours_week">>, E, 40)),
+            Reg = min(Hrs, Cap),
+            Ot = max(0.0, bootstrap:round_n(Hrs - Cap, 1)),
+            Rate = bootstrap:to_float(maps:get(<<"hourly_rate">>, E, 0.0)),
+            Cost = bootstrap:round_n((Reg * Rate) + (Ot * Rate * bootstrap:overtime_multiplier()), 2),
+            UtilPct = case Cap > 0 of true -> round((Hrs / Cap) * 100); false -> 0 end,
+            Row = #{
+                <<"id">> => EId,
+                <<"name">> => maps:get(<<"name">>, E),
+                <<"email">> => maps:get(<<"email">>, E),
+                <<"role">> => maps:get(<<"role">>, E),
+                <<"title">> => maps:get(<<"title">>, E),
+                <<"department_id">> => DeptId,
+                <<"dept_code">> => maps:get(<<"code">>, Dept),
+                <<"dept_name">> => maps:get(<<"name">>, Dept),
+                <<"dept_color">> => maps:get(<<"color">>, Dept),
+                <<"hourly_rate">> => Rate,
+                <<"max_hours_week">> => maps:get(<<"max_hours_week">>, E),
+                <<"skills">> => maps:get(<<"skills">>, E),
+                <<"week_hours">> => Hrs,
+                <<"overtime_hours">> => Ot,
+                <<"week_cost">> => Cost,
+                <<"util_pct">> => UtilPct,
+                <<"shifts">> => ByDate,
+                <<"off">> => maps:get(EId, OffByEmpDate, #{})
+            },
+            {[Row | RowsAcc], THAcc + Hrs, TOtAcc + Ot, TCAcc + Cost}
+        end,
+        {[], 0.0, 0.0, 0.0},
+        Employees
+    ),
+
+    TargetPerDay = lists:foldl(
+        fun(D, Acc) -> Acc + maps:get(<<"min_daily_staff">>, D, 0) end,
+        0,
+        Departments
+    ),
+    Coverage = [
+        begin
+            DDate = maps:get(<<"date">>, D),
+            Asgn = maps:get(DDate, DailyAssigned, 0),
+            Opn = maps:get(DDate, DailyOpen, 0),
+            #{
+                <<"date">> => DDate,
+                <<"assigned">> => Asgn,
+                <<"open">> => Opn,
+                <<"target">> => TargetPerDay,
+                <<"shortfall">> => max(0, TargetPerDay - Asgn)
+            }
+        end
+        || D <- Days
+    ],
+
+    Year = binary_to_integer(binary:part(Monday, 0, 4)),
+    #{
+        <<"week">> => Monday,
+        <<"year">> => Year,
+        <<"prevWeek">> => bootstrap:shift_week(Monday, -1),
+        <<"nextWeek">> => bootstrap:shift_week(Monday, 1),
+        <<"weekLabel">> => bootstrap:week_range_label(Monday),
+        <<"days">> => Days,
+        <<"departments">> => Departments,
+        <<"employees">> => lists:reverse(EmpRowsRev),
+        <<"openShifts">> => OpenByDate,
+        <<"coverage">> => Coverage,
+        <<"summary">> => #{
+            <<"assigned">> => TotalAssigned,
+            <<"open">> => TotalOpen,
+            <<"draft">> => TotalDraft,
+            <<"published">> => TotalPublished,
+            <<"hours">> => bootstrap:round_n(TotalHours, 1),
+            <<"overtime">> => bootstrap:round_n(TotalOvertime, 1),
+            <<"cost">> => bootstrap:round_n(TotalCost, 2)
+        }
+    }.
+
+-rpc.
+get_forecast(Week0) ->
+    Monday = bootstrap:monday_of(bootstrap:to_bin(Week0)),
+    Sunday = bootstrap:add_days(Monday, 6),
+    Days = bootstrap:week_days(Monday),
+    Depts = lyn_query:get(lyn_query:order_by(lyn_db:table(<<"departments">>), <<"id">>, <<"ASC">>)),
+    Emps = maps:from_list([
+        {bootstrap:to_int(maps:get(<<"id">>, E, 0)), E}
+        || E <- lyn_query:get(lyn_db:table(<<"employees">>))
+    ]),
+    ShQ0 = lyn_db:table(<<"shifts">>),
+    ShQ1 = lyn_query:where(ShQ0, <<"work_date">>, <<">=">>, Monday),
+    ShQ2 = lyn_query:where(ShQ1, <<"work_date">>, <<"<=">>, Sunday),
+    Shifts = lyn_query:get(ShQ2),
+
+    {TotalTargetPerDay, TotalBudget} = lists:foldl(
+        fun(D, {TAcc, BAcc}) ->
+            {
+                TAcc + bootstrap:to_int(maps:get(<<"min_daily_staff">>, D, 0)),
+                BAcc + bootstrap:to_float(maps:get(<<"weekly_budget">>, D, 0.0))
+            }
+        end,
+        {0, 0.0},
+        Depts
+    ),
+
+    InitByDay = maps:from_list([
+        {
+            maps:get(<<"date">>, D),
+            #{
+                <<"date">> => maps:get(<<"date">>, D),
+                <<"dow">> => maps:get(<<"dow">>, D),
+                <<"assigned">> => 0,
+                <<"open">> => 0,
+                <<"target">> => TotalTargetPerDay
+            }
+        }
+        || D <- Days
+    ]),
+
+    {ByDay, EmpHours, OpenCnt, DraftCnt, PubCnt} = lists:foldl(
+        fun(S, {BDAcc, EHAcc, OC, DC, PC}) ->
+            WD = bootstrap:to_bin(maps:get(<<"work_date">>, S, <<>>)),
+            Status = bootstrap:to_bin(maps:get(<<"status">>, S, <<>>)),
+            DC1 = case Status =:= <<"draft">> of true -> DC + 1; false -> DC end,
+            PC1 = case Status =:= <<"published">> of true -> PC + 1; false -> PC end,
+            RawEmpId = maps:get(<<"employee_id">>, S, undefined),
+            case RawEmpId =:= undefined orelse RawEmpId =:= null of
+                true ->
+                    BD1 = case maps:find(WD, BDAcc) of
+                        {ok, Dm} -> BDAcc#{WD => Dm#{<<"open">> => maps:get(<<"open">>, Dm) + 1}};
+                        error -> BDAcc
+                    end,
+                    {BD1, EHAcc, OC + 1, DC1, PC1};
+                false ->
+                    BD1 = case maps:find(WD, BDAcc) of
+                        {ok, Dm} -> BDAcc#{WD => Dm#{<<"assigned">> => maps:get(<<"assigned">>, Dm) + 1}};
+                        error -> BDAcc
+                    end,
+                    EId = bootstrap:to_int(RawEmpId),
+                    Hrs = bootstrap:paid_hours(
+                        maps:get(<<"start_time">>, S, <<"00:00">>),
+                        maps:get(<<"end_time">>, S, <<"00:00">>),
+                        maps:get(<<"break_mins">>, S, 0)
+                    ),
+                    {BD1, EHAcc#{EId => maps:get(EId, EHAcc, 0.0) + Hrs}, OC, DC1, PC1}
+            end
+        end,
+        {InitByDay, #{}, 0, 0, 0},
+        Shifts
+    ),
+
+    {ProjectedCost, OtHours, OtEmps} = maps:fold(
+        fun(EId, Hrs, {CAcc, OtHAcc, OtEAcc}) ->
+            case maps:find(EId, Emps) of
+                error ->
+                    {CAcc, OtHAcc, OtEAcc};
+                {ok, Emp} ->
+                    Cap = bootstrap:to_float(maps:get(<<"max_hours_week">>, Emp, 40)),
+                    Rate = bootstrap:to_float(maps:get(<<"hourly_rate">>, Emp, 0.0)),
+                    Reg = min(Hrs, Cap),
+                    Ot = max(0.0, Hrs - Cap),
+                    Cost = (Reg * Rate) + (Ot * Rate * bootstrap:overtime_multiplier()),
+                    case Ot > 0.0 of
+                        true -> {CAcc + Cost, OtHAcc + Ot, OtEAcc + 1};
+                        false -> {CAcc + Cost, OtHAcc, OtEAcc}
+                    end
+            end
+        end,
+        {0.0, 0.0, 0},
+        EmpHours
+    ),
+
+    Daily = [maps:get(maps:get(<<"date">>, D), ByDay) || D <- Days],
+    Understaffed = length([X || X <- Daily, maps:get(<<"assigned">>, X) < maps:get(<<"target">>, X)]),
+    BudgetPct = case TotalBudget > 0 of true -> round((ProjectedCost / TotalBudget) * 100); false -> 0 end,
+    #{
+        <<"week">> => Monday,
+        <<"weekLabel">> => bootstrap:week_range_label(Monday),
+        <<"totalBudget">> => bootstrap:round_n(TotalBudget, 2),
+        <<"projectedCost">> => bootstrap:round_n(ProjectedCost, 2),
+        <<"budgetPct">> => BudgetPct,
+        <<"overtimeHours">> => bootstrap:round_n(OtHours, 1),
+        <<"overtimeEmployees">> => OtEmps,
+        <<"openCount">> => OpenCnt,
+        <<"draftCount">> => DraftCnt,
+        <<"publishedCount">> => PubCnt,
+        <<"understaffedDays">> => Understaffed,
+        <<"daily">> => Daily
+    }.
+
+-rpc.
+get_holidays(Year0, Country0) ->
+    Y0 = bootstrap:to_int(Year0),
+    {{CurY, _, _}, _} = calendar:local_time(),
+    Y = case Y0 > 2000 andalso Y0 < 2100 of true -> Y0; false -> CurY end,
+    bootstrap:holidays_for(Y, Country0).
+
+-rpc.
+sync_external_holidays(Year0, Country0) ->
+    _ = require_persona(),
+    Y0 = bootstrap:to_int(Year0),
+    {{CurY, _, _}, _} = calendar:local_time(),
+    Y = case Y0 > 2000 andalso Y0 < 2100 of true -> Y0; false -> CurY end,
+    C = string:uppercase(string:trim(bootstrap:to_bin(Country0))),
+    Code = case C of
+        <<"PH">> -> <<"PH">>;
+        <<"GB">> -> <<"GB">>;
+        _ -> <<"US">>
+    end,
+    Url = <<"https://date.nager.at/api/v3/PublicHolidays/", (integer_to_binary(Y))/binary, "/", Code/binary>>,
+    case lyn_outbound:request(get, Url, #{<<"accept">> => <<"application/json">>}, <<>>, #{timeout => 4000}) of
+        {ok, #{status := Status, body := Body}} when Status >= 200, Status < 300 ->
+            case lyn_json:decode_safe(Body) of
+                {ok, List} when is_list(List) ->
+                    #{<<"ok">> => true, <<"holidays">> => List};
+                _ ->
+                    #{<<"ok">> => false, <<"error">> => <<"Unexpected response from Nager.Date API">>}
+            end;
+        {ok, #{status := Status}} ->
+            #{<<"ok">> => false, <<"error">> => <<"HTTP ", (integer_to_binary(Status))/binary>>};
+        {error, Reason} ->
+            #{<<"ok">> => false, <<"error">> => iolist_to_binary(io_lib:format("~p", [Reason]))}
+    end.
+
+%% ============================================================================
+%% Shift CRUD, Conflict Preview, Claiming, Publishing & Copying
+%% ============================================================================
+
+-rpc.
+preview_shift_conflicts(EmployeeId0, WorkDate0, StartTime0, EndTime0, BreakMins0, IgnoreShiftId0) ->
+    _ = require_persona(),
+    EmpId = bootstrap:to_int(EmployeeId0),
+    WorkDate = bootstrap:to_bin(WorkDate0),
+    StartTime = bootstrap:to_bin(StartTime0),
+    EndTime = bootstrap:to_bin(EndTime0),
+    BreakMins = bootstrap:to_int(BreakMins0),
+    IgnoreId = bootstrap:to_int(IgnoreShiftId0),
+    Hours = bootstrap:paid_hours(StartTime, EndTime, BreakMins),
+    ValidDate = re:run(WorkDate, <<"^\\d{4}-\\d{2}-\\d{2}$">>) =/= nomatch,
+    case EmpId =< 0 orelse (not ValidDate) of
+        true ->
+            #{<<"hard">> => [], <<"warnings">> => [], <<"hours">> => Hours};
+        false ->
+            Res = bootstrap:check_conflicts(
+                EmpId,
+                WorkDate,
+                StartTime,
+                EndTime,
+                BreakMins,
+                case IgnoreId > 0 of true -> IgnoreId; false -> undefined end
+            ),
+            Res#{<<"hours">> => Hours}
+    end.
+
+-rpc.
+save_shift(Id0, EmpId0, DeptId0, WorkDate0, StartTime0, EndTime0, BreakMins0, ShiftType0, Status0, Notes0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Id = bootstrap:to_int(Id0),
+            EmpId = bootstrap:to_int(EmpId0),
+            DeptId = bootstrap:to_int(DeptId0),
+            WorkDate = string:trim(bootstrap:to_bin(WorkDate0)),
+            StartTime = string:trim(bootstrap:to_bin(StartTime0)),
+            EndTime = string:trim(bootstrap:to_bin(EndTime0)),
+            BreakMins = bootstrap:to_int(BreakMins0),
+            ShiftType = bootstrap:to_bin(ShiftType0),
+            Status = bootstrap:to_bin(Status0),
+            Notes = string:trim(bootstrap:to_bin(Notes0)),
+            case lyn_validation:validate(
+                #{
+                    <<"department_id">> => DeptId,
+                    <<"work_date">> => WorkDate,
+                    <<"start_time">> => StartTime,
+                    <<"end_time">> => EndTime,
+                    <<"break_mins">> => BreakMins,
+                    <<"shift_type">> => ShiftType,
+                    <<"status">> => Status
+                },
+                #{
+                    <<"department_id">> => [required, integer, {min, 1}],
+                    <<"work_date">> => [required, {regex, <<"^\\d{4}-\\d{2}-\\d{2}$">>}],
+                    <<"start_time">> => [required, {regex, <<"^\\d{2}:\\d{2}$">>}],
+                    <<"end_time">> => [required, {regex, <<"^\\d{2}:\\d{2}$">>}],
+                    <<"break_mins">> => [integer, {min, 0}, {max, 180}],
+                    <<"shift_type">> => [required, {in, [<<"morning">>, <<"afternoon">>, <<"night">>, <<"on_call">>]}],
+                    <<"status">> => [required, {in, [<<"draft">>, <<"published">>, <<"open">>, <<"completed">>]}]
+                }
+            ) of
+                {error, Errs} ->
+                    #{<<"ok">> => false, <<"error">> => first_validation_error(Errs)};
+                {ok, _} ->
+                    AssignedEmpId = case EmpId > 0 of true -> EmpId; false -> undefined end,
+                    EffStatus = case AssignedEmpId of
+                        undefined -> <<"open">>;
+                        _ when Status =:= <<"open">> -> <<"draft">>;
+                        _ -> Status
+                    end,
+                    ConflictRes = case AssignedEmpId of
+                        undefined ->
+                            {ok, []};
+                        _ ->
+                            Check = bootstrap:check_conflicts(
+                                AssignedEmpId, WorkDate, StartTime, EndTime, BreakMins,
+                                case Id > 0 of true -> Id; false -> undefined end
+                            ),
+                            case maps:get(<<"hard">>, Check, []) of
+                                [] -> {ok, maps:get(<<"warnings">>, Check, [])};
+                                HardList -> {error, iolist_to_binary(lists:join(<<" ">>, HardList))}
+                            end
+                    end,
+                    case ConflictRes of
+                        {error, HardMsg} ->
+                            #{<<"ok">> => false, <<"error">> => HardMsg};
+                        {ok, Warnings} ->
+                            Payload = #{
+                                <<"employee_id">> => AssignedEmpId,
+                                <<"department_id">> => DeptId,
+                                <<"work_date">> => WorkDate,
+                                <<"start_time">> => StartTime,
+                                <<"end_time">> => EndTime,
+                                <<"break_mins">> => BreakMins,
+                                <<"shift_type">> => ShiftType,
+                                <<"status">> => EffStatus,
+                                <<"notes">> => Notes
+                            },
+                            SavedId = lyn_db:transaction(fun() ->
+                                case Id > 0 of
+                                    true ->
+                                        lyn_query:update(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, Id), Payload),
+                                        Id;
+                                    false ->
+                                        lyn_query:insert_get_id(lyn_db:table(<<"shifts">>), Payload)
+                                end
+                            end),
+                            EmpName = case AssignedEmpId of
+                                undefined -> <<"Open Shift">>;
+                                _ ->
+                                    case lyn_query:first(lyn_query:where(lyn_db:table(<<"employees">>), <<"id">>, AssignedEmpId)) of
+                                        undefined -> <<"Staff">>;
+                                        ERow -> bootstrap:to_bin(maps:get(<<"name">>, ERow, <<"Staff">>))
+                                    end
+                            end,
+                            Action = case Id > 0 of true -> <<"update_shift">>; false -> <<"create_shift">> end,
+                            Verb = case Id > 0 of true -> <<"Updated">>; false -> <<"Created">> end,
+                            bootstrap:audit(
+                                maps:get(<<"name">>, Actor),
+                                Action,
+                                <<Verb/binary, " ", WorkDate/binary, " ", StartTime/binary, "–", EndTime/binary, " (", EmpName/binary, ")">>
+                            ),
+                            #{<<"ok">> => true, <<"id">> => SavedId, <<"warnings">> => Warnings}
+                    end
+            end
+    end.
+
+-rpc.
+delete_shift(Id0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Id = bootstrap:to_int(Id0),
+            case lyn_query:first(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, Id)) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Shift not found.">>};
+                Shift ->
+                    lyn_db:transaction(fun() ->
+                        lyn_query:delete(lyn_query:where(lyn_db:table(<<"swap_requests">>), <<"shift_id">>, Id)),
+                        lyn_query:delete(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, Id))
+                    end),
+                    WD = bootstrap:to_bin(maps:get(<<"work_date">>, Shift, <<>>)),
+                    ST = bootstrap:to_bin(maps:get(<<"start_time">>, Shift, <<>>)),
+                    ET = bootstrap:to_bin(maps:get(<<"end_time">>, Shift, <<>>)),
+                    bootstrap:audit(
+                        maps:get(<<"name">>, Actor),
+                        <<"delete_shift">>,
+                        <<"Deleted shift #", (integer_to_binary(Id))/binary, " on ", WD/binary, " (", ST/binary, "–", ET/binary, ")">>
+                    ),
+                    #{<<"ok">> => true}
+            end
+    end.
+
+-rpc.
+claim_open_shift(ShiftId0) ->
+    case current_persona() of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Sign in to claim open shifts.">>};
+        User ->
+            ShiftId = bootstrap:to_int(ShiftId0),
+            case lyn_query:first(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, ShiftId)) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"This open shift is no longer available.">>};
+                Shift ->
+                    RawEmp = maps:get(<<"employee_id">>, Shift, undefined),
+                    case RawEmp =/= undefined andalso RawEmp =/= null of
+                        true ->
+                            #{<<"ok">> => false, <<"error">> => <<"This open shift is no longer available.">>};
+                        false ->
+                            WD = bootstrap:to_bin(maps:get(<<"work_date">>, Shift, <<>>)),
+                            ST = bootstrap:to_bin(maps:get(<<"start_time">>, Shift, <<>>)),
+                            ET = bootstrap:to_bin(maps:get(<<"end_time">>, Shift, <<>>)),
+                            Brk = bootstrap:to_int(maps:get(<<"break_mins">>, Shift, 0)),
+                            UId = maps:get(<<"id">>, User),
+                            UName = maps:get(<<"name">>, User),
+                            Check = bootstrap:check_conflicts(UId, WD, ST, ET, Brk, undefined),
+                            case maps:get(<<"hard">>, Check, []) of
+                                [_ | _] = Hards ->
+                                    #{<<"ok">> => false, <<"error">> => iolist_to_binary(lists:join(<<" ">>, Hards))};
+                                [] ->
+                                    OldNotes = bootstrap:to_bin(maps:get(<<"notes">>, Shift, <<>>)),
+                                    NewNotes = string:trim(<<OldNotes/binary, " [Claimed by ", UName/binary, "]">>),
+                                    lyn_query:update(
+                                        lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, ShiftId),
+                                        #{<<"employee_id">> => UId, <<"status">> => <<"published">>, <<"notes">> => NewNotes}
+                                    ),
+                                    bootstrap:audit(
+                                        UName,
+                                        <<"claim_shift">>,
+                                        <<"Claimed open shift on ", WD/binary, " (", ST/binary, "–", ET/binary, ")">>
+                                    ),
+                                    #{<<"ok">> => true, <<"claimed">> => true, <<"warnings">> => maps:get(<<"warnings">>, Check, [])}
+                            end
+                    end
+            end
+    end.
+
+-rpc.
+-admin(#{title => <<"Publish Week Draft Shifts">>}).
+publish_week(Week0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Monday = bootstrap:monday_of(bootstrap:to_bin(Week0)),
+            Sunday = bootstrap:add_days(Monday, 6),
+            Q0 = lyn_db:table(<<"shifts">>),
+            Q1 = lyn_query:where(Q0, <<"work_date">>, <<">=">>, Monday),
+            Q2 = lyn_query:where(Q1, <<"work_date">>, <<"<=">>, Sunday),
+            Q3 = lyn_query:where(Q2, <<"status">>, <<"draft">>),
+            Q4 = lyn_query:where_not_null(Q3, <<"employee_id">>),
+            #{changes := Count} = lyn_query:update(Q4, #{<<"status">> => <<"published">>}),
+            bootstrap:audit(
+                maps:get(<<"name">>, Actor),
+                <<"publish_week">>,
+                <<"Published ", (integer_to_binary(Count))/binary, " draft shift(s) for week of ", Monday/binary>>
+            ),
+            #{<<"ok">> => true, <<"count">> => Count}
+    end.
+
+-rpc.
+copy_previous_week(TargetWeek0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Monday = bootstrap:monday_of(bootstrap:to_bin(TargetWeek0)),
+            PrevMon = bootstrap:shift_week(Monday, -1),
+            PrevSun = bootstrap:add_days(PrevMon, 6),
+            Q0 = lyn_db:table(<<"shifts">>),
+            Q1 = lyn_query:where(Q0, <<"work_date">>, <<">=">>, PrevMon),
+            Q2 = lyn_query:where(Q1, <<"work_date">>, <<"<=">>, PrevSun),
+            PrevShifts = lyn_query:get(Q2),
+            {Copied, Skipped} = lyn_db:transaction(fun() ->
+                lists:foldl(
+                    fun(S, {CAcc, SAcc}) ->
+                        NewDate = bootstrap:add_days(maps:get(<<"work_date">>, S), 7),
+                        RawEmp = maps:get(<<"employee_id">>, S, undefined),
+                        EmpId = case RawEmp =:= undefined orelse RawEmp =:= null of
+                            true -> undefined;
+                            false -> bootstrap:to_int(RawEmp)
+                        end,
+                        ST = bootstrap:to_bin(maps:get(<<"start_time">>, S, <<"08:00">>)),
+                        ET = bootstrap:to_bin(maps:get(<<"end_time">>, S, <<"16:30">>)),
+                        Brk = bootstrap:to_int(maps:get(<<"break_mins">>, S, 30)),
+                        Blocked = case EmpId of
+                            undefined -> false;
+                            _ ->
+                                Chk = bootstrap:check_conflicts(EmpId, NewDate, ST, ET, Brk, undefined),
+                                maps:get(<<"hard">>, Chk, []) =/= []
+                        end,
+                        case Blocked of
+                            true ->
+                                {CAcc, SAcc + 1};
+                            false ->
+                                lyn_query:insert(lyn_db:table(<<"shifts">>), #{
+                                    <<"employee_id">> => EmpId,
+                                    <<"department_id">> => bootstrap:to_int(maps:get(<<"department_id">>, S, 1)),
+                                    <<"work_date">> => NewDate,
+                                    <<"start_time">> => ST,
+                                    <<"end_time">> => ET,
+                                    <<"break_mins">> => Brk,
+                                    <<"shift_type">> => bootstrap:to_bin(maps:get(<<"shift_type">>, S, <<"morning">>)),
+                                    <<"status">> => case EmpId of undefined -> <<"open">>; _ -> <<"draft">> end,
+                                    <<"notes">> => bootstrap:to_bin(maps:get(<<"notes">>, S, <<>>))
+                                }),
+                                {CAcc + 1, SAcc}
+                        end
+                    end,
+                    {0, 0},
+                    PrevShifts
+                )
+            end),
+            bootstrap:audit(
+                maps:get(<<"name">>, Actor),
+                <<"copy_week">>,
+                <<"Copied ", (integer_to_binary(Copied))/binary, " shift(s) from ", PrevMon/binary, " to ", Monday/binary,
+                  " (", (integer_to_binary(Skipped))/binary, " skipped due to conflicts)">>
+            ),
+            #{<<"ok">> => true, <<"copied">> => Copied, <<"skipped">> => Skipped}
+    end.
+
+%% ============================================================================
+%% Swaps & Time-Off Queue
+%% ============================================================================
+
+-rpc.
+list_requests() ->
+    _ = require_persona(),
+    EmpsList = [
+        safe_emp(E)
+        || E <- lyn_query:get(lyn_query:order_by(lyn_db:table(<<"employees">>), <<"name">>, <<"ASC">>))
+    ],
+    EmpsMap = maps:from_list([{maps:get(<<"id">>, E), E} || E <- EmpsList]),
+    DeptsMap = maps:from_list([
+        {bootstrap:to_int(maps:get(<<"id">>, D, 0)), normalize_dept(D)}
+        || D <- lyn_query:get(lyn_db:table(<<"departments">>))
+    ]),
+    DefaultDept = #{<<"code">> => <<"GEN">>, <<"color">> => <<"#64748b">>},
+
+    SwapsRaw = lyn_query:get(
+        lyn_query:limit(lyn_query:order_by(lyn_db:table(<<"swap_requests">>), <<"created_at">>, <<"DESC">>), 40)
+    ),
+    Swaps = [
+        begin
+            SId = bootstrap:to_int(maps:get(<<"shift_id">>, R, 0)),
+            Shift = lyn_query:first(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, SId)),
+            ReqEmp = maps:get(bootstrap:to_int(maps:get(<<"requester_id">>, R, 0)), EmpsMap, #{<<"name">> => <<"Unknown">>}),
+            RawTgt = maps:get(<<"target_employee_id">>, R, undefined),
+            TgtName = case RawTgt =:= undefined orelse RawTgt =:= null of
+                true -> <<"Open to Anyone">>;
+                false -> maps:get(<<"name">>, maps:get(bootstrap:to_int(RawTgt), EmpsMap, #{<<"name">> => <<"Unknown">>}))
+            end,
+            Dept = case Shift of
+                undefined -> DefaultDept;
+                _ -> maps:get(bootstrap:to_int(maps:get(<<"department_id">>, Shift, 0)), DeptsMap, DefaultDept)
+            end,
+            {ShiftDate, ShiftTime} = case Shift of
+                undefined -> {<<"—">>, <<"—">>};
+                _ ->
+                    ST = bootstrap:to_bin(maps:get(<<"start_time">>, Shift, <<>>)),
+                    ET = bootstrap:to_bin(maps:get(<<"end_time">>, Shift, <<>>)),
+                    {bootstrap:to_bin(maps:get(<<"work_date">>, Shift, <<"—">>)), <<ST/binary, "–", ET/binary>>}
+            end,
+            #{
+                <<"id">> => bootstrap:to_int(maps:get(<<"id">>, R, 0)),
+                <<"shift_id">> => SId,
+                <<"shift_date">> => ShiftDate,
+                <<"shift_time">> => ShiftTime,
+                <<"dept_code">> => maps:get(<<"code">>, Dept),
+                <<"dept_color">> => maps:get(<<"color">>, Dept),
+                <<"requester_name">> => maps:get(<<"name">>, ReqEmp),
+                <<"target_name">> => TgtName,
+                <<"reason">> => bootstrap:to_bin(maps:get(<<"reason">>, R, <<>>)),
+                <<"status">> => bootstrap:to_bin(maps:get(<<"status">>, R, <<"pending">>)),
+                <<"reviewed_by">> => maps:get(<<"reviewed_by">>, R, undefined)
+            }
+        end
+        || R <- SwapsRaw
+    ],
+
+    OffRaw = lyn_query:get(
+        lyn_query:limit(lyn_query:order_by(lyn_db:table(<<"time_off">>), <<"created_at">>, <<"DESC">>), 40)
+    ),
+    TimeOff = [
+        begin
+            EId = bootstrap:to_int(maps:get(<<"employee_id">>, O, 0)),
+            Emp = maps:get(EId, EmpsMap, #{<<"name">> => <<"Unknown">>}),
+            #{
+                <<"id">> => bootstrap:to_int(maps:get(<<"id">>, O, 0)),
+                <<"employee_id">> => EId,
+                <<"employee_name">> => maps:get(<<"name">>, Emp),
+                <<"start_date">> => bootstrap:to_bin(maps:get(<<"start_date">>, O, <<>>)),
+                <<"end_date">> => bootstrap:to_bin(maps:get(<<"end_date">>, O, <<>>)),
+                <<"type">> => bootstrap:to_bin(maps:get(<<"type">>, O, <<"pto">>)),
+                <<"reason">> => bootstrap:to_bin(maps:get(<<"reason">>, O, <<>>)),
+                <<"status">> => bootstrap:to_bin(maps:get(<<"status">>, O, <<"pending">>)),
+                <<"reviewed_by">> => maps:get(<<"reviewed_by">>, O, undefined)
+            }
+        end
+        || O <- OffRaw
+    ],
+
+    MyShifts = case current_persona() of
+        undefined ->
+            [];
+        User ->
+            Today = bootstrap:today_iso(),
+            MQ0 = lyn_db:table(<<"shifts">>),
+            MQ1 = lyn_query:where(MQ0, <<"employee_id">>, maps:get(<<"id">>, User)),
+            MQ2 = lyn_query:where(MQ1, <<"work_date">>, <<">=">>, Today),
+            MQ3 = lyn_query:order_by(MQ2, <<"work_date">>, <<"ASC">>),
+            MQ4 = lyn_query:limit(MQ3, 20),
+            [
+                begin
+                    WD = bootstrap:to_bin(maps:get(<<"work_date">>, S, <<>>)),
+                    ST = bootstrap:to_bin(maps:get(<<"start_time">>, S, <<>>)),
+                    ET = bootstrap:to_bin(maps:get(<<"end_time">>, S, <<>>)),
+                    #{
+                        <<"id">> => bootstrap:to_int(maps:get(<<"id">>, S, 0)),
+                        <<"label">> => <<WD/binary, " (", ST/binary, "–", ET/binary, ")">>
+                    }
+                end
+                || S <- lyn_query:get(MQ4)
+            ]
+    end,
+
+    PendingSwaps = length([S || S <- Swaps, maps:get(<<"status">>, S) =:= <<"pending">>]),
+    PendingOff = length([O || O <- TimeOff, maps:get(<<"status">>, O) =:= <<"pending">>]),
+    #{
+        <<"swaps">> => Swaps,
+        <<"timeOff">> => TimeOff,
+        <<"myShifts">> => MyShifts,
+        <<"employees">> => EmpsList,
+        <<"pendingCount">> => PendingSwaps + PendingOff
+    }.
+
+-rpc.
+create_swap_request(ShiftId0, TargetEmpId0, Reason0) ->
+    case current_persona() of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Sign in to request a swap.">>};
+        User ->
+            ShiftId = bootstrap:to_int(ShiftId0),
+            TargetEmpId = bootstrap:to_int(TargetEmpId0),
+            Reason = string:trim(bootstrap:to_bin(Reason0)),
+            case lyn_validation:validate(
+                #{<<"shift_id">> => ShiftId, <<"reason">> => Reason},
+                #{<<"shift_id">> => [required, integer, {min, 1}], <<"reason">> => [required, {min, 3}, {max, 240}]}
+            ) of
+                {error, Errs} ->
+                    #{<<"ok">> => false, <<"error">> => first_validation_error(Errs)};
+                {ok, _} ->
+                    case lyn_query:first(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, ShiftId)) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Selected shift does not exist.">>};
+                        Shift ->
+                            Id = lyn_query:insert_get_id(lyn_db:table(<<"swap_requests">>), #{
+                                <<"shift_id">> => ShiftId,
+                                <<"requester_id">> => maps:get(<<"id">>, User),
+                                <<"target_employee_id">> => case TargetEmpId > 0 of true -> TargetEmpId; false -> undefined end,
+                                <<"reason">> => Reason,
+                                <<"status">> => <<"pending">>,
+                                <<"reviewed_by">> => undefined,
+                                <<"created_at">> => erlang:system_time(second)
+                            }),
+                            WD = bootstrap:to_bin(maps:get(<<"work_date">>, Shift, <<>>)),
+                            ST = bootstrap:to_bin(maps:get(<<"start_time">>, Shift, <<>>)),
+                            ET = bootstrap:to_bin(maps:get(<<"end_time">>, Shift, <<>>)),
+                            bootstrap:audit(
+                                maps:get(<<"name">>, User),
+                                <<"request_swap">>,
+                                <<"Requested swap for shift on ", WD/binary, " (", ST/binary, "–", ET/binary, ")">>
+                            ),
+                            #{<<"ok">> => true, <<"id">> => Id}
+                    end
+            end
+    end.
+
+-rpc.
+create_time_off(StartDate0, EndDate0, Type0, Reason0) ->
+    case current_persona() of
+        undefined ->
+            #{<<"ok">> => false, <<"error">> => <<"Sign in to submit time-off.">>};
+        User ->
+            StartDate = string:trim(bootstrap:to_bin(StartDate0)),
+            EndDate = string:trim(bootstrap:to_bin(EndDate0)),
+            Type = bootstrap:to_bin(Type0),
+            Reason = string:trim(bootstrap:to_bin(Reason0)),
+            case lyn_validation:validate(
+                #{<<"start_date">> => StartDate, <<"end_date">> => EndDate, <<"type">> => Type, <<"reason">> => Reason},
+                #{
+                    <<"start_date">> => [required, {regex, <<"^\\d{4}-\\d{2}-\\d{2}$">>}],
+                    <<"end_date">> => [required, {regex, <<"^\\d{4}-\\d{2}-\\d{2}$">>}],
+                    <<"type">> => [required, {in, [<<"pto">>, <<"sick">>, <<"unpaid">>]}],
+                    <<"reason">> => [required, {min, 3}, {max, 240}]
+                }
+            ) of
+                {error, Errs} ->
+                    #{<<"ok">> => false, <<"error">> => first_validation_error(Errs)};
+                {ok, _} ->
+                    case EndDate < StartDate of
+                        true ->
+                            #{<<"ok">> => false, <<"error">> => <<"End date must be on or after start date.">>};
+                        false ->
+                            Id = lyn_query:insert_get_id(lyn_db:table(<<"time_off">>), #{
+                                <<"employee_id">> => maps:get(<<"id">>, User),
+                                <<"start_date">> => StartDate,
+                                <<"end_date">> => EndDate,
+                                <<"type">> => Type,
+                                <<"reason">> => Reason,
+                                <<"status">> => <<"pending">>,
+                                <<"reviewed_by">> => undefined,
+                                <<"created_at">> => erlang:system_time(second)
+                            }),
+                            TypeUp = string:uppercase(Type),
+                            bootstrap:audit(
+                                maps:get(<<"name">>, User),
+                                <<"request_time_off">>,
+                                <<"Requested ", TypeUp/binary, " (", StartDate/binary, " to ", EndDate/binary, ")">>
+                            ),
+                            #{<<"ok">> => true, <<"id">> => Id}
+                    end
+            end
+    end.
+
+-rpc.
+review_swap(Id0, Decision0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Id = bootstrap:to_int(Id0),
+            Decision = bootstrap:to_bin(Decision0),
+            case lists:member(Decision, [<<"approved">>, <<"rejected">>]) of
+                false ->
+                    #{<<"ok">> => false, <<"error">> => <<"Invalid decision.">>};
+                true ->
+                    case lyn_query:first(lyn_query:where(lyn_db:table(<<"swap_requests">>), <<"id">>, Id)) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Swap request is no longer pending.">>};
+                        Req ->
+                            case bootstrap:to_bin(maps:get(<<"status">>, Req, <<>>)) =/= <<"pending">> of
+                                true ->
+                                    #{<<"ok">> => false, <<"error">> => <<"Swap request is no longer pending.">>};
+                                false ->
+                                    ShiftId = bootstrap:to_int(maps:get(<<"shift_id">>, Req, 0)),
+                                    Shift = lyn_query:first(lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, ShiftId)),
+                                    case Decision =:= <<"approved">> andalso Shift =/= undefined of
+                                        true ->
+                                            RawTgt = maps:get(<<"target_employee_id">>, Req, undefined),
+                                            TargetId = case RawTgt =:= undefined orelse RawTgt =:= null of
+                                                true -> undefined;
+                                                false -> bootstrap:to_int(RawTgt)
+                                            end,
+                                            ConflictErr = case TargetId of
+                                                undefined -> none;
+                                                _ ->
+                                                    Chk = bootstrap:check_conflicts(
+                                                        TargetId,
+                                                        maps:get(<<"work_date">>, Shift),
+                                                        maps:get(<<"start_time">>, Shift),
+                                                        maps:get(<<"end_time">>, Shift),
+                                                        maps:get(<<"break_mins">>, Shift, 0),
+                                                        ShiftId
+                                                    ),
+                                                    case maps:get(<<"hard">>, Chk, []) of
+                                                        [] -> none;
+                                                        Hs -> {error, <<"Cannot approve swap: ", (iolist_to_binary(lists:join(<<" ">>, Hs)))/binary>>}
+                                                    end
+                                            end,
+                                            case ConflictErr of
+                                                {error, ErrMsg} ->
+                                                    #{<<"ok">> => false, <<"error">> => ErrMsg};
+                                                none ->
+                                                    OldNotes = bootstrap:to_bin(maps:get(<<"notes">>, Shift, <<>>)),
+                                                    NewNotes = string:trim(<<OldNotes/binary, " [Swapped]">>),
+                                                    lyn_db:transaction(fun() ->
+                                                        lyn_query:update(
+                                                            lyn_query:where(lyn_db:table(<<"shifts">>), <<"id">>, ShiftId),
+                                                            #{
+                                                                <<"employee_id">> => TargetId,
+                                                                <<"status">> => case TargetId of undefined -> <<"open">>; _ -> <<"published">> end,
+                                                                <<"notes">> => NewNotes
+                                                            }
+                                                        ),
+                                                        lyn_query:update(
+                                                            lyn_query:where(lyn_db:table(<<"swap_requests">>), <<"id">>, Id),
+                                                            #{<<"status">> => <<"approved">>, <<"reviewed_by">> => maps:get(<<"name">>, Actor)}
+                                                        )
+                                                    end),
+                                                    bootstrap:audit(
+                                                        maps:get(<<"name">>, Actor),
+                                                        <<"review_swap">>,
+                                                        <<"Approved swap request #", (integer_to_binary(Id))/binary>>
+                                                    ),
+                                                    #{<<"ok">> => true}
+                                            end;
+                                        false ->
+                                            lyn_query:update(
+                                                lyn_query:where(lyn_db:table(<<"swap_requests">>), <<"id">>, Id),
+                                                #{<<"status">> => <<"rejected">>, <<"reviewed_by">> => maps:get(<<"name">>, Actor)}
+                                            ),
+                                            bootstrap:audit(
+                                                maps:get(<<"name">>, Actor),
+                                                <<"review_swap">>,
+                                                <<"Rejected swap request #", (integer_to_binary(Id))/binary>>
+                                            ),
+                                            #{<<"ok">> => true}
+                                    end
+                            end
+                    end
+            end
+    end.
+
+-rpc.
+review_time_off(Id0, Decision0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Id = bootstrap:to_int(Id0),
+            Decision = bootstrap:to_bin(Decision0),
+            case lists:member(Decision, [<<"approved">>, <<"rejected">>]) of
+                false ->
+                    #{<<"ok">> => false, <<"error">> => <<"Invalid decision.">>};
+                true ->
+                    case lyn_query:first(lyn_query:where(lyn_db:table(<<"time_off">>), <<"id">>, Id)) of
+                        undefined ->
+                            #{<<"ok">> => false, <<"error">> => <<"Time-off request is no longer pending.">>};
+                        Off ->
+                            case bootstrap:to_bin(maps:get(<<"status">>, Off, <<>>)) =/= <<"pending">> of
+                                true ->
+                                    #{<<"ok">> => false, <<"error">> => <<"Time-off request is no longer pending.">>};
+                                false ->
+                                    lyn_query:update(
+                                        lyn_query:where(lyn_db:table(<<"time_off">>), <<"id">>, Id),
+                                        #{<<"status">> => Decision, <<"reviewed_by">> => maps:get(<<"name">>, Actor)}
+                                    ),
+                                    Verb = string:titlecase(Decision),
+                                    SD = bootstrap:to_bin(maps:get(<<"start_date">>, Off, <<>>)),
+                                    ED = bootstrap:to_bin(maps:get(<<"end_date">>, Off, <<>>)),
+                                    bootstrap:audit(
+                                        maps:get(<<"name">>, Actor),
+                                        <<"review_time_off">>,
+                                        <<Verb/binary, " time-off #", (integer_to_binary(Id))/binary, " (", SD/binary, " to ", ED/binary, ")">>
+                                    ),
+                                    #{<<"ok">> => true}
+                            end
+                    end
+            end
+    end.
+
+%% ============================================================================
+%% Staff & Departments Directory
+%% ============================================================================
+
+-rpc.
+list_staff_directory() ->
+    _ = require_persona(),
+    Monday = bootstrap:monday_of(),
+    Sunday = bootstrap:add_days(Monday, 6),
+    Departments = [
+        normalize_dept(D)
+        || D <- lyn_query:get(lyn_query:order_by(lyn_db:table(<<"departments">>), <<"id">>, <<"ASC">>))
+    ],
+    DeptById = maps:from_list([{maps:get(<<"id">>, D), D} || D <- Departments]),
+    DefaultDept = #{<<"code">> => <<"GEN">>, <<"name">> => <<"General">>, <<"color">> => <<"#64748b">>},
+
+    ShQ0 = lyn_db:table(<<"shifts">>),
+    ShQ1 = lyn_query:where(ShQ0, <<"work_date">>, <<">=">>, Monday),
+    ShQ2 = lyn_query:where(ShQ1, <<"work_date">>, <<"<=">>, Sunday),
+    ShQ3 = lyn_query:where_not_null(ShQ2, <<"employee_id">>),
+    Shifts = lyn_query:get(ShQ3),
+
+    HoursByEmp = lists:foldl(
+        fun(S, Acc) ->
+            EId = bootstrap:to_int(maps:get(<<"employee_id">>, S, 0)),
+            Hrs = bootstrap:paid_hours(
+                maps:get(<<"start_time">>, S, <<"00:00">>),
+                maps:get(<<"end_time">>, S, <<"00:00">>),
+                maps:get(<<"break_mins">>, S, 0)
+            ),
+            Acc#{EId => maps:get(EId, Acc, 0.0) + Hrs}
+        end,
+        #{},
+        Shifts
+    ),
+
+    EQ0 = lyn_db:table(<<"employees">>),
+    EQ1 = lyn_query:order_by(EQ0, <<"active">>, <<"DESC">>),
+    EQ2 = lyn_query:order_by(EQ1, <<"department_id">>, <<"ASC">>),
+    EQ3 = lyn_query:order_by(EQ2, <<"name">>, <<"ASC">>),
+    Employees = [
+        begin
+            E = safe_emp(Row),
+            EId = maps:get(<<"id">>, E),
+            Dept = maps:get(maps:get(<<"department_id">>, E), DeptById, DefaultDept),
+            Hrs = bootstrap:round_n(maps:get(EId, HoursByEmp, 0.0), 1),
+            Cap = max(1, maps:get(<<"max_hours_week">>, E)),
+            SkillsBin = maps:get(<<"skills">>, E),
+            SkillList = [
+                string:trim(S)
+                || S <- binary:split(SkillsBin, <<",">>, [global, trim_all]),
+                   string:trim(S) =/= <<>>
+            ],
+            E#{
+                <<"dept_code">> => maps:get(<<"code">>, Dept),
+                <<"dept_name">> => maps:get(<<"name">>, Dept),
+                <<"dept_color">> => maps:get(<<"color">>, Dept),
+                <<"week_hours">> => Hrs,
+                <<"util_pct">> => round((Hrs / Cap) * 100),
+                <<"skill_list">> => SkillList
+            }
+        end
+        || Row <- lyn_query:get(EQ3)
+    ],
+    #{
+        <<"weekLabel">> => bootstrap:week_range_label(Monday),
+        <<"departments">> => Departments,
+        <<"employees">> => Employees
+    }.
+
+-rpc.
+save_employee(Id0, Name0, Email0, DeptId0, Role0, Title0, HourlyRate0, MaxHours0, Skills0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Id = bootstrap:to_int(Id0),
+            Name = string:trim(bootstrap:to_bin(Name0)),
+            Email = string:lowercase(string:trim(bootstrap:to_bin(Email0))),
+            DeptId = bootstrap:to_int(DeptId0),
+            Role = bootstrap:to_bin(Role0),
+            Title = string:trim(bootstrap:to_bin(Title0)),
+            Rate = bootstrap:to_float(HourlyRate0),
+            MaxHours = bootstrap:to_int(MaxHours0),
+            Skills = string:trim(bootstrap:to_bin(Skills0)),
+            case lyn_validation:validate(
+                #{
+                    <<"name">> => Name,
+                    <<"email">> => Email,
+                    <<"department_id">> => DeptId,
+                    <<"role">> => Role,
+                    <<"title">> => Title,
+                    <<"hourly_rate">> => Rate,
+                    <<"max_hours_week">> => MaxHours
+                },
+                #{
+                    <<"name">> => [required, {min, 2}, {max, 80}],
+                    <<"email">> => [required, email],
+                    <<"department_id">> => [required, integer, {min, 1}],
+                    <<"role">> => [required, {in, [<<"manager">>, <<"lead">>, <<"staff">>]}],
+                    <<"title">> => [required, {min, 2}, {max, 80}],
+                    <<"hourly_rate">> => [required, float, {min, 10}, {max, 500}],
+                    <<"max_hours_week">> => [required, integer, {min, 8}, {max, 72}]
+                }
+            ) of
+                {error, Errs} ->
+                    #{<<"ok">> => false, <<"error">> => first_validation_error(Errs)};
+                {ok, _} ->
+                    Existing = lyn_query:first(lyn_query:where(lyn_db:table(<<"employees">>), <<"email">>, Email)),
+                    Duplicate = case Existing of
+                        undefined -> false;
+                        Row -> bootstrap:to_int(maps:get(<<"id">>, Row, 0)) =/= Id
+                    end,
+                    case Duplicate of
+                        true ->
+                            #{<<"ok">> => false, <<"error">> => <<"Email ", Email/binary, " is already assigned to another employee.">>};
+                        false ->
+                            Data = #{
+                                <<"name">> => Name,
+                                <<"email">> => Email,
+                                <<"department_id">> => DeptId,
+                                <<"role">> => Role,
+                                <<"title">> => Title,
+                                <<"hourly_rate">> => Rate,
+                                <<"max_hours_week">> => MaxHours,
+                                <<"skills">> => Skills
+                            },
+                            case Id > 0 of
+                                true ->
+                                    lyn_query:update(lyn_query:where(lyn_db:table(<<"employees">>), <<"id">>, Id), Data),
+                                    bootstrap:audit(maps:get(<<"name">>, Actor), <<"update_employee">>, <<"Updated profile for ", Name/binary>>),
+                                    #{<<"ok">> => true, <<"id">> => Id};
+                                false ->
+                                    NewData = Data#{
+                                        <<"password_hash">> => lyn_auth:hash_password(<<"demo1234">>),
+                                        <<"active">> => 1
+                                    },
+                                    NewId = lyn_query:insert_get_id(lyn_db:table(<<"employees">>), NewData),
+                                    bootstrap:audit(maps:get(<<"name">>, Actor), <<"create_employee">>, <<"Added ", Name/binary, " (", Title/binary, ")">>),
+                                    #{<<"ok">> => true, <<"id">> => NewId}
+                            end
+                    end
+            end
+    end.
+
+-rpc.
+toggle_employee_active(Id0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Id = bootstrap:to_int(Id0),
+            case lyn_query:first(lyn_query:where(lyn_db:table(<<"employees">>), <<"id">>, Id)) of
+                undefined ->
+                    #{<<"ok">> => false, <<"error">> => <<"Employee not found.">>};
+                Emp ->
+                    Next = case bootstrap:to_int(maps:get(<<"active">>, Emp, 1)) of 1 -> 0; _ -> 1 end,
+                    lyn_query:update(lyn_query:where(lyn_db:table(<<"employees">>), <<"id">>, Id), #{<<"active">> => Next}),
+                    Verb = case Next of 1 -> <<"Reactivated ">>; 0 -> <<"Deactivated ">> end,
+                    EName = bootstrap:to_bin(maps:get(<<"name">>, Emp, <<>>)),
+                    bootstrap:audit(maps:get(<<"name">>, Actor), <<"toggle_employee">>, <<Verb/binary, EName/binary>>),
+                    #{<<"ok">> => true, <<"active">> => Next =:= 1}
+            end
+    end.
+
+%% ============================================================================
+%% Analytics, Payroll & Background Jobs
+%% ============================================================================
+
+-rpc.
+get_analytics(Week0) ->
+    _ = require_persona(),
+    Roster = list_week_roster(Week0),
+    Depts = maps:get(<<"departments">>, Roster),
+    InitStats = maps:from_list([
+        {
+            maps:get(<<"id">>, D),
+            #{
+                <<"id">> => maps:get(<<"id">>, D),
+                <<"code">> => maps:get(<<"code">>, D),
+                <<"name">> => maps:get(<<"name">>, D),
+                <<"color">> => maps:get(<<"color">>, D),
+                <<"budget">> => bootstrap:to_float(maps:get(<<"weekly_budget">>, D, 0.0)),
+                <<"cost">> => 0.0,
+                <<"hours">> => 0.0,
+                <<"overtime">> => 0.0,
+                <<"staffCount">> => 0
+            }
+        }
+        || D <- Depts
+    ]),
+
+    {StatsMap, OtListRev} = lists:foldl(
+        fun(E, {SAcc, OtAcc}) ->
+            DId = maps:get(<<"department_id">>, E),
+            WC = maps:get(<<"week_cost">>, E, 0.0),
+            WH = maps:get(<<"week_hours">>, E, 0.0),
+            WOt = maps:get(<<"overtime_hours">>, E, 0.0),
+            SAcc1 = case maps:find(DId, SAcc) of
+                {ok, DS} ->
+                    SAcc#{
+                        DId => DS#{
+                            <<"cost">> => maps:get(<<"cost">>, DS) + WC,
+                            <<"hours">> => maps:get(<<"hours">>, DS) + WH,
+                            <<"overtime">> => maps:get(<<"overtime">>, DS) + WOt,
+                            <<"staffCount">> => maps:get(<<"staffCount">>, DS) + 1
+                        }
+                    };
+                error ->
+                    SAcc
+            end,
+            OtAcc1 = case WOt > 0 of
+                true ->
+                    [
+                        #{
+                            <<"name">> => maps:get(<<"name">>, E),
+                            <<"dept_code">> => maps:get(<<"dept_code">>, E),
+                            <<"hours">> => WH,
+                            <<"cap">> => maps:get(<<"max_hours_week">>, E),
+                            <<"overtime">> => WOt,
+                            <<"cost">> => WC
+                        }
+                        | OtAcc
+                    ];
+                false ->
+                    OtAcc
+            end,
+            {SAcc1, OtAcc1}
+        end,
+        {InitStats, []},
+        maps:get(<<"employees">>, Roster)
+    ),
+
+    DeptList = [
+        begin
+            DS = maps:get(maps:get(<<"id">>, D), StatsMap),
+            Cost = bootstrap:round_n(maps:get(<<"cost">>, DS), 2),
+            Hrs = bootstrap:round_n(maps:get(<<"hours">>, DS), 1),
+            Ot = bootstrap:round_n(maps:get(<<"overtime">>, DS), 1),
+            Budget = maps:get(<<"budget">>, DS),
+            Pct = case Budget > 0 of true -> round((Cost / Budget) * 100); false -> 0 end,
+            DS#{<<"cost">> => Cost, <<"hours">> => Hrs, <<"overtime">> => Ot, <<"pct">> => Pct}
+        end
+        || D <- Depts
+    ],
+
+    AQ0 = lyn_db:table(<<"audit_logs">>),
+    AQ1 = lyn_query:order_by(AQ0, <<"created_at">>, <<"DESC">>),
+    AQ2 = lyn_query:order_by(AQ1, <<"id">>, <<"DESC">>),
+    AQ3 = lyn_query:limit(AQ2, 15),
+    Audit = [
+        #{
+            <<"id">> => bootstrap:to_int(maps:get(<<"id">>, A, 0)),
+            <<"actor">> => bootstrap:to_bin(maps:get(<<"actor_name">>, A, <<>>)),
+            <<"action">> => bootstrap:to_bin(maps:get(<<"action">>, A, <<>>)),
+            <<"summary">> => bootstrap:to_bin(maps:get(<<"summary">>, A, <<>>)),
+            <<"time">> => bootstrap:format_timestamp(bootstrap:to_int(maps:get(<<"created_at">>, A, 0)))
+        }
+        || A <- lyn_query:get(AQ3)
+    ],
+
+    #{
+        <<"week">> => maps:get(<<"week">>, Roster),
+        <<"prevWeek">> => maps:get(<<"prevWeek">>, Roster),
+        <<"nextWeek">> => maps:get(<<"nextWeek">>, Roster),
+        <<"weekLabel">> => maps:get(<<"weekLabel">>, Roster),
+        <<"summary">> => maps:get(<<"summary">>, Roster),
+        <<"departments">> => DeptList,
+        <<"overtimeList">> => lists:reverse(OtListRev),
+        <<"audit">> => Audit,
+        <<"jobs">> => my_recent_jobs(8)
+    }.
+
+-rpc.
+dispatch_auto_schedule(Week0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Monday = bootstrap:monday_of(bootstrap:to_bin(Week0)),
+            ActorId = maps:get(<<"id">>, Actor),
+            JobId = lyn_queue:enqueue(<<"auto_schedule_week">>, #{
+                <<"week">> => Monday,
+                <<"actor">> => maps:get(<<"name">>, Actor),
+                <<"owner_id">> => ActorId
+            }),
+            bootstrap:record_job_meta(JobId, ActorId, #{}),
+            #{<<"ok">> => true, <<"jobId">> => JobId, <<"week">> => Monday}
+    end.
+
+-rpc.
+dispatch_payroll_export(Week0) ->
+    case require_manager() of
+        {error, Msg} ->
+            #{<<"ok">> => false, <<"error">> => Msg};
+        {ok, Actor} ->
+            Monday = bootstrap:monday_of(bootstrap:to_bin(Week0)),
+            ActorId = maps:get(<<"id">>, Actor),
+            JobId = lyn_queue:enqueue(<<"export_payroll_csv">>, #{
+                <<"week">> => Monday,
+                <<"actor">> => maps:get(<<"name">>, Actor),
+                <<"owner_id">> => ActorId
+            }),
+            bootstrap:record_job_meta(JobId, ActorId, #{}),
+            #{<<"ok">> => true, <<"jobId">> => JobId, <<"week">> => Monday}
+    end.
+
+-rpc.
+process_queued_jobs(Max0) ->
+    _ = require_persona(),
+    Max = max(1, min(20, bootstrap:to_int(Max0))),
+    Processed = process_loop(0, Max),
+    #{<<"ok">> => true, <<"processed">> => Processed, <<"recent">> => my_recent_jobs(8)}.
+
+process_loop(Count, Max) when Count >= Max ->
+    Count;
+process_loop(Count, Max) ->
+    case lyn_queue:run_next(<<"default">>) of
+        empty -> Count;
+        _ -> process_loop(Count + 1, Max)
+    end.
+
+-rpc.
+my_recent_jobs(Limit0) ->
+    Limit = max(1, min(50, bootstrap:to_int(Limit0))),
+    case current_persona() of
+        undefined ->
+            [];
+        User ->
+            MyId = maps:get(<<"id">>, User),
+            All = lyn_queue:list(Limit * 5),
+            Mine = lists:filtermap(
+                fun(Row) ->
+                    JobId = bootstrap:to_int(maps:get(<<"id">>, Row, 0)),
+                    case is_job_owned_by(Row, JobId, MyId) of
+                        false -> false;
+                        true -> {true, format_job_snap(Row, JobId)}
+                    end
+                end,
+                All
+            ),
+            lists:sublist(Mine, Limit)
+    end.
+
+-rpc.
+owns_job(JobId0) ->
+    JobId = bootstrap:to_int(JobId0),
+    case current_persona() of
+        undefined ->
+            false;
+        User ->
+            MyId = maps:get(<<"id">>, User),
+            case lyn_queue:status(JobId) of
+                undefined -> false;
+                Row -> is_job_owned_by(Row, JobId, MyId)
+            end
+    end.
+
+-rpc.
+job_progress(JobId0) ->
+    JobId = bootstrap:to_int(JobId0),
+    %% The same answer for a job that doesn't exist and for somebody else's
+    case owns_job(JobId) andalso lyn_queue:status(JobId) of
+        NotMine when NotMine =:= false; NotMine =:= undefined ->
+            #{
+                <<"jobId">> => JobId,
+                <<"name">> => <<"unknown">>,
+                <<"status">> => <<"pending">>,
+                <<"progress">> => 0,
+                <<"message">> => <<"Queued...">>,
+                <<"error">> => undefined,
+                <<"result">> => #{}
+            };
+        Row ->
+            format_job_snap(Row, JobId)
+    end.
+
+%% ============================================================================
+%% Internal Helpers
+%% ============================================================================
+
+%% For functions that only read: the employee, or a 401 that the page shows
+require_persona() ->
+    case current_persona() of
+        undefined -> lyn_rpc_error:unauthorized(<<"Please sign in first.">>);
+        User -> User
+    end.
+
+require_manager() ->
+    case current_persona() of
+        undefined ->
+            {error, <<"Please sign in first.">>};
+        User ->
+            Role = bootstrap:to_bin(maps:get(<<"role">>, User, <<>>)),
+            case lists:member(Role, [<<"manager">>, <<"lead">>]) of
+                true -> {ok, User};
+                false -> {error, <<"Manager or Lead role required for this action.">>}
+            end
+    end.
+
+safe_emp(Row) ->
+    R1 = maps:remove(<<"password_hash">>, Row),
+    R1#{
+        <<"id">> => bootstrap:to_int(maps:get(<<"id">>, R1, 0)),
+        <<"department_id">> => bootstrap:to_int(maps:get(<<"department_id">>, R1, 1)),
+        <<"hourly_rate">> => bootstrap:to_float(maps:get(<<"hourly_rate">>, R1, 28.0)),
+        <<"max_hours_week">> => bootstrap:to_int(maps:get(<<"max_hours_week">>, R1, 40)),
+        <<"skills">> => bootstrap:to_bin(maps:get(<<"skills">>, R1, <<>>)),
+        <<"active">> => bootstrap:to_int(maps:get(<<"active">>, R1, 1)) =:= 1
+    }.
+
+normalize_dept(Row) ->
+    #{
+        <<"id">> => bootstrap:to_int(maps:get(<<"id">>, Row, 0)),
+        <<"code">> => bootstrap:to_bin(maps:get(<<"code">>, Row, <<>>)),
+        <<"name">> => bootstrap:to_bin(maps:get(<<"name">>, Row, <<>>)),
+        <<"color">> => bootstrap:to_bin(maps:get(<<"color">>, Row, <<"#3b82f6">>)),
+        <<"min_daily_staff">> => bootstrap:to_int(maps:get(<<"min_daily_staff">>, Row, 2)),
+        <<"weekly_budget">> => bootstrap:to_float(maps:get(<<"weekly_budget">>, Row, 4500.0))
+    }.
+
+is_job_owned_by(Row, JobId, MyId) ->
+    case bootstrap:get_job_meta(JobId) of
+        #{<<"owner_id">> := OwnerId} ->
+            OwnerId =:= MyId;
+        undefined ->
+            case lyn_json:decode_safe(maps:get(<<"payload">>, Row, <<"{}">>)) of
+                {ok, #{<<"owner_id">> := OwnerId}} -> bootstrap:to_int(OwnerId) =:= MyId;
+                _ -> false
+            end
+    end.
+
+format_job_snap(Row, JobId) ->
+    Meta = bootstrap:get_job_meta(JobId),
+    Result = case Meta of
+        #{<<"result">> := R} when is_map(R) -> R;
+        _ -> #{}
+    end,
+    Msg0 = bootstrap:to_bin(maps:get(<<"progress_msg">>, Row, <<>>)),
+    Status = bootstrap:to_bin(maps:get(<<"status">>, Row, <<"pending">>)),
+    Msg = case Msg0 of
+        <<>> ->
+            case Status of
+                <<"completed">> -> <<"Completed">>;
+                <<"failed">> -> <<"Failed">>;
+                _ -> <<"Queued...">>
+            end;
+        _ ->
+            Msg0
+    end,
+    #{
+        <<"jobId">> => JobId,
+        <<"name">> => bootstrap:to_bin(maps:get(<<"job">>, Row, <<"job">>)),
+        <<"status">> => Status,
+        <<"progress">> => bootstrap:to_int(maps:get(<<"progress">>, Row, 0)),
+        <<"message">> => Msg,
+        <<"error">> => maps:get(<<"last_error">>, Row, undefined),
+        <<"result">> => Result
+    }.
+
+first_validation_error(ErrsMap) when is_map(ErrsMap) ->
+    case maps:values(ErrsMap) of
+        [[Msg | _] | _] -> bootstrap:to_bin(Msg);
+        _ -> <<"Validation failed.">>
+    end;
+first_validation_error(_) ->
+    <<"Validation failed.">>.

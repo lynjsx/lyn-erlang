@@ -1,0 +1,28 @@
+-module(site_product).
+-page("/products/:sku").
+
+product(Props) ->
+    Sku = maps:get(<<"sku">>, Props, <<>>),
+    case Sku of
+        <<"tea">> -> lyn_page:redirect(<<"/products/green-tea">>);
+        _ -> ok
+    end,
+    Product = maps:get(Sku, site_catalog:catalog(), #{<<"name">> => <<"Not found">>, <<"about">> => <<"Unknown product.">>, <<"price">> => 0}),
+    lyn_page:title(maps:get(<<"name">>, Product)),
+    Qty = state(1),
+    Cart = context(<<"cart">>, #{}),
+    PriceLabel = site_catalog:money(maps:get(<<"price">>, Product)),
+    InCart = maps:get(Sku, Cart, 0),
+    <article>
+        <h1>{maps:get(<<"name">>, Product)}</h1>
+        <p>{maps:get(<<"about">>, Product)}</p>
+        <p>
+            <button onClick={fun() -> Qty := max(1, Qty - 1) end}>-</button>
+            {Qty}
+            <button onClick={fun() -> Qty := Qty + 1 end}>+</button>
+            {" "}{PriceLabel} each
+            {" "}<button class="add" onClick={fun() -> Cart := maps:put(Sku, maps:get(Sku, Cart, 0) + Qty, Cart) end}>Add to cart</button>
+        </p>
+        <p class="in-cart">{case InCart > 0 of true -> <<(integer_to_binary(InCart))/binary, " in your cart">>; false -> <<>> end}</p>
+        <p><a href="/products">Back to products</a></p>
+    </article>.

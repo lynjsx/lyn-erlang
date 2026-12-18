@@ -1,0 +1,29 @@
+-module(coop_pending).
+-page("/pending").
+
+pending() ->
+    case coop_auth:current_member() of
+        undefined ->
+            lyn_page:redirect(<<"/login">>),
+            <<>>;
+        #{<<"status">> := <<"active">>} ->
+            lyn_page:redirect(<<"/">>),
+            <<>>;
+        M ->
+            lyn_page:title(<<"Application Pending — BayaniCoop"/utf8>>),
+            <div class="auth-page">
+                <div class="auth-card">
+                    <h2>Membership Application Pending Approval</h2>
+                    <p class="muted">
+                        Welcome, <strong>{maps:get(<<"name">>, M)}</strong> ({maps:get(<<"memberCode">>, M)}). Your membership application with an initial Share Capital pledge of <strong>₱{coop_format:fmt(maps:get(<<"pledgedShareCapital">>, M, 0))}</strong> is currently queued for review by Cooperative Staff or the Board of Directors.
+                    </p>
+                    <div class="alert alert-info" style="margin:16px 0;">
+                        Tip: You can sign out and log in as <strong>Marco Reyes</strong> (Staff) or <strong>Elena Santos</strong> (Board Chair) to approve this application in the Approvals Queue!
+                    </div>
+                    <div class="row-actions">
+                        <a class="btn btn-primary" href="/pending">Refresh Status</a>
+                        <SignOutButton />
+                    </div>
+                </div>
+            </div>
+    end.

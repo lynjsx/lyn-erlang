@@ -1,0 +1,15 @@
+-module(forum_not_found).
+
+-not_found.
+not_found(_ReqParams) ->
+    forum_layout:layout(#{<<"children">> => not_found_body()}).
+
+-component.
+not_found_body() ->
+    lyn_page:title(forum_format:page_title(<<"Not found">>)),
+    <div class="content-narrow center not-found">
+        <div class="big-404">404</div>
+        <h1>This page wandered off</h1>
+        <p class="muted">The thread may have been deleted or moved, or the link has a typo.</p>
+        <p><a class="btn btn-primary" href="/">Back to the forum</a> <a class="btn" href="/search">Search</a></p>
+    </div>.

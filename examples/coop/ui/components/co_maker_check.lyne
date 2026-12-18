@@ -1,0 +1,25 @@
+-module(coop_co_maker_check).
+
+-rpc.
+check_co_maker(Amount) when is_integer(Amount), Amount >= 5000 -> <<"This loan needs a co-maker">>;
+check_co_maker(Amount) when is_integer(Amount) -> <<"No co-maker needed">>.
+
+%% Asks the server with `check_co_maker/1` and shows the answer: the `case` follows the state in the browser.
+-component.
+co_maker_check(_Props) ->
+    Amount = state(1000),
+    Answer = state(<<>>),
+    case Answer of
+        <<>> ->
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>Co-maker check:</strong> {Amount} to borrow
+                {<<" ">>}<button type="button" class="btn btn-sm" disabled={Amount =< 1000} onClick={fun() -> Amount := Amount - 1000 end}>Less</button>
+                {<<" ">>}<button type="button" class="btn btn-sm" onClick={fun() -> Amount := Amount + 1000 end}>More</button>
+                {<<" ">>}<button type="button" class="btn btn-sm btn-primary" onClick={fun() -> Answer := check_co_maker(Amount) end}>Ask the co-op</button>
+            </div>;
+        _ ->
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{Answer}</strong>
+                {<<" ">>}<button type="button" class="btn btn-sm" onClick={fun() -> Answer := <<>> end}>Change</button>
+            </div>
+    end.

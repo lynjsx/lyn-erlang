@@ -1,0 +1,462 @@
+-module(forum_thread).
+
+-component.
+thread_list(Props) ->
+    Threads = maps:get(<<"threads">>, Props, []),
+    Empty = maps:get(<<"empty">>, Props, <<"No threads here yet.">>),
+    ShowCat = maps:get(<<"showCategory">>, Props, true),
+    case Threads of
+        [] ->
+            forum_ui:empty_state(#{<<"title">> => Empty});
+        _ ->
+            <ol class="thread-list">
+                {[
+                    begin
+                        Unread = maps:get(<<"unread">>, T, undefined),
+                        HasUnread = is_integer(Unread) andalso Unread > 0,
+                        IsNew = Unread =:= undefined,
+                        Pinned = maps:get(<<"pinned">>, T, false),
+                        Solved = maps:get(<<"solved">>, T, false),
+                        Replies = maps:get(<<"replies">>, T, 0),
+                        Score = maps:get(<<"score">>, T, 0),
+                        Tid = integer_to_binary(maps:get(<<"id">>, T)),
+                        Href = case HasUnread of
+                            true -> <<"/t/", Tid/binary, "#unread">>;
+                            false -> <<"/t/", Tid/binary>>
+                        end,
+                        RowCls = classes([
+                            <<"thread-row">>,
+                            {<<"has-unread">>, HasUnread},
+                            {<<"is-new">>, IsNew},
+                            {<<"is-pinned">>, Pinned}
+                        ]),
+                        RepCls = classes([
+                            <<"thread-replies">>,
+                            {<<"solved">>, Solved},
+                            {<<"none">>, (not Solved) andalso Replies =:= 0}
+                        ]),
+                        <li class={RowCls}>
+                            <div class="thread-votes" title="Score of the opening post">
+                                <span class={case Score > 0 of true -> <<"score pos">>; false -> <<"score">> end}>{Score}</span>
+                                <span class="thread-votes-label">votes</span>
+                            </div>
+                            <div class={RepCls} title={case Solved of true -> <<"Solved">>; false -> <<"Replies">> end}>
+                                <span>{case Solved of true -> <<"✓ ">>; false -> <<>> end}{Replies}</span>
+                                <span class="thread-votes-label">{case Replies =:= 1 of true -> <<"reply">>; false -> <<"replies">> end}</span>
+                            </div>
+                            <div class="thread-main">
+                                <div class="thread-title-line">
+                                    {case Pinned of true -> <span class="pin" title="Pinned">📌</span>; false -> undefined end}
+                                    {case maps:get(<<"locked">>, T, false) of true -> <span class="lock" title="Locked">🔒</span>; false -> undefined end}
+                                    {case maps:get(<<"hasPoll">>, T, false) of true -> <span class="poll-mark" title="Has a poll">📊</span>; false -> undefined end}
+                                    <a class="thread-title" href={Href}>{maps:get(<<"title">>, T)}</a>
+                                    {case HasUnread of
+                                        true -> <a class="unread-pill" href={<<"/t/", Tid/binary, "#unread">>} title="New posts since your last visit">{Unread} new</a>;
+                                        false -> undefined
+                                    end}
+                                </div>
+                                <p class="thread-excerpt">{maps:get(<<"excerpt">>, T)}</p>
+                                <div class="thread-meta">
+                                    {case ShowCat of true -> forum_ui:category_chip(#{<<"category">> => maps:get(<<"category">>, T)}); false -> undefined end}
+                                    {[forum_ui:tag_chip(#{<<"name">> => Tag}) || Tag <- maps:get(<<"tags">>, T, [])]}
+                                    <span class="thread-by">
+                                        {forum_ui:user_link(#{<<"user">> => maps:get(<<"author">>, T), <<"size">> => <<"xs">>})} {forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, T)})}
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="thread-side">
+                                <div class="participants" aria-label="Participants">
+                                    {[
+                                        forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, P), <<"hue">> => maps:get(<<"hue">>, P), <<"size">> => <<"xs">>, <<"username">> => maps:get(<<"username">>, P)})
+                                        || P <- maps:get(<<"participants">>, T, [])
+                                    ]}
+                                </div>
+                                <div class="thread-activity">
+                                    <span title="Views">{forum_format:short_num(maps:get(<<"views">>, T))} views</span>
+                                    <span>last {forum_ui:when_time(#{<<"ts">> => maps:get(<<"lastPostAt">>, T)})}</span>
+                                </div>
+                            </div>
+                        </li>
+                    end
+                    || T <- Threads
+                ]}
+            </ol>
+    end.
+
+-component.
+feed_tabs(Props) ->
+    Base = maps:get(<<"base">>, Props, <<"/">>),
+    Sort = maps:get(<<"sort">>, Props, <<"hot">>),
+    Filter = maps:get(<<"filter">>, Props, <<>>),
+    SignedIn = maps:get(<<"signedIn">>, Props, false),
+    Sep = case binary:match(Base, <<"?">>) =/= nomatch of true -> <<"&">>; false -> <<"?">> end,
+    Tabs = [{<<"hot">>, <<"Hot">>}, {<<"active">>, <<"Active">>}, {<<"new">>, <<"New">>}, {<<"top">>, <<"Top">>}],
+    Filters0 = [{<<>>, <<"All">>}, {<<"unanswered">>, <<"Unanswered">>}, {<<"unsolved">>, <<"Unsolved">>}, {<<"solved">>, <<"Solved">>}],
+    Filters = case SignedIn of
+        true -> Filters0 ++ [{<<"following">>, <<"Following">>}, {<<"unread">>, <<"Unread">>}];
+        false -> Filters0
+    end,
+    <div class="feed-tabs">
+        <nav class="tabs" aria-label="Sort">
+            {[
+                <a class={case Sort =:= Key of true -> <<"tab on">>; false -> <<"tab">> end}
+                   aria-current={case Sort =:= Key of true -> <<"true">>; false -> undefined end}
+                   href={<<Base/binary, Sep/binary, "sort=", Key/binary, (case Filter of <<>> -> <<>>; F -> <<"&filter=", F/binary>> end)/binary>>}>
+                    {Label}
+                </a>
+                || {Key, Label} <- Tabs
+            ]}
+        </nav>
+        <nav class="filters" aria-label="Filter">
+            {[
+                <a class={case Filter =:= Key of true -> <<"chip on">>; false -> <<"chip">> end}
+                   href={<<Base/binary, Sep/binary, "sort=", Sort/binary, (case Key of <<>> -> <<>>; K -> <<"&filter=", K/binary>> end)/binary>>}>
+                    {Label}
+                </a>
+                || {Key, Label} <- Filters
+            ]}
+        </nav>
+    </div>.
+
+-component.
+poll_widget(Props) ->
+    Initial = maps:get(<<"initial">>, Props),
+    SignedIn = maps:get(<<"signedIn">>, Props, false),
+    CanClose = maps:get(<<"canClose">>, Props, false),
+    InitVotes = maps:get(<<"myVotes">>, Initial, []),
+    InitClosed = maps:get(<<"closed">>, Initial, false),
+    Sep = forum_format:sep(),
+    Poll = state(Initial),
+    Choice = state(InitVotes),
+    ShowResults = state(length(InitVotes) > 0 orelse InitClosed),
+    Busy = state(false),
+    Error = state(<<>>),
+    Options = maps:get(<<"options">>, Poll, []),
+    Total = lists:sum([maps:get(<<"votes">>, O, 0) || O <- Options]),
+    Leader = lists:max([0 | [maps:get(<<"votes">>, O, 0) || O <- Options]]),
+    MyVotes = maps:get(<<"myVotes">>, Poll, []),
+    IsMult = maps:get(<<"multiple">>, Poll, false),
+    IsClosed = maps:get(<<"closed">>, Poll, false),
+    Voters = maps:get(<<"voters">>, Poll, 0),
+    <section class="poll" aria-labelledby="poll-q">
+        <div class="poll-head">
+            <h2 id="poll-q" class="poll-q">📊 {maps:get(<<"question">>, Poll, <<>>)}</h2>
+            <span class="muted">
+                {Voters} {case Voters =:= 1 of true -> <<"voter">>; false -> <<"voters">> end}
+                {case IsMult of true -> <<Sep/binary, "several choices allowed">>; false -> <<>> end}
+                {case IsClosed of true -> <<Sep/binary, "closed">>; false -> <<>> end}
+            </span>
+        </div>
+        {case ShowResults of
+            true ->
+                <ul class="poll-results">
+                    {[
+                        <li key={maps:get(<<"id">>, O)}
+                            class={classes([
+                                {<<"leader">>, maps:get(<<"votes">>, O, 0) =:= Leader andalso Leader > 0},
+                                {<<"mine">>, lists:member(maps:get(<<"id">>, O), MyVotes)}
+                            ])}>
+                            <div class="poll-bar" style={<<"--w: ", (integer_to_binary(case Total > 0 of true -> round(maps:get(<<"votes">>, O, 0) * 100 / Total); false -> 0 end))/binary, "%">>}></div>
+                            <span class="poll-label">{case lists:member(maps:get(<<"id">>, O), MyVotes) of true -> <<"✓ ">>; false -> <<>> end}{maps:get(<<"label">>, O)}</span>
+                            <span class="poll-pct">{case Total > 0 of true -> round(maps:get(<<"votes">>, O, 0) * 100 / Total); false -> 0 end}%{Sep}{maps:get(<<"votes">>, O, 0)}</span>
+                        </li>
+                        || O <- Options
+                    ]}
+                </ul>;
+            false ->
+                <div class="poll-options" role={case IsMult of true -> <<"group">>; false -> <<"radiogroup">> end}>
+                    {[
+                        <label key={maps:get(<<"id">>, O)} class={case lists:member(maps:get(<<"id">>, O), Choice) of true -> <<"poll-option on">>; false -> <<"poll-option">> end}>
+                            <input type={case IsMult of true -> <<"checkbox">>; false -> <<"radio">> end}
+                                name="poll-choice"
+                                checked={lists:member(maps:get(<<"id">>, O), Choice)}
+                                disabled={not SignedIn}
+                                onChange={fun() ->
+                                    Oid = maps:get(<<"id">>, O),
+                                    case IsMult of
+                                        true ->
+                                            case lists:member(Oid, Choice) of
+                                                true -> Choice := lists:filter(fun(C) -> C =/= Oid end, Choice);
+                                                false -> Choice := Choice ++ [Oid]
+                                            end;
+                                        false ->
+                                            Choice := [Oid]
+                                    end
+                                end} />
+                            {maps:get(<<"label">>, O)}
+                        </label>
+                        || O <- Options
+                    ]}
+                </div>
+        end}
+        {case Error =/= <<>> of true -> <div class="flash flash-danger">{Error}</div>; false -> undefined end}
+        <div class="poll-actions">
+            {case (not ShowResults) andalso SignedIn of
+                true ->
+                    <button type="button" class="btn btn-primary btn-sm" disabled={Busy orelse length(Choice) =:= 0} onClick={fun() ->
+                        Busy := true,
+                        Error := <<>>,
+                        R = forum_actions:vote_poll(maps:get(<<"id">>, Poll), Choice),
+                        case maps:get(<<"ok">>, R, false) of
+                            true ->
+                                Poll := maps:get(<<"poll">>, R),
+                                ShowResults := true;
+                            false ->
+                                Error := maps:get(<<"error">>, R, <<"Could not vote.">>)
+                        end,
+                        Busy := false
+                    end}>Vote</button>;
+                false -> undefined
+            end}
+            {case (not SignedIn) andalso (not ShowResults) of
+                true -> <a class="btn btn-sm" href="/login">Sign in to vote</a>;
+                false -> undefined
+            end}
+            {case (not ShowResults) orelse (not IsClosed) of
+                true ->
+                    <button type="button" class="link-btn" onClick={fun() -> ShowResults := not ShowResults end}>
+                        {case ShowResults of true -> <<"Change my vote">>; false -> <<"Show results">> end}
+                    </button>;
+                false -> undefined
+            end}
+            {case CanClose of
+                true ->
+                    <button type="button" class="link-btn" onClick={fun() ->
+                        R = forum_actions:close_poll(maps:get(<<"id">>, Poll), not IsClosed),
+                        case maps:get(<<"ok">>, R, false) of
+                            true ->
+                                Poll := maps:get(<<"poll">>, R),
+                                ShowResults := true;
+                            false ->
+                                Error := maps:get(<<"error">>, R, <<"Error">>)
+                        end
+                    end}>{case IsClosed of true -> <<"Reopen poll">>; false -> <<"Close poll">> end}</button>;
+                false -> undefined
+            end}
+        </div>
+    </section>.
+
+-component.
+thread_tools(Props) ->
+    SignedIn = maps:get(<<"signedIn">>, Props, false),
+    case SignedIn of
+        false -> <></>;
+        true -> thread_tools_active(Props)
+    end.
+
+-component.
+thread_tools_active(Props) ->
+    ThreadId = maps:get(<<"threadId">>, Props),
+    Title = maps:get(<<"title">>, Props, <<>>),
+    Tags = maps:get(<<"tags">>, Props, []),
+    Subscription = maps:get(<<"subscription">>, Props, <<"normal">>),
+    Staff = maps:get(<<"staff">>, Props, false),
+    IsAuthor = maps:get(<<"isAuthor">>, Props, false),
+    Pinned = maps:get(<<"pinned">>, Props, false),
+    Locked = maps:get(<<"locked">>, Props, false),
+    CategoryId = maps:get(<<"categoryId">>, Props, 0),
+    Categories = maps:get(<<"categories">>, Props, []),
+    CanDelete = maps:get(<<"canDelete">>, Props, false),
+    CanEdit = Staff orelse (IsAuthor andalso (not Locked)),
+    Level = state(Subscription),
+    Panel = state(<<>>),
+    NewTitle = state(Title),
+    NewTags = state(iolist_to_binary(lists:join(<<", ">>, Tags))),
+    MoveTo = state(CategoryId),
+    Error = state(<<>>),
+    Busy = state(false),
+    <div class="thread-tools">
+        <label class="notify-level">
+            <span class="sr-only">Notifications for this thread</span>
+            <select class="input input-sm" value={Level} onChange={fun(E) ->
+                Prev = Level,
+                Next = E.target.value,
+                Level := Next,
+                R = forum_actions:set_thread_notify(ThreadId, Next),
+                case maps:get(<<"ok">>, R, false) of
+                    true -> Level := maps:get(<<"level">>, R, Next);
+                    false ->
+                        Level := Prev,
+                        Error := maps:get(<<"error">>, R, <<"Could not update notification level.">>)
+                end
+            end}>
+                <option value="watching">🔔 Watching: every post</option>
+                <option value="tracking">👁 Tracking: unread count</option>
+                <option value="normal">Normal: mentions and replies</option>
+                <option value="muted">🔕 Muted: nothing</option>
+            </select>
+        </label>
+        {case CanEdit of
+            true -> <button type="button" class="btn btn-sm" onClick={fun() -> Panel := case Panel =:= <<"edit">> of true -> <<>>; false -> <<"edit">> end end}>Edit title & tags</button>;
+            false -> undefined
+        end}
+        {case Staff of
+            true ->
+                <>
+                    <button type="button" class="btn btn-sm" disabled={Busy} onClick={fun() ->
+                        Busy := true,
+                        R = forum_actions:moderate_thread(ThreadId, #{<<"pinned">> => not Pinned}),
+                        case maps:get(<<"ok">>, R, false) of
+                            true -> navigate(maps:get(<<"url">>, R, <<"/">>));
+                            false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false
+                        end
+                    end}>{case Pinned of true -> <<"Unpin">>; false -> <<"📌 Pin">> end}</button>
+                    <button type="button" class="btn btn-sm" disabled={Busy} onClick={fun() ->
+                        Busy := true,
+                        R = forum_actions:moderate_thread(ThreadId, #{<<"locked">> => not Locked}),
+                        case maps:get(<<"ok">>, R, false) of
+                            true -> navigate(maps:get(<<"url">>, R, <<"/">>));
+                            false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false
+                        end
+                    end}>{case Locked of true -> <<"🔓 Unlock">>; false -> <<"🔒 Lock">> end}</button>
+                    <button type="button" class="btn btn-sm" onClick={fun() -> Panel := case Panel =:= <<"move">> of true -> <<>>; false -> <<"move">> end end}>Move</button>
+                </>;
+            false -> undefined
+        end}
+        {case CanDelete of
+            true ->
+                <button type="button" class="btn btn-sm btn-danger" onClick={fun() ->
+                    Reason = case Staff of
+                        true -> window.prompt(<<"Reason for deleting the thread (sent to the author):">>, <<>>);
+                        false -> <<>>
+                    end,
+                    case Reason =/= undefined andalso window.confirm(<<"Delete this thread?">>) of
+                        true ->
+                            R = forum_actions:delete_whole_thread(ThreadId, to_string(Reason)),
+                            case maps:get(<<"ok">>, R, false) of
+                                true -> navigate(maps:get(<<"url">>, R, <<"/">>));
+                                false -> Error := maps:get(<<"error">>, R, <<"Could not delete thread.">>)
+                            end;
+                        false -> ok
+                    end
+                end}>Delete</button>;
+            false -> undefined
+        end}
+        {case Error =/= <<>> of true -> <div class="flash flash-danger">{Error}</div>; false -> undefined end}
+        {case Panel =:= <<"edit">> of
+            true ->
+                <form class="panel tools-panel" onSubmit={fun(E) ->
+                    e_prevent(E),
+                    Busy := true,
+                    TagList = binary:split(NewTags, <<",">>, [global, trim_all]),
+                    R = forum_actions:moderate_thread(ThreadId, #{<<"title">> => NewTitle, <<"tags">> => TagList}),
+                    case maps:get(<<"ok">>, R, false) of
+                        true ->
+                            Panel := <<>>,
+                            navigate(maps:get(<<"url">>, R, <<"/">>));
+                        false ->
+                            Error := maps:get(<<"error">>, R, <<"Could not save changes.">>)
+                    end,
+                    Busy := false
+                end}>
+                    <label>Title <input class="input" value={NewTitle} onInput={fun(E) -> NewTitle := E.target.value end} /></label>
+                    <label>Tags, comma separated <input class="input" value={NewTags} onInput={fun(E) -> NewTags := E.target.value end} /></label>
+                    <div class="edit-row">
+                        <button type="button" class="btn btn-ghost btn-sm" onClick={fun() -> Panel := <<>> end}>Cancel</button>
+                        <button type="submit" class="btn btn-primary btn-sm" disabled={Busy}>Save</button>
+                    </div>
+                </form>;
+            false -> undefined
+        end}
+        {case Panel =:= <<"move">> of
+            true ->
+                <div class="panel tools-panel">
+                    <label>Move to
+                        <select class="input" value={integer_to_binary(MoveTo)} onChange={fun(E) -> MoveTo := binary_to_integer(E.target.value) end}>
+                            {[
+                                <option key={maps:get(<<"id">>, C)} value={integer_to_binary(maps:get(<<"id">>, C))}>{maps:get(<<"label">>, C)}</option>
+                                || C <- Categories
+                            ]}
+                        </select>
+                    </label>
+                    <div class="edit-row">
+                        <button type="button" class="btn btn-ghost btn-sm" onClick={fun() -> Panel := <<>> end}>Cancel</button>
+                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy orelse MoveTo =:= CategoryId} onClick={fun() ->
+                            Busy := true,
+                            R = forum_actions:moderate_thread(ThreadId, #{<<"categoryId">> => MoveTo}),
+                            case maps:get(<<"ok">>, R, false) of
+                                true -> navigate(maps:get(<<"url">>, R, <<"/">>));
+                                false -> Error := maps:get(<<"error">>, R, <<"Could not move thread.">>), Busy := false
+                            end
+                        end}>Move thread</button>
+                    </div>
+                </div>;
+            false -> undefined
+        end}
+    </div>.
+
+-component.
+live_banner(Props) ->
+    ThreadId = maps:get(<<"threadId">>, Props),
+    LastNumber = maps:get(<<"lastNumber">>, Props, 1),
+    LastPage = maps:get(<<"lastPage">>, Props, 1),
+    Live = state(false),
+    Timer = state(0),
+    Seen = state(LastNumber),
+    Fresh = state(0),
+    Authors = state([]),
+    Error = state(<<>>),
+    AuthorsText = iolist_to_binary(lists:join(<<", ">>, lists:sublist(Authors, 3))),
+    MoreText = case length(Authors) > 3 of true -> <<" and others">>; false -> <<>> end,
+    ReplyWord = case Fresh =:= 1 of true -> <<"1 new reply">>; false -> <<(integer_to_binary(Fresh))/binary, " new replies">> end,
+    TargetPage = max(LastPage, ((Seen + 1) + 14) div 15),
+    <div class={case Fresh > 0 of true -> <<"live-banner has-new">>; false -> <<"live-banner">> end} aria-live="polite">
+        <button id="live-poll-btn" type="button" hidden onClick={fun() ->
+            R = forum_actions:pulse(ThreadId, Seen),
+            case maps:get(<<"ok">>, R, false) of
+                true ->
+                    Fresh := maps:get(<<"count">>, R, 0),
+                    Authors := maps:get(<<"authors">>, R, []),
+                    Error := <<>>;
+                false ->
+                    PausedErr = <<"Live updates paused: ", (maps:get(<<"error">>, R, <<"error">>))/binary>>,
+                    Error := PausedErr
+            end
+        end}>Poll</button>
+        <button type="button"
+            class={case Live of true -> <<"live-toggle on">>; false -> <<"live-toggle">> end}
+            aria-pressed={case Live of true -> <<"true">>; false -> <<"false">> end}
+            onClick={fun() ->
+                Next = not Live,
+                Live := Next,
+                clearInterval(Timer),
+                case Next of
+                    true ->
+                        R = forum_actions:pulse(ThreadId, Seen),
+                        case maps:get(<<"ok">>, R, false) of
+                            true ->
+                                Fresh := maps:get(<<"count">>, R, 0),
+                                Authors := maps:get(<<"authors">>, R, []),
+                                Error := <<>>;
+                            false ->
+                                PausedErr2 = <<"Live updates paused: ", (maps:get(<<"error">>, R, <<"error">>))/binary>>,
+                                Error := PausedErr2
+                        end,
+                        Timer := setInterval(fun() ->
+                            Btn = document.getElementById(<<"live-poll-btn">>),
+                            case Btn of undefined -> ok; _ -> Btn.click() end
+                        end, 8000);
+                    false -> ok
+                end
+            end}>
+            <span class="live-dot" aria-hidden="true"></span>{case Live of true -> <<"Live">>; false -> <<"Go live">> end}
+        </button>
+        <span class="live-text">
+            {case Fresh > 0 of
+                true -> <<ReplyWord/binary, " from ", AuthorsText/binary, MoreText/binary>>;
+                false ->
+                    case Live of
+                        true -> <<"Watching for new replies every 8 seconds…">>;
+                        false -> <<"Turn on to see new replies as they are posted.">>
+                    end
+            end}
+        </span>
+        {case Fresh > 0 of
+            true ->
+                <a class="btn btn-primary btn-sm"
+                   href={<<"/t/", (integer_to_binary(ThreadId))/binary, "?page=", (integer_to_binary(TargetPage))/binary, "#p", (integer_to_binary(Seen + 1))/binary>>}
+                   onClick={fun() -> Fresh := 0 end}>Show</a>;
+            false -> undefined
+        end}
+        {case Error =/= <<>> of true -> <span class="live-error">{Error}</span>; false -> undefined end}
+    </div>.

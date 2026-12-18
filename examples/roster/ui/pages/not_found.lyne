@@ -1,0 +1,11 @@
+-module(roster_not_found).
+-not_found.
+
+not_found() ->
+    lyn_page:title(<<"Not Found — ShiftGrid">>),
+    MidDot = bootstrap:dot(),
+    <section class="empty-page">
+        <h1>404{MidDot}Page Not Found</h1>
+        <p class="muted">No roster route matches <code>{lyn_page:path()}</code>.</p>
+        <a href="/" class="btn btn-primary">Return to Weekly Roster</a>
+    </section>.

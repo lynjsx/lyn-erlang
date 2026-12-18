@@ -1,0 +1,447 @@
+-module(forum_actions).
+
+safe_rpc(Fun) ->
+    try
+        Fun()
+    catch
+        throw:{lyn_rpc_error, _Status, Msg, _Errors} ->
+            #{<<"ok">> => false, <<"error">> => Msg}
+    end.
+
+%% ============================================================================
+%% Auth Actions
+%% ============================================================================
+
+-rpc.
+sign_in(Login, Password, Next) ->
+    safe_rpc(fun() ->
+        Url = forum_store:sign_in(Login, Password, Next),
+        #{<<"ok">> => true, <<"url">> => Url}
+    end).
+
+-rpc.
+sign_up(Username, DisplayName, Email, Password) ->
+    safe_rpc(fun() ->
+        Url = forum_store:sign_up(Username, DisplayName, Email, Password),
+        #{<<"ok">> => true, <<"url">> => Url}
+    end).
+
+-rpc.
+sign_out() ->
+    safe_rpc(fun() ->
+        Url = forum_store:sign_out(),
+        #{<<"ok">> => true, <<"url">> => Url}
+    end).
+
+-rpc.
+demo_sign_in(Username, Next) ->
+    safe_rpc(fun() ->
+        Url = forum_store:demo_sign_in(Username, Next),
+        #{<<"ok">> => true, <<"url">> => Url}
+    end).
+
+%% ============================================================================
+%% Thread & Post Actions
+%% ============================================================================
+
+-rpc.
+reply_to_thread(ThreadId0, Body, ReplyToId0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        ThreadId = forum_format:to_int(ThreadId0, 0),
+        ReplyToId = forum_format:to_int(ReplyToId0, 0),
+        Res = forum_store:create_post(User, ThreadId, Body, ReplyToId),
+        PostId = maps:get(<<"postId">>, Res),
+        Held = forum_store:screen_post(PostId),
+        Page = maps:get(<<"page">>, Res),
+        Num = maps:get(<<"number">>, Res),
+        Url = <<"/t/", (integer_to_binary(ThreadId))/binary, "?page=", (integer_to_binary(Page))/binary, "#p", (integer_to_binary(Num))/binary>>,
+        #{<<"ok">> => true, <<"url">> => Url, <<"held">> => Held, <<"postId">> => PostId, <<"number">> => Num}
+    end).
+
+-rpc.
+start_thread(CategoryId0, Title, Body, Tags, Poll) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        CategoryId = forum_format:to_int(CategoryId0, 0),
+        PollArg = case is_map(Poll) andalso forum_format:to_bool(maps:get(<<"enabled">>, Poll, false)) of
+            true -> Poll;
+            false -> undefined
+        end,
+        Res = forum_store:create_thread(User, CategoryId, Title, Body, Tags, PollArg),
+        _ = forum_store:screen_post(maps:get(<<"postId">>, Res)),
+        Tid = maps:get(<<"threadId">>, Res),
+        #{<<"ok">> => true, <<"url">> => <<"/t/", (integer_to_binary(Tid))/binary>>, <<"threadId">> => Tid}
+    end).
+
+-rpc.
+preview_markdown(Body0) ->
+    safe_rpc(fun() ->
+        _ = forum_store:require_user(),
+        Body = forum_format:to_bin(Body0),
+        case string:length(Body) > 20000 of
+            true -> forum_store:fail(<<"Too long to preview.">>, 413);
+            false -> ok
+        end,
+        Html = case string:trim(Body) of
+            <<>> -> <<"<p class=\"muted\">Nothing to preview yet.</p>">>;
+            _ -> forum_markdown:render_markdown(Body)
+        end,
+        #{<<"ok">> => true, <<"html">> => Html}
+    end).
+
+-rpc.
+save_edit(PostId0, Body, Reason) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        Res = forum_store:edit_post(User, PostId, Body, Reason),
+        Res#{<<"ok">> => true}
+    end).
+
+-rpc.
+remove_post(PostId0, Reason) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        Res = forum_store:delete_post(User, PostId, Reason),
+        #{<<"ok">> => true, <<"redirect">> => maps:get(<<"redirect">>, Res, <<>>)}
+    end).
+
+-rpc.
+undelete_post(PostId0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        ok = forum_store:restore_post(User, PostId),
+        #{<<"ok">> => true}
+    end).
+
+-rpc.
+cast_vote(PostId0, Value0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        Value = forum_format:to_int(Value0, 0),
+        Res = forum_store:vote_post(User, PostId, Value),
+        Res#{<<"ok">> => true}
+    end).
+
+-rpc.
+react(PostId0, Emoji) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        List = forum_store:toggle_reaction(User, PostId, Emoji),
+        #{<<"ok">> => true, <<"reactions">> => List}
+    end).
+
+-rpc.
+bookmark(PostId0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        Saved = forum_store:toggle_bookmark(User, PostId, <<>>),
+        #{<<"ok">> => true, <<"bookmarked">> => Saved}
+    end).
+
+-rpc.
+accept_answer(PostId0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        _ = forum_store:toggle_solution(User, PostId),
+        Loc = forum_store:post_location(PostId),
+        Url = case Loc of
+            #{<<"threadId">> := Tid, <<"page">> := Pg, <<"number">> := Num} ->
+                <<"/t/", (integer_to_binary(Tid))/binary, "?page=", (integer_to_binary(Pg))/binary, "#p", (integer_to_binary(Num))/binary>>;
+            _ -> <<"/">>
+        end,
+        #{<<"ok">> => true, <<"url">> => Url}
+    end).
+
+-rpc.
+flag(PostId0, Reason, Detail) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        Res = forum_store:flag_post(User, PostId, Reason, Detail),
+        Res#{<<"ok">> => true}
+    end).
+
+-rpc.
+set_hidden(PostId0, Hidden, Reason) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        Res = forum_store:set_post_hidden(User, PostId, Hidden, Reason),
+        #{<<"ok">> => true, <<"hidden">> => Res}
+    end).
+
+-rpc.
+revisions_of(PostId0) ->
+    safe_rpc(fun() ->
+        PostId = forum_format:to_int(PostId0, 0),
+        Viewer = forum_store:current_user(),
+        P = case lyn_db:query_one(
+            <<"SELECT p.hidden_reason, p.deleted_at, p.user_id, t.category_id FROM posts p JOIN threads t ON t.id = p.thread_id WHERE p.id = ?">>,
+            [PostId]
+        ) of
+            undefined -> forum_store:fail(<<"Post not found.">>, 404);
+            Row -> Row
+        end,
+        Own = Viewer =/= undefined andalso maps:get(<<"id">>, Viewer) =:= maps:get(<<"user_id">>, P),
+        Vis = forum_store:visible_category_ids(Viewer),
+        CanSee = lists:member(maps:get(<<"category_id">>, P), Vis) andalso (
+            (maps:get(<<"hidden_reason">>, P) =:= undefined andalso maps:get(<<"deleted_at">>, P) =:= undefined) orelse
+            Own orelse forum_store:is_staff(Viewer)
+        ),
+        case CanSee of
+            false -> forum_store:fail(<<"Post not found.">>, 404);
+            true -> #{<<"ok">> => true, <<"revisions">> => forum_store:post_revisions(PostId)}
+        end
+    end).
+
+-rpc.
+mention_suggestions(Prefix) ->
+    safe_rpc(fun() ->
+        _ = forum_store:require_user(),
+        #{<<"ok">> => true, <<"users">> => forum_store:suggest_users(Prefix, 6)}
+    end).
+
+-rpc.
+vote_poll(PollId0, OptionIds) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PollId = forum_format:to_int(PollId0, 0),
+        Poll = forum_store:cast_poll_vote(User, PollId, OptionIds),
+        #{<<"ok">> => true, <<"poll">> => Poll}
+    end).
+
+-rpc.
+close_poll(PollId0, Closed) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        PollId = forum_format:to_int(PollId0, 0),
+        Poll = forum_store:set_poll_closed(User, PollId, Closed),
+        #{<<"ok">> => true, <<"poll">> => Poll}
+    end).
+
+-rpc.
+set_thread_notify(ThreadId0, Level) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        ThreadId = forum_format:to_int(ThreadId0, 0),
+        NewLvl = forum_store:set_subscription(User, ThreadId, Level),
+        #{<<"ok">> => true, <<"level">> => NewLvl}
+    end).
+
+-rpc.
+moderate_thread(ThreadId0, Changes0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        ThreadId = forum_format:to_int(ThreadId0, 0),
+        AllowedKeys = [<<"pinned">>, <<"locked">>, <<"categoryId">>, <<"title">>, <<"tags">>],
+        Changes = case is_map(Changes0) of
+            true -> maps:with(AllowedKeys, Changes0);
+            false -> #{}
+        end,
+        _ = forum_store:update_thread(User, ThreadId, Changes),
+        #{<<"ok">> => true, <<"url">> => <<"/t/", (integer_to_binary(ThreadId))/binary>>}
+    end).
+
+-rpc.
+delete_whole_thread(ThreadId0, Reason) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        ThreadId = forum_format:to_int(ThreadId0, 0),
+        T = case forum_store:thread_row(ThreadId) of
+            undefined -> forum_store:fail(<<"Thread not found.">>, 404);
+            Row -> Row
+        end,
+        case (not forum_store:is_staff(User)) andalso (maps:get(<<"user_id">>, T) =/= maps:get(<<"id">>, User) orelse maps:get(<<"reply_count">>, T) > 0) of
+            true -> forum_store:fail(<<"Only moderators can delete a thread with replies.">>, 403);
+            false -> ok
+        end,
+        _ = forum_store:delete_thread(User, ThreadId, Reason),
+        #{<<"ok">> => true, <<"url">> => <<"/">>}
+    end).
+
+-rpc.
+pulse(ThreadId0, AfterNumber0) ->
+    safe_rpc(fun() ->
+        ThreadId = forum_format:to_int(ThreadId0, 0),
+        AfterNumber = forum_format:to_int(AfterNumber0, 0),
+        T = case forum_store:thread_row(ThreadId) of
+            undefined -> forum_store:fail(<<"Thread not found.">>, 404);
+            Row -> Row
+        end,
+        Vis = forum_store:visible_category_ids(forum_store:current_user()),
+        case maps:get(<<"deleted_at">>, T) =/= undefined orelse (not lists:member(maps:get(<<"category_id">>, T), Vis)) of
+            true -> forum_store:fail(<<"Thread not found.">>, 404);
+            false ->
+                Res = forum_store:thread_pulse(ThreadId, AfterNumber),
+                Res#{<<"ok">> => true}
+        end
+    end).
+
+-rpc.
+similar_to(Title0) ->
+    safe_rpc(fun() ->
+        Title = string:trim(forum_format:to_bin(Title0)),
+        Threads = case string:length(Title) < 8 of
+            true -> [];
+            false -> forum_store:similar_threads(Title, forum_store:visible_category_ids(forum_store:current_user()), 5)
+        end,
+        #{<<"ok">> => true, <<"threads">> => Threads}
+    end).
+
+-rpc.
+search_suggest(Q) ->
+    safe_rpc(fun() ->
+        Res = forum_store:quick_suggest(Q, forum_store:visible_category_ids(forum_store:current_user())),
+        Res#{<<"ok">> => true}
+    end).
+
+%% ============================================================================
+%% Notifications, Settings, Messages & Moderation Actions
+%% ============================================================================
+
+-rpc.
+unread_now() ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        Counts = forum_store:unread_counts(maps:get(<<"id">>, User)),
+        Counts#{<<"ok">> => true}
+    end).
+
+-rpc.
+load_notifications(Filter, Limit0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        Limit = min(100, max(1, forum_format:to_int(Limit0, 60))),
+        Items = forum_store:notification_list(maps:get(<<"id">>, User), forum_format:to_bin(Filter), Limit),
+        Counts = forum_store:unread_counts(maps:get(<<"id">>, User)),
+        #{<<"ok">> => true, <<"items">> => Items, <<"unread">> => Counts}
+    end).
+
+-rpc.
+read_notifications(Ids) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        Uid = maps:get(<<"id">>, User),
+        IdList = case is_list(Ids) of true -> Ids; false -> [] end,
+        ok = forum_store:mark_notifications_read(Uid, IdList),
+        Counts = forum_store:unread_counts(Uid),
+        #{<<"ok">> => true, <<"unread">> => Counts}
+    end).
+
+-rpc.
+save_profile(DisplayName, Bio, Location, Hue, NotifyMentions, NotifyReactions) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        Saved = forum_store:update_profile(maps:get(<<"id">>, User), DisplayName, Bio, Location, Hue, NotifyMentions, NotifyReactions),
+        #{<<"ok">> => true, <<"user">> => Saved}
+    end).
+
+-rpc.
+save_password(Current, New, Confirm) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        case forum_format:to_bin(New) =/= forum_format:to_bin(Confirm) of
+            true -> forum_store:fail(<<"The new passwords don't match.">>);
+            false -> ok
+        end,
+        ok = forum_store:change_password(maps:get(<<"id">>, User), Current, New),
+        #{<<"ok">> => true, <<"message">> => <<"Password changed.">>}
+    end).
+
+-rpc.
+send_message(ConversationId0, Body) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        Cid = forum_format:to_int(ConversationId0, 0),
+        Msg = forum_store:add_message(User, Cid, Body),
+        #{<<"ok">> => true, <<"message">> => Msg}
+    end).
+
+-rpc.
+poll_messages(ConversationId0, AfterId0) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        Uid = maps:get(<<"id">>, User),
+        Cid = forum_format:to_int(ConversationId0, 0),
+        AfterId = forum_format:to_int(AfterId0, 0),
+        case forum_store:conversation_view(Cid, Uid) of
+            undefined -> forum_store:fail(<<"Conversation not found.">>, 404);
+            _ ->
+                List = forum_store:messages_after(Cid, AfterId),
+                ok = forum_store:mark_conversation_read(Cid, Uid),
+                #{<<"ok">> => true, <<"messages">> => List}
+        end
+    end).
+
+-rpc.
+new_conversation(To0, Subject, Body) ->
+    safe_rpc(fun() ->
+        User = forum_store:require_user(),
+        ToList = re:split(forum_format:to_bin(To0), <<"[\\s,]+">>, [{return, binary}, trim]),
+        Cid = forum_store:start_conversation(User, ToList, Subject, Body),
+        #{<<"ok">> => true, <<"url">> => <<"/messages/", (integer_to_binary(Cid))/binary>>}
+    end).
+
+-rpc.
+resolve_report(PostId0, Action, Note) ->
+    safe_rpc(fun() ->
+        Mod = forum_store:require_user(),
+        PostId = forum_format:to_int(PostId0, 0),
+        ok = forum_store:resolve_flags(Mod, PostId, Action, Note),
+        #{<<"ok">> => true, <<"queue">> => forum_store:report_queue(<<"open">>)}
+    end).
+
+-rpc.
+suspend_member(UserId0, Days0, Reason0) ->
+    safe_rpc(fun() ->
+        Mod = forum_store:require_user(),
+        UserId = forum_format:to_int(UserId0, 0),
+        Days = forum_format:to_int(Days0, 0),
+        Reason = string:trim(forum_format:to_bin(Reason0)),
+        case Days > 0 andalso Reason =:= <<>> of
+            true -> forum_store:fail(<<"Give a reason: the member will see it.">>);
+            false -> ok
+        end,
+        ok = forum_store:suspend_user(Mod, UserId, Days, Reason),
+        #{<<"ok">> => true, <<"members">> => forum_store:admin_user_list(<<>>, <<"recent">>)}
+    end).
+
+-rpc.
+change_role(UserId0, Role) ->
+    safe_rpc(fun() ->
+        Admin = forum_store:require_user(),
+        UserId = forum_format:to_int(UserId0, 0),
+        ok = forum_store:set_role(Admin, UserId, Role),
+        #{<<"ok">> => true, <<"members">> => forum_store:admin_user_list(<<>>, <<"recent">>)}
+    end).
+
+-rpc.
+find_members(Q, Sort) ->
+    safe_rpc(fun() ->
+        Mod = forum_store:require_user(),
+        forum_store:require_staff(Mod),
+        #{<<"ok">> => true, <<"members">> => forum_store:admin_user_list(Q, forum_format:to_bin(Sort))}
+    end).
+
+%% ============================================================================
+%% Admin Dashboard Actions
+%% ============================================================================
+
+-admin(#{title => <<"Agora Forum Stats">>}).
+admin_forum_stats() ->
+    #{
+        <<"stats">> => forum_store:forum_stats(),
+        <<"moderation">> => forum_store:mod_dashboard_counts()
+    }.
+
+-admin(#{title => <<"Open Flag Queue">>}).
+admin_open_flags() ->
+    forum_store:report_queue(<<"open">>).

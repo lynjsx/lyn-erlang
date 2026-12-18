@@ -1,0 +1,181 @@
+-module(kanban_jobs).
+
+-page("/jobs").
+jobs_index() ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    lyn_page:title(<<"Background Jobs — SprintFlow">>),
+
+    Jobs = state(kanban_actions:list_recent_jobs(20)),
+    Working = state(false),
+    WorkStatus = state(<<"idle">>),
+    WorkErr = state(<<>>),
+    Toast = context(<<"toast">>, <<>>),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <h1>Background Job Monitor</h1>
+                <p class="muted">Durable SQLite-backed job queue powered by <code>lyn_queue</code> with live progress updates</p>
+            </div>
+            <div class="head-actions">
+                <a href="/" class="btn btn-ghost">← Kanban Board</a>
+                <a href="/insights" class="btn btn-primary">Insights</a>
+            </div>
+        </header>
+
+        <div class="panel">
+            <div class="row-between">
+                <span class="small muted">Worker status: {case Working of true -> <<"Processing...">>; false -> WorkStatus end}</span>
+                <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    disabled={Working}
+                    onClick={fun() ->
+                        Working := true,
+                        WorkErr := <<>>,
+                        Res = kanban_actions:process_kanban_jobs(5),
+                        Working := false,
+                        WorkStatus := <<"success">>,
+                        Jobs := maps:get(<<"recent">>, Res, Jobs),
+                        Toast := (<<"Processed ", (integer_to_binary(maps:get(<<"processed">>, Res, 0)))/binary, " queued job(s).">>)
+                    end}
+                >
+                    ↻ Tick Dev Worker
+                </button>
+            </div>
+            {case WorkErr =/= <<>> of
+                true -> <div class="alert alert-danger">{WorkErr}</div>;
+                false -> undefined
+            end}
+        </div>
+
+        {case length(Jobs) =:= 0 of
+            true ->
+                <div class="panel">
+                    <p class="small muted">No background jobs dispatched yet. Trigger "Export Project CSV" on Insights or "Auto-Balance Unassigned" on Sprints.</p>
+                </div>;
+            false ->
+                <div class="sprint-stack">
+                    {[
+                        begin
+                            Jid = maps:get(<<"jobId">>, J, 0),
+                            Status = maps:get(<<"status">>, J, <<"queued">>),
+                            Pct = maps:get(<<"progress">>, J, 0),
+                            Summary = maps:get(<<"summary">>, J, <<>>),
+                            DlUrl = maps:get(<<"downloadUrl">>, J, <<>>),
+                            <div key={Jid} class={classes([<<"job-box">>, <<"job-", Status/binary>>])}>
+                                <div class="row-between">
+                                    <strong>{maps:get(<<"job">>, J, <<"Durable Queue Job">>)}{DotSep}#{Jid}</strong>
+                                    <div class="row-gap">
+                                        <span class={classes([<<"pill">>, <<"pill-", Status/binary>>])}>{string:uppercase(Status)}{DotSep}{Pct}%</span>
+                                        <a href={<<"/jobs/", (integer_to_binary(Jid))/binary>>} class="btn btn-sm btn-ghost">Inspect →</a>
+                                    </div>
+                                </div>
+                                <div class="progress-track">
+                                    <div class="progress-fill" style={#{<<"width">> => <<(integer_to_binary(Pct))/binary, "%">>}}></div>
+                                </div>
+                                <div class="small muted">{maps:get(<<"message">>, J, <<>>)}</div>
+                                {case Summary =/= <<>> of true -> <div class="small ok-text">{Summary}</div>; false -> undefined end}
+                                {case DlUrl =/= <<>> andalso Status =:= <<"completed">> of
+                                    true -> <a class="btn btn-primary btn-sm" href={DlUrl} data-reload>⤓ Download Export CSV</a>;
+                                    false -> undefined
+                                end}
+                            </div>
+                        end
+                        || J <- Jobs
+                    ]}
+                </div>
+        end}
+    </div>.
+
+-page("/jobs/:jobId::int").
+job_detail(Props) ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    JobId = maps:get(<<"jobId">>, Props, 0),
+    lyn_page:title(<<"Job #", (integer_to_binary(JobId))/binary, " — SprintFlow">>),
+
+    InitJob = case kanban_actions:load_job(JobId) of
+        M when is_map(M) -> M;
+        _ -> #{<<"jobId">> => JobId, <<"status">> => <<"queued">>, <<"progress">> => 0, <<"message">> => <<"Waiting for worker...">>, <<"error">> => <<>>, <<"summary">> => <<>>, <<"downloadUrl">> => <<>>}
+    end,
+    Job = state(InitJob),
+    Working = state(false),
+    WorkStatus = state(<<"idle">>),
+    WorkErr = state(<<>>),
+
+    Status = maps:get(<<"status">>, Job, <<"queued">>),
+    Pct = maps:get(<<"progress">>, Job, 0),
+    Step = maps:get(<<"message">>, Job, <<"Waiting for worker...">>),
+    Err = maps:get(<<"error">>, Job, <<>>),
+    Summary = maps:get(<<"summary">>, Job, <<>>),
+    DownloadUrl = maps:get(<<"downloadUrl">>, Job, <<>>),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <h1>Background Job Monitor</h1>
+                <p class="muted">Real-time progress streamed via <code>lyn_live</code> & <code>lyn_queue</code> for job #{JobId}</p>
+            </div>
+            <div class="head-actions">
+                <a href="/" class="btn btn-ghost">← Kanban Board</a>
+                <a href="/jobs" class="btn btn-ghost">All Jobs</a>
+                <a href="/insights" class="btn btn-primary">Insights</a>
+            </div>
+        </header>
+
+        <div class={classes([<<"job-box">>, <<"job-", Status/binary>>])}>
+            <div class="row-between">
+                <strong>Durable Queue Job{DotSep}#{JobId}</strong>
+                <span class={classes([<<"pill">>, <<"pill-", Status/binary>>])}>{string:uppercase(Status)}{DotSep}{Pct}%</span>
+            </div>
+            <div class="progress-track">
+                <div class="progress-fill" style={#{<<"width">> => <<(integer_to_binary(Pct))/binary, "%">>}}></div>
+            </div>
+            <div class="small muted">{Step}</div>
+            {case Summary =/= <<>> of true -> <div class="small ok-text">{Summary}</div>; false -> undefined end}
+            {case Err =/= <<>> of true -> <div class="alert alert-danger">{Err}</div>; false -> undefined end}
+            {case DownloadUrl =/= <<>> andalso Status =:= <<"completed">> of
+                true -> <a class="btn btn-primary btn-sm" href={DownloadUrl} data-reload>⤓ Download Export CSV</a>;
+                false -> undefined
+            end}
+        </div>
+
+        <div class="panel">
+            <div class="row-between">
+                <span class="small muted">Worker status: {case Working of true -> <<"Processing...">>; false -> WorkStatus end}</span>
+                <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    disabled={Working}
+                    onClick={fun() ->
+                        Working := true,
+                        WorkErr := <<>>,
+                        _ = kanban_actions:process_kanban_jobs(3),
+                        Fresh = kanban_actions:load_job(JobId),
+                        Working := false,
+                        WorkStatus := <<"success">>,
+                        case Fresh =/= undefined of
+                            true -> Job := Fresh;
+                            false -> ok
+                        end
+                    end}
+                >
+                    ↻ Tick Dev Worker
+                </button>
+            </div>
+            {case WorkErr =/= <<>> of
+                true -> <div class="alert alert-danger">{WorkErr}</div>;
+                false -> undefined
+            end}
+        </div>
+    </div>.

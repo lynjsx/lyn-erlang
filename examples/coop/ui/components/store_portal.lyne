@@ -1,0 +1,514 @@
+-module(coop_store_portal).
+
+%% Coop Mart: catalog and cart (with Appliance Loan checkout), the member's orders,
+%% and the staff fulfillment queue.
+
+-rpc.
+submit_store_order(Items, PaymentMethod, FulfillmentType, DeliveryAddress, LoanTermMonths, DownPayment, CoMakerIds) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            Res = coop_store:place_store_order(maps:get(<<"id">>, M), #{
+                <<"items">> => Items,
+                <<"paymentMethod">> => PaymentMethod,
+                <<"fulfillmentType">> => FulfillmentType,
+                <<"deliveryAddress">> => DeliveryAddress,
+                <<"loanTermMonths">> => LoanTermMonths,
+                <<"downPayment">> => DownPayment,
+                <<"coMakerIds">> => CoMakerIds
+            }),
+            case maps:get(<<"ok">>, Res, false) of
+                true -> Res#{<<"data">> => coop_store:get_store_data(maps:get(<<"id">>, M))};
+                false -> Res
+            end
+    end.
+
+-rpc.
+submit_store_order_status(OrderId, Status) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            Res = coop_store:update_order_status(maps:get(<<"id">>, M), OrderId, Status),
+            case maps:get(<<"ok">>, Res, false) of
+                true -> Res#{<<"data">> => coop_store:get_store_data(maps:get(<<"id">>, M))};
+                false -> Res
+            end
+    end.
+
+-component.
+store_portal(Initial) ->
+    InitMember = maps:get(<<"member">>, Initial, #{}),
+    Data = state(Initial),
+    Tab = state(<<"shop">>),
+    Category = state(<<"All">>),
+    Search = state(<<>>),
+    Cart = state([]),
+    PaymentMethod = state(<<"savings_deduct">>),
+    FulfillmentType = state(<<"pickup">>),
+    DeliveryAddress = state(maps:get(<<"address">>, InitMember, <<>>)),
+    LoanTermMonths = state(<<"12">>),
+    DownPayment = state(<<"2000">>),
+    SelectedCoMakers = state([]),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+
+    CanManage = (maps:get(<<"isEmployee">>, InitMember, false) =:= true) orelse
+                (maps:get(<<"isDirector">>, InitMember, false) =:= true),
+    Dot = <<194, 183>>,
+    Times = <<195, 151>>,
+    TimesSp = <<195, 151, 32>>,
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    Q = string:lowercase(string:trim(Search)),
+    Products = maps:get(<<"products">>, Data, []),
+    FilteredProducts = lists:filter(
+        fun(Prod) ->
+            CatOk = Category =:= <<"All">> orelse maps:get(<<"category">>, Prod, <<>>) =:= Category,
+            QOk = Q =:= <<>> orelse
+                  string:find(string:lowercase(maps:get(<<"name">>, Prod, <<>>)), Q) =/= nomatch orelse
+                  string:find(string:lowercase(maps:get(<<"sku">>, Prod, <<>>)), Q) =/= nomatch orelse
+                  string:find(string:lowercase(maps:get(<<"category">>, Prod, <<>>)), Q) =/= nomatch,
+            CatOk andalso QOk
+        end,
+        Products
+    ),
+    CartTotal = lists:sum([maps:get(<<"unitPrice">>, Item, 0) * maps:get(<<"qty">>, Item, 0) || Item <- Cart]),
+    CanUseApplianceLoan = case Cart of
+        [Single] -> maps:get(<<"qty">>, Single, 0) =:= 1 andalso maps:get(<<"applianceEligible">>, Single, false) =:= true;
+        _ -> false
+    end,
+    Member = maps:get(<<"member">>, Data, #{}),
+    Orders = maps:get(<<"orders">>, Data, []),
+    AllOrders = maps:get(<<"allOrders">>, Data, []),
+    AppCfg = maps:get(<<"applianceConfig">>, Data, #{}),
+    Peers = maps:get(<<"peers">>, Data, []),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="tabs">
+            <button type="button" class={case Tab =:= <<"shop">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"shop">> end}>Catalog & Cart ({length(Cart)})</button>
+            <button type="button" class={case Tab =:= <<"orders">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"orders">> end}>My Orders ({length(Orders)})</button>
+            {case CanManage of
+                true -> <button type="button" class={case Tab =:= <<"fulfillment">> of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end} onClick={fun() -> Tab := <<"fulfillment">> end}>Staff Fulfillment ({length(AllOrders)})</button>;
+                false -> undefined
+            end}
+        </div>
+
+        {case Tab of
+            <<"shop">> ->
+                <div class="grid grid-3" style="align-items:start;">
+                    <div style="grid-column: span 2; display:flex; flex-direction:column; gap:14px;">
+                        <div class="card">
+                            <div class="form-grid">
+                                <div class="field">
+                                    <label for="st-cat">Category</label>
+                                    <select id="st-cat" value={Category} onChange={fun(E) -> Category := e_value(E) end}>
+                                        <option value="All">All Categories</option>
+                                        <option value="Appliances">Appliances</option>
+                                        <option value="Tech & Work">Tech & Work</option>
+                                        <option value="Groceries">Groceries</option>
+                                        <option value="Home & Living">Home & Living</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label for="st-q">Search Products</label>
+                                    <input id="st-q" value={Search} onInput={fun(E) -> Search := e_value(E) end} placeholder="Rice, Refrigerator, Laptop..." />
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-2">
+                            {[
+                                <div key={maps:get(<<"id">>, Prod)} class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:12px;">
+                                    <div>
+                                        <div class="card-header" style="margin-bottom:6px;">
+                                            <span class="badge">{maps:get(<<"category">>, Prod)}</span>
+                                            {case maps:get(<<"applianceEligible">>, Prod, false) =:= true of
+                                                true -> <span class="badge badge-info">Appliance Loan Eligible</span>;
+                                                false -> undefined
+                                            end}
+                                        </div>
+                                        <h3 class="card-title">{maps:get(<<"name">>, Prod)}</h3>
+                                        <div class="card-sub mono">{maps:get(<<"sku">>, Prod)} {Dot} Stock: {maps:get(<<"stock">>, Prod)}</div>
+                                        <p style="font-size:0.86rem; margin:8px 0 0;" class="muted">{maps:get(<<"description">>, Prod)}</p>
+                                    </div>
+                                    <div style="display:flex; align-items:center; justify-content:space-between; border-top:1px solid var(--border); padding-top:10px;">
+                                        <div>
+                                            <div style="font-size:1.15rem; font-weight:800;">₱{Fmt(maps:get(<<"memberPrice">>, Prod, 0))}</div>
+                                            <div class="card-sub" style="text-decoration:line-through;">Retail ₱{Fmt(maps:get(<<"retailPrice">>, Prod, 0))}</div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary btn-sm"
+                                            disabled={maps:get(<<"stock">>, Prod, 0) =< 0}
+                                            onClick={fun() ->
+                                                Pid = maps:get(<<"id">>, Prod),
+                                                Stock = maps:get(<<"stock">>, Prod, 0),
+                                                case Stock > 0 of
+                                                    true ->
+                                                        InCart = lists:filter(fun(C) -> maps:get(<<"productId">>, C) =:= Pid end, Cart),
+                                                        case InCart of
+                                                            [Existing | _] ->
+                                                                case maps:get(<<"qty">>, Existing, 0) < Stock of
+                                                                    true ->
+                                                                        Cart := lists:map(
+                                                                            fun(C) ->
+                                                                                case maps:get(<<"productId">>, C) =:= Pid of
+                                                                                    true -> maps:put(<<"qty">>, maps:get(<<"qty">>, C, 0) + 1, C);
+                                                                                    false -> C
+                                                                                end
+                                                                            end,
+                                                                            Cart
+                                                                        );
+                                                                    false -> ok
+                                                                end;
+                                                            [] ->
+                                                                Cart := Cart ++ [#{
+                                                                    <<"productId">> => Pid,
+                                                                    <<"name">> => maps:get(<<"name">>, Prod),
+                                                                    <<"unitPrice">> => maps:get(<<"memberPrice">>, Prod),
+                                                                    <<"qty">> => 1,
+                                                                    <<"applianceEligible">> => maps:get(<<"applianceEligible">>, Prod, false)
+                                                                }]
+                                                        end;
+                                                    false -> ok
+                                                end
+                                            end}
+                                        >
+                                            {case maps:get(<<"stock">>, Prod, 0) > 0 of true -> <<"Add to Cart">>; false -> <<"Out of Stock">> end}
+                                        </button>
+                                    </div>
+                                </div>
+                                || Prod <- FilteredProducts
+                            ]}
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Shopping Cart</h2>
+                                <div class="card-sub">Savings balance: ₱{Fmt(maps:get(<<"regularSavings">>, Member, 0))}</div>
+                            </div>
+                        </div>
+
+                        {case length(Cart) =:= 0 of
+                            true ->
+                                <div class="empty-state">Add items from Coop Mart to check out.</div>;
+                            false ->
+                                <form style="display:flex; flex-direction:column; gap:12px;" onSubmit={fun(E) ->
+                                    e_prevent(E),
+                                    case length(Cart) > 0 of
+                                        true ->
+                                            Busy := true,
+                                            OrderItems = [#{<<"productId">> => maps:get(<<"productId">>, C), <<"qty">> => maps:get(<<"qty">>, C)} || C <- Cart],
+                                            Res = coop_store_portal:submit_store_order(OrderItems, PaymentMethod, FulfillmentType, DeliveryAddress, LoanTermMonths, DownPayment, SelectedCoMakers),
+                                            Busy := false,
+                                            case maps:get(<<"ok">>, Res, false) of
+                                                false ->
+                                                    FeedbackTone := <<"danger">>,
+                                                    Feedback := maps:get(<<"error">>, Res, <<"Checkout failed.">>);
+                                                true ->
+                                                    OrdNo = maps:get(<<"orderNumber">>, Res, <<>>),
+                                                    LoanNo = maps:get(<<"loanNumber">>, Res, <<>>),
+                                                    Cart := [],
+                                                    SelectedCoMakers := [],
+                                                    FeedbackTone := <<"success">>,
+                                                    Feedback := case LoanNo =/= <<>> andalso LoanNo =/= null andalso LoanNo =/= undefined of
+                                                        true -> <<"Order ", OrdNo/binary, " placed with Appliance Loan ", LoanNo/binary, "!">>;
+                                                        false -> <<"Order ", OrdNo/binary, " placed successfully!">>
+                                                    end,
+                                                    Tab := <<"orders">>,
+                                                    Data := maps:get(<<"data">>, Res)
+                                            end;
+                                        false -> ok
+                                    end
+                                end}>
+                                    {[
+                                        <div key={maps:get(<<"productId">>, Item)} style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:8px;">
+                                            <div>
+                                                <div style="font-weight:600; font-size:0.88rem;">{maps:get(<<"name">>, Item)}</div>
+                                                <div class="card-sub">₱{Fmt(maps:get(<<"unitPrice">>, Item, 0))} {Times} {maps:get(<<"qty">>, Item, 0)}</div>
+                                            </div>
+                                            <div class="row-actions">
+                                                <button type="button" class="btn btn-sm" onClick={fun() ->
+                                                    Pid = maps:get(<<"productId">>, Item),
+                                                    Dec = lists:map(
+                                                        fun(C) ->
+                                                            case maps:get(<<"productId">>, C) =:= Pid of
+                                                                true -> maps:put(<<"qty">>, maps:get(<<"qty">>, C, 1) - 1, C);
+                                                                false -> C
+                                                            end
+                                                        end,
+                                                        Cart
+                                                    ),
+                                                    Cart := lists:filter(fun(C) -> maps:get(<<"qty">>, C, 0) > 0 end, Dec)
+                                                end}>-</button>
+                                                <button type="button" class="btn btn-sm" onClick={fun() ->
+                                                    Pid = maps:get(<<"productId">>, Item),
+                                                    Cart := lists:map(
+                                                        fun(C) ->
+                                                            case maps:get(<<"productId">>, C) =:= Pid of
+                                                                true -> maps:put(<<"qty">>, maps:get(<<"qty">>, C, 0) + 1, C);
+                                                                false -> C
+                                                            end
+                                                        end,
+                                                        Cart
+                                                    )
+                                                end}>+</button>
+                                            </div>
+                                        </div>
+                                        || Item <- Cart
+                                    ]}
+
+                                    <div style="display:flex; justify-content:space-between; font-size:1.05rem; font-weight:800;">
+                                        <span>Total</span>
+                                        <span>₱{Fmt(CartTotal)}</span>
+                                    </div>
+
+                                    <div class="field">
+                                        <label for="co-pay">Payment Method</label>
+                                        <select id="co-pay" value={PaymentMethod} onChange={fun(E) -> PaymentMethod := e_value(E) end}>
+                                            <option value="savings_deduct">Deduct from Regular Savings</option>
+                                            <option value="cash_pickup">Cash on Pickup / Delivery</option>
+                                            {case CanUseApplianceLoan of
+                                                true -> <option value="appliance_loan">Finance via Appliance Loan</option>;
+                                                false -> undefined
+                                            end}
+                                        </select>
+                                    </div>
+
+                                    {case PaymentMethod =:= <<"appliance_loan">> andalso CanUseApplianceLoan of
+                                        true ->
+                                            <div style="display:flex; flex-direction:column; gap:10px; background:var(--surface-alt); padding:10px; border-radius:8px; border:1px solid var(--border);">
+                                                <div class="field">
+                                                    <label for="co-dp">Down Payment (₱)</label>
+                                                    <input id="co-dp" type="number" min="0" value={DownPayment} onInput={fun(E) -> DownPayment := e_value(E) end} />
+                                                </div>
+                                                <div class="field">
+                                                    <label for="co-term">Term ({maps:get(<<"minTermMonths">>, AppCfg, 6)}–{maps:get(<<"maxTermMonths">>, AppCfg, 24)} mos)</label>
+                                                    <input id="co-term" type="number" min={maps:get(<<"minTermMonths">>, AppCfg, 6)} max={maps:get(<<"maxTermMonths">>, AppCfg, 24)} value={LoanTermMonths} onInput={fun(E) -> LoanTermMonths := e_value(E) end} />
+                                                </div>
+                                                <div class="field">
+                                                    <label>Co-Makers (need {maps:get(<<"requiredCoMakers">>, AppCfg, 1)})</label>
+                                                    <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                                                        {[
+                                                            <button
+                                                                key={maps:get(<<"id">>, Peer)}
+                                                                type="button"
+                                                                class={case lists:member(maps:get(<<"id">>, Peer), SelectedCoMakers) of true -> <<"btn btn-primary btn-sm">>; false -> <<"btn btn-sm">> end}
+                                                                onClick={fun() ->
+                                                                    Pid = maps:get(<<"id">>, Peer),
+                                                                    case lists:member(Pid, SelectedCoMakers) of
+                                                                        true -> SelectedCoMakers := lists:filter(fun(X) -> X =/= Pid end, SelectedCoMakers);
+                                                                        false -> SelectedCoMakers := SelectedCoMakers ++ [Pid]
+                                                                    end
+                                                                end}
+                                                            >
+                                                                {case lists:member(maps:get(<<"id">>, Peer), SelectedCoMakers) of true -> <<"✓ "/utf8>>; false -> <<"+ ">> end}{maps:get(<<"name">>, Peer)}
+                                                            </button>
+                                                            || Peer <- Peers
+                                                        ]}
+                                                    </div>
+                                                </div>
+                                            </div>;
+                                        false -> undefined
+                                    end}
+
+                                    <div class="field">
+                                        <label for="co-ful">Fulfillment</label>
+                                        <select id="co-ful" value={FulfillmentType} onChange={fun(E) -> FulfillmentType := e_value(E) end}>
+                                            <option value="pickup">Coop Mart Counter Pickup</option>
+                                            <option value="delivery">Home Delivery</option>
+                                        </select>
+                                    </div>
+
+                                    {case FulfillmentType =:= <<"delivery">> of
+                                        true ->
+                                            <div class="field">
+                                                <label for="co-addr">Delivery Address</label>
+                                                <input id="co-addr" value={DeliveryAddress} onInput={fun(E) -> DeliveryAddress := e_value(E) end} required />
+                                            </div>;
+                                        false -> undefined
+                                    end}
+
+                                    <button class="btn btn-primary" type="submit" disabled={Busy}>Place Order</button>
+                                </form>
+                        end}
+                    </div>
+                </div>;
+            <<"orders">> ->
+                <div class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">My Store Orders</h2>
+                    </div>
+                    {case length(Orders) =:= 0 of
+                        true ->
+                            <div class="empty-state">No store orders yet.</div>;
+                        false ->
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Order #</th>
+                                            <th>Items</th>
+                                            <th>Payment</th>
+                                            <th>Fulfillment</th>
+                                            <th class="num">Total</th>
+                                            <th>Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {[
+                                            <tr key={maps:get(<<"id">>, O)}>
+                                                <td class="mono">{maps:get(<<"orderNumber">>, O)}</td>
+                                                <td>
+                                                    {iolist_to_binary(lists:join(<<", ">>, [
+                                                        <<(integer_to_binary(maps:get(<<"qty">>, It, 1)))/binary, TimesSp/binary, (maps:get(<<"name">>, It, <<>>))/binary>>
+                                                        || It <- maps:get(<<"items">>, O, [])
+                                                    ]))}
+                                                </td>
+                                                <td><span class="badge">{maps:get(<<"paymentMethod">>, O)}</span></td>
+                                                <td>{maps:get(<<"fulfillmentType">>, O)}</td>
+                                                <td class="num">₱{Fmt(maps:get(<<"totalAmount">>, O, 0))}</td>
+                                                <td>
+                                                    <span class={case maps:get(<<"status">>, O) of
+                                                        <<"completed">> -> <<"badge badge-success">>;
+                                                        <<"cancelled">> -> <<"badge badge-danger">>;
+                                                        _ -> <<"badge badge-warning">>
+                                                    end}>
+                                                        {maps:get(<<"status">>, O)}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                            || O <- Orders
+                                        ]}
+                                    </tbody>
+                                </table>
+                            </div>
+                    end}
+                </div>;
+            _ ->
+                <div class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">Store Order Fulfillment Queue (Staff)</h2>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Order #</th>
+                                    <th>Member</th>
+                                    <th>Items</th>
+                                    <th>Payment</th>
+                                    <th class="num">Total</th>
+                                    <th>Status</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"id">>, O)}>
+                                        <td class="mono">{maps:get(<<"orderNumber">>, O)}</td>
+                                        <td>{maps:get(<<"memberName">>, O)}</td>
+                                        <td>
+                                            {iolist_to_binary(lists:join(<<", ">>, [
+                                                <<(integer_to_binary(maps:get(<<"qty">>, It, 1)))/binary, TimesSp/binary, (maps:get(<<"name">>, It, <<>>))/binary>>
+                                                || It <- maps:get(<<"items">>, O, [])
+                                            ]))}
+                                        </td>
+                                        <td>{maps:get(<<"paymentMethod">>, O)}</td>
+                                        <td class="num">₱{Fmt(maps:get(<<"totalAmount">>, O, 0))}</td>
+                                        <td><span class="badge">{maps:get(<<"status">>, O)}</span></td>
+                                        <td>
+                                            <div class="row-actions">
+                                                {case maps:get(<<"status">>, O) =:= <<"pending_fulfillment">> of
+                                                    true ->
+                                                        <button type="button" class="btn btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_store_portal:submit_store_order_status(maps:get(<<"id">>, O), <<"ready_for_release">>),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Failed to update order.">>);
+                                                                true ->
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Order status updated to ready_for_release.">>,
+                                                                    Data := maps:get(<<"data">>, Res)
+                                                            end
+                                                        end}>Mark Ready</button>;
+                                                    false -> undefined
+                                                end}
+                                                {case maps:get(<<"status">>, O) =:= <<"pending_fulfillment">> orelse maps:get(<<"status">>, O) =:= <<"ready_for_release">> of
+                                                    true ->
+                                                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_store_portal:submit_store_order_status(maps:get(<<"id">>, O), <<"completed">>),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Failed to update order.">>);
+                                                                true ->
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Order status updated to completed.">>,
+                                                                    Data := maps:get(<<"data">>, Res)
+                                                            end
+                                                        end}>Complete</button>;
+                                                    false -> undefined
+                                                end}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    || O <- AllOrders
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+        end}
+    </div>.

@@ -1,0 +1,88 @@
+{
+  "Lyn-Erlang Component": {
+    "prefix": "ecomp",
+    "body": [
+      "-module(${1:my_component}).",
+      "-component.",
+      "",
+      "${2:MyComponent}(Props) ->",
+      "    Title = maps:get(<<\"title\">>, Props, <<\"\">>),",
+      "    <div class=\"${3:card}\">",
+      "        ${0:<h2>{Title}</h2>}",
+      "    </div>."
+    ],
+    "description": "Create a Lyn-Erlang (.lyne) reusable component"
+  },
+  "Lyn-Erlang Stateful Component": {
+    "prefix": "escomp",
+    "body": [
+      "-module(${1:counter}).",
+      "-component.",
+      "",
+      "${2:Counter}(_Props) ->",
+      "    Count = state(${3:0}),",
+      "    <div class=\"${4:counter}\">",
+      "        <p>{Count}</p>",
+      "        <button type=\"button\" onClick={fun() -> Count := Count + 1 end}>${0:+1}</button>",
+      "    </div>."
+    ],
+    "description": "Create a stateful reactive Lyn-Erlang island component"
+  },
+  "Lyn-Erlang Page": {
+    "prefix": "epage",
+    "body": [
+      "-module(${1:index_page}).",
+      "-page(\"/${2}\").",
+      "",
+      "${3:Index}(_Props) ->",
+      "    lyn_page:title(<<\"${4:Home}\">>),",
+      "    <main>",
+      "        <h1>${0:Welcome to Lyn-Erlang}</h1>",
+      "    </main>."
+    ],
+    "description": "Create a Lyn-Erlang page with -page(...)."
+  },
+  "Lyn-Erlang State": {
+    "prefix": "estate",
+    "body": ["${1:Value} = state(${0:0}),"],
+    "description": "Declare reactive state in .lyne"
+  },
+  "Lyn-Erlang Context": {
+    "prefix": "ectx",
+    "body": ["${1:Shared} = context(<<\"${2:key}\">>, ${0:<<\"\">>}),"],
+    "description": "Declare shared cross-island reactive context"
+  },
+  "Lyn-Erlang Live": {
+    "prefix": "elive",
+    "body": ["${1:Items} = live(<<\"${2:channel}\">>, ${0:list_items()}),"],
+    "description": "Subscribe component state to realtime live() updates"
+  },
+  "Lyn-Erlang RPC Action": {
+    "prefix": "erpc",
+    "body": [
+      "-rpc.",
+      "${1:save_item}(${2:Name}) ->",
+      "    ${0:#{<<\"ok\">> => true, <<\"name\">> => Name}}."
+    ],
+    "description": "Declare an RPC server action in .lyne"
+  },
+  "Lyn-Erlang Route Endpoint": {
+    "prefix": "eroute",
+    "body": [
+      "-route({<<\"${1|GET,POST,PUT,DELETE|}\">>, <<\"/api/${2:items}\">>}).",
+      "${3:list_items}(_Req) ->",
+      "    ${0:lyn_response:json(#{<<\"ok\">> => true})}."
+    ],
+    "description": "Declare a custom HTTP route in .lyne"
+  },
+  "Lyn-Erlang Admin Panel": {
+    "prefix": "eadmin",
+    "body": [
+      "-rpc.",
+      "-admin(#{group => <<\"${1:Dashboard}\">>, type => <<\"${2|stats,table,log,detail,chart,form,action,import,toggle|}\">>, title => <<\"${3:Overview}\">>}).",
+      "${4:admin_kpis}() ->",
+      "    ${0:#{<<\"ok\">> => true}}."
+    ],
+    "description": "Expose an endpoint/RPC in /_lyn/admin"
+  }
+}

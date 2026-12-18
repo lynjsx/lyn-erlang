@@ -1,0 +1,1069 @@
+-module(kanban_index).
+-page("/").
+
+index(Props) ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    CanManageColumns = lyn_permissions:allowed(User, <<"board.manage_columns">>),
+    CanCreateTask = lyn_permissions:allowed(User, <<"tasks.create">>),
+    CanEditTask = lyn_permissions:allowed(User, <<"tasks.edit">>),
+    CanDeleteTask = lyn_permissions:allowed(User, <<"tasks.delete">>),
+
+    ProjectParam = lyn:to_bin(maps:get(<<"project">>, Props, <<"SFL">>)),
+    InitPrio0 = string:lowercase(string:trim(lyn:to_bin(maps:get(<<"priority">>, Props, <<"ALL">>)))),
+    InitPrio = case InitPrio0 =/= <<"all">> andalso InitPrio0 =/= <<>> of true -> InitPrio0; false -> <<"ALL">> end,
+    InitSprint0 = string:trim(lyn:to_bin(maps:get(<<"sprint">>, Props, <<"ALL">>))),
+    InitSprint = case InitSprint0 =/= <<>> of true -> InitSprint0; false -> <<"ALL">> end,
+    InitAssignee = case maps:get(<<"assignee">>, Props, <<"0">>) of
+        AInt when is_integer(AInt) -> AInt;
+        ABin -> try binary_to_integer(string:trim(lyn:to_bin(ABin))) catch _:_ -> 0 end
+    end,
+    InitQ = lyn:to_bin(maps:get(<<"q">>, Props, <<>>)),
+
+    Board = state(kanban_actions:load_board(ProjectParam)),
+    Toast = context(<<"toast">>, <<>>),
+
+    PriorityFilter = state(InitPrio),
+    SprintFilter = state(InitSprint),
+    AssigneeFilter = state(InitAssignee),
+    Search = state(InitQ),
+
+    %% Drag-and-Drop reactive state
+    DragId = state(0),
+    DropColId = state(0),
+    DropBeforeId = state(0),
+
+    %% Inline Quick-Add Card per column
+    QuickColId = state(0),
+    QuickTitle = state(<<>>),
+
+    %% Slide-over Task Detail Drawer state + Z-Index Layer Manager
+    DrawerOpen = state(false),
+    DrawerZ = state(lyn_ui:z_index(<<"modal">>)),
+    DetailId = state(0),
+    DetailCode = state(<<>>),
+    DetailTitle = state(<<>>),
+    DetailDesc = state(<<>>),
+    DetailColId = state(0),
+    DetailSprintId = state(0),
+    DetailPriority = state(<<"medium">>),
+    DetailType = state(<<"feature">>),
+    DetailPts = state(3),
+    DetailAssigneeId = state(0),
+    DetailDue = state(<<>>),
+    DetailLabels = state(<<>>),
+    DetailChecklist = state([]),
+    DetailComments = state([]),
+    DetailAttachments = state([]),
+    NewCheckText = state(<<>>),
+    NewCommentText = state(<<>>),
+    DetailSaving = state(false),
+    DetailErr = state(<<>>),
+    UpLoading = state(false),
+    UpProgress = state(0),
+    UpDoneName = state(<<>>),
+    UpErr = state(<<>>),
+
+    %% Column Editor Modal state
+    ColModalOpen = state(false),
+    ColModalZ = state(lyn_ui:z_index(<<"modal">>)),
+    ColEditId = state(0),
+    ColEditName = state(<<>>),
+    ColEditColor = state(<<"#6366f1">>),
+    ColEditWip = state(0),
+    ColErr = state(<<>>),
+
+    %% Derived board & filter projections
+    Proj = maps:get(<<"project">>, Board, #{}),
+    ProjId = maps:get(<<"id">>, Proj, 1),
+    ProjCode = maps:get(<<"code">>, Proj, <<"SFL">>),
+    ProjName = maps:get(<<"name">>, Proj, <<"SprintFlow">>),
+    Columns = maps:get(<<"columns">>, Board, []),
+    Sprints = maps:get(<<"sprints">>, Board, []),
+    Users = maps:get(<<"users">>, Board, []),
+    ActiveSprintId = maps:get(<<"activeSprintId">>, Board, 0),
+    Metrics = maps:get(<<"metrics">>, Board, #{}),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+    CloseX = unicode:characters_to_binary([215]),
+
+    PrioTag = case PriorityFilter =/= <<"ALL">> of
+        true -> <<DotSep/binary, (string:uppercase(PriorityFilter))/binary>>;
+        false -> <<>>
+    end,
+    lyn_page:title(<<ProjCode/binary, " Board", PrioTag/binary, " — SprintFlow">>),
+
+    Needle = string:lowercase(string:trim(Search)),
+    VisibleTasks = lists:filter(
+        fun(T) ->
+            PrioOk = PriorityFilter =:= <<"ALL">> orelse maps:get(<<"priority">>, T, <<>>) =:= PriorityFilter,
+            TSprint = maps:get(<<"sprint_id">>, T, 0),
+            SprintOk = case SprintFilter of
+                <<"ALL">> -> true;
+                <<"backlog">> -> TSprint =:= 0;
+                <<"active">> -> TSprint =:= ActiveSprintId;
+                OtherSp -> TSprint =:= binary_to_integer(OtherSp)
+            end,
+            AssigneeOk = AssigneeFilter =:= 0 orelse maps:get(<<"assignee_id">>, T, 0) =:= AssigneeFilter,
+            SearchOk = case Needle =:= <<>> of
+                true -> true;
+                false ->
+                    Hay = string:lowercase(<<(maps:get(<<"code">>, T, <<>>))/binary, " ",
+                                             (maps:get(<<"title">>, T, <<>>))/binary, " ",
+                                             (maps:get(<<"labels_csv">>, T, <<>>))/binary, " ",
+                                             (maps:get(<<"assignee_name">>, T, <<>>))/binary>>),
+                    string:find(Hay, Needle) =/= nomatch
+            end,
+            PrioOk andalso SprintOk andalso AssigneeOk andalso SearchOk
+        end,
+        maps:get(<<"tasks">>, Board, [])
+    ),
+
+    ExecuteMove = fun(TaskId, TargetColId, BeforeTaskId) ->
+        case TaskId > 0 andalso TargetColId > 0 of
+            false -> ok;
+            true ->
+                DragId := 0,
+                DropColId := 0,
+                DropBeforeId := 0,
+                Res = kanban_actions:move_task(TaskId, TargetColId, BeforeTaskId),
+                case maps:get(<<"ok">>, Res, false) of
+                    true ->
+                        Board := maps:get(<<"board">>, Res, Board),
+                        ColName = maps:get(<<"columnName">>, Res, <<>>),
+                        case maps:get(<<"wipExceeded">>, Res, false) of
+                            true ->
+                                Cnt = integer_to_binary(maps:get(<<"columnCount">>, Res, 0)),
+                                Lim = integer_to_binary(maps:get(<<"wipLimit">>, Res, 0)),
+                                Toast := (<<"Moved to ", ColName/binary, " — WIP limit exceeded (", Cnt/binary, "/", Lim/binary, ")!">>);
+                            false ->
+                                Toast := (<<"Updated card in ", ColName/binary, ".">>)
+                        end;
+                    false ->
+                        Toast := maps:get(<<"error">>, Res, <<"Move failed.">>)
+                end
+        end
+    end,
+
+    OpenDrawer = fun(TaskId) ->
+        D = kanban_actions:get_task_detail(TaskId),
+        case maps:get(<<"ok">>, D, false) of
+            true ->
+                DetailId := maps:get(<<"id">>, D, 0),
+                DetailCode := maps:get(<<"code">>, D, <<>>),
+                DetailTitle := maps:get(<<"title">>, D, <<>>),
+                DetailDesc := maps:get(<<"description">>, D, <<>>),
+                DetailColId := maps:get(<<"column_id">>, D, 0),
+                DetailSprintId := maps:get(<<"sprint_id">>, D, 0),
+                DetailPriority := maps:get(<<"priority">>, D, <<"medium">>),
+                DetailType := maps:get(<<"type">>, D, <<"feature">>),
+                DetailPts := maps:get(<<"story_points">>, D, 3),
+                DetailAssigneeId := maps:get(<<"assignee_id">>, D, 0),
+                DetailDue := maps:get(<<"due_date">>, D, <<>>),
+                DetailLabels := maps:get(<<"labels">>, D, <<>>),
+                DetailChecklist := maps:get(<<"checklist">>, D, []),
+                DetailComments := maps:get(<<"comments">>, D, []),
+                DetailAttachments := maps:get(<<"attachments">>, D, []),
+                NewCheckText := <<>>,
+                NewCommentText := <<>>,
+                DetailErr := <<>>,
+                UpDoneName := <<>>,
+                UpErr := <<>>,
+                DrawerZ := lyn_ui:z_index_next(<<"modal">>),
+                DrawerOpen := true;
+            false ->
+                Toast := maps:get(<<"error">>, D, <<"Could not load task.">>)
+        end
+    end,
+
+    OpenColModal = fun(Cid, Name, Color, Wip) ->
+        ColEditId := Cid,
+        ColEditName := Name,
+        ColEditColor := Color,
+        ColEditWip := Wip,
+        ColErr := <<>>,
+        ColModalZ := lyn_ui:z_index_next(<<"modal">>),
+        ColModalOpen := true
+    end,
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <div class="row-gap">
+                    <span class="proj-key-badge" style={#{<<"background">> => maps:get(<<"color">>, Proj, <<"#6366f1">>)}}>{ProjCode}</span>
+                    <h1>{ProjName}</h1>
+                </div>
+                <p class="muted">
+                    Drag cards across columns or drop onto any card to reorder{DotSep}Zero JavaScript written
+                </p>
+            </div>
+
+            <div class="head-actions">
+                {case CanManageColumns of
+                    true ->
+                        <button type="button" class="btn btn-ghost" onClick={fun() -> OpenColModal(0, <<>>, <<"#6366f1">>, 0) end}>
+                            + Add Column
+                        </button>;
+                    false ->
+                        undefined
+                end}
+                {case CanCreateTask of
+                    true ->
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            onClick={fun() ->
+                                TargetCol = case length(Columns) >= 2 of
+                                    true -> maps:get(<<"id">>, lists:nth(2, Columns), 0);
+                                    false -> case length(Columns) >= 1 of true -> maps:get(<<"id">>, lists:nth(1, Columns), 0); false -> 0 end
+                                end,
+                                QuickColId := TargetCol,
+                                QuickTitle := <<>>
+                            end}
+                        >
+                            + New Task
+                        </button>;
+                    false ->
+                        undefined
+                end}
+            </div>
+        </header>
+
+        <section class="kpi-strip">
+            <div class="kpi-card">
+                <div class="kpi-label">Open Tasks</div>
+                <div class="kpi-val">{maps:get(<<"openTasks">>, Metrics, length(VisibleTasks))}</div>
+                <div class="kpi-sub">{maps:get(<<"doneTasks">>, Metrics, 0)} completed{DotSep}{maps:get(<<"totalTasks">>, Metrics, 0)} total</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Sprint Completion</div>
+                <div class="kpi-val">{maps:get(<<"completionPct">>, Metrics, 0)}%</div>
+                <div class="kpi-sub">{maps:get(<<"donePoints">>, Metrics, 0)} / {maps:get(<<"totalPoints">>, Metrics, 0)} story points</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Unassigned</div>
+                <div class={classes([<<"kpi-val">>, {<<"text-warn">>, maps:get(<<"unassignedTasks">>, Metrics, 0) > 0}])}>
+                    {maps:get(<<"unassignedTasks">>, Metrics, 0)}
+                </div>
+                <div class="kpi-sub">Balance on Sprints page</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Alerts (WIP / Overdue)</div>
+                <div class={classes([<<"kpi-val">>, {<<"text-danger">>, (maps:get(<<"wipAlerts">>, Metrics, 0) + maps:get(<<"overdueTasks">>, Metrics, 0)) > 0}])}>
+                    {maps:get(<<"wipAlerts">>, Metrics, 0) + maps:get(<<"overdueTasks">>, Metrics, 0)}
+                </div>
+                <div class="kpi-sub">{maps:get(<<"wipAlerts">>, Metrics, 0)} WIP{DotSep}{maps:get(<<"overdueTasks">>, Metrics, 0)} overdue</div>
+            </div>
+        </section>
+
+        <section class="toolbar">
+            <div class="filter-group">
+                <button
+                    type="button"
+                    class={classes([<<"chip">>, {<<"active">>, PriorityFilter =:= <<"ALL">>}])}
+                    onClick={fun() -> PriorityFilter := <<"ALL">> end}
+                >
+                    All Priorities
+                </button>
+                {[
+                    <button
+                        key={P}
+                        type="button"
+                        class={classes([<<"chip">>, <<"prio-", P/binary>>, {<<"active">>, PriorityFilter =:= P}])}
+                        onClick={fun() -> PriorityFilter := P end}
+                    >
+                        {string:titlecase(P)}
+                    </button>
+                    || P <- [<<"urgent">>, <<"high">>, <<"medium">>, <<"low">>]
+                ]}
+            </div>
+
+            <div class="toolbar-right">
+                <select
+                    class="compact-select"
+                    value={SprintFilter}
+                    onChange={fun(E) -> SprintFilter := E.target.value end}
+                >
+                    <option value="ALL">All Sprints & Backlog</option>
+                    <option value="active">Active Sprint Only</option>
+                    <option value="backlog">Backlog Only</option>
+                    {[
+                        <option key={maps:get(<<"id">>, S)} value={integer_to_binary(maps:get(<<"id">>, S))}>
+                            {maps:get(<<"name">>, S)}
+                        </option>
+                        || S <- Sprints
+                    ]}
+                </select>
+
+                <select
+                    class="compact-select"
+                    value={integer_to_binary(AssigneeFilter)}
+                    onChange={fun(E) -> AssigneeFilter := binary_to_integer(E.target.value) end}
+                >
+                    <option value="0">All Assignees</option>
+                    {[
+                        <option key={maps:get(<<"id">>, U)} value={integer_to_binary(maps:get(<<"id">>, U))}>
+                            {maps:get(<<"name">>, U)}
+                        </option>
+                        || U <- Users
+                    ]}
+                </select>
+
+                <input
+                    type="search"
+                    class="search-input"
+                    placeholder="Search code, title, label..."
+                    value={Search}
+                    onInput={fun(E) -> Search := E.target.value end}
+                />
+            </div>
+        </section>
+
+        <section class="kanban-board">
+            {[
+                begin
+                    ColId = maps:get(<<"id">>, Col),
+                    WipLimit = maps:get(<<"wip_limit">>, Col, 0),
+                    ColTasks = [T || T <- VisibleTasks, maps:get(<<"column_id">>, T) =:= ColId],
+                    ColCount = length(ColTasks),
+                    WipExceeded = WipLimit > 0 andalso ColCount > WipLimit,
+                    <div
+                        key={ColId}
+                        data-col-id={ColId}
+                        class={classes([
+                            <<"kanban-col">>,
+                            {<<"drop-target">>, DropColId =:= ColId andalso DragId > 0},
+                            {<<"wip-exceeded">>, WipExceeded}
+                        ])}
+                        onDragOver={fun(E) ->
+                            E.preventDefault(),
+                            case DropColId =/= ColId of
+                                true -> DropColId := ColId;
+                                false -> ok
+                            end,
+                            case DropBeforeId =/= 0 of
+                                true -> DropBeforeId := 0;
+                                false -> ok
+                            end
+                        end}
+                        onDrop={fun(E) ->
+                            E.preventDefault(),
+                            E.stopPropagation(),
+                            Tid = case DragId > 0 of
+                                true -> DragId;
+                                false ->
+                                    case E.dataTransfer =/= undefined of
+                                        true -> binary_to_integer(E.dataTransfer.getData(<<"text/plain">>));
+                                        false -> 0
+                                    end
+                            end,
+                            ExecuteMove(Tid, ColId, 0)
+                        end}
+                    >
+                        <div class="col-head">
+                            <div class="row-gap">
+                                <span class="dot" style={#{<<"background">> => maps:get(<<"color">>, Col)}}></span>
+                                <h2 class="col-title">{maps:get(<<"name">>, Col)}</h2>
+                                <span class={classes([<<"col-count">>, {<<"wip-warn">>, WipExceeded}])}>
+                                    {ColCount}{case WipLimit > 0 of true -> <<"/", (integer_to_binary(WipLimit))/binary>>; false -> <<>> end}
+                                </span>
+                            </div>
+                            <div class="row-gap">
+                                {case CanManageColumns of
+                                    true ->
+                                        <button
+                                            type="button"
+                                            class="icon-btn"
+                                            title="Edit column & WIP limit"
+                                            onClick={fun() -> OpenColModal(ColId, maps:get(<<"name">>, Col), maps:get(<<"color">>, Col), WipLimit) end}
+                                        >
+                                            ✎
+                                        </button>;
+                                    false ->
+                                        undefined
+                                end}
+                                <button
+                                    type="button"
+                                    class="icon-btn"
+                                    title="Quick-add task"
+                                    onClick={fun() -> QuickColId := ColId, QuickTitle := <<>> end}
+                                >
+                                    +
+                                </button>
+                            </div>
+                        </div>
+
+                        {case QuickColId =:= ColId of
+                            true ->
+                                <form
+                                    class="quick-form"
+                                    onSubmit={fun(E) ->
+                                        E.preventDefault(),
+                                        Clean = string:trim(QuickTitle),
+                                        case Clean =/= <<>> andalso QuickColId > 0 of
+                                            false -> ok;
+                                            true ->
+                                                Res = kanban_actions:quick_create_task(ProjId, QuickColId, Clean, ActiveSprintId),
+                                                case maps:get(<<"ok">>, Res, false) of
+                                                    true ->
+                                                        QuickTitle := <<>>,
+                                                        QuickColId := 0,
+                                                        Board := maps:get(<<"board">>, Res, Board),
+                                                        Code = maps:get(<<"code">>, Res, <<>>),
+                                                        Toast := (<<"Created ", Code/binary, ".">>);
+                                                    false ->
+                                                        Toast := maps:get(<<"error">>, Res, <<"Could not create task.">>)
+                                                end
+                                        end
+                                    end}
+                                >
+                                    <input
+                                        type="text"
+                                        class="quick-input"
+                                        placeholder="Task title (Enter to add)..."
+                                        value={QuickTitle}
+                                        onInput={fun(E) -> QuickTitle := E.target.value end}
+                                        required
+                                    />
+                                    <div class="row-gap">
+                                        <button type="submit" class="btn btn-sm btn-primary">Add</button>
+                                        <button type="button" class="btn btn-sm btn-ghost" onClick={fun() -> QuickColId := 0 end}>Cancel</button>
+                                    </div>
+                                </form>;
+                            false ->
+                                undefined
+                        end}
+
+                        <div class="col-cards">
+                            {case ColCount =:= 0 of
+                                true -> <div class="empty-col">Drop task here</div>;
+                                false -> undefined
+                            end}
+
+                            {[
+                                begin
+                                    TaskId = maps:get(<<"id">>, Task),
+                                    Prio = maps:get(<<"priority">>, Task, <<"medium">>),
+                                    TaskType = maps:get(<<"type">>, Task, <<"feature">>),
+                                    TaskLabels = maps:get(<<"labels">>, Task, []),
+                                    CheckTotal = maps:get(<<"check_total">>, Task, 0),
+                                    CheckDone = maps:get(<<"check_done">>, Task, 0),
+                                    DueDate = maps:get(<<"due_date">>, Task, <<>>),
+                                    PrevColId = maps:get(<<"prev_col_id">>, Col, 0),
+                                    NextColId = maps:get(<<"next_col_id">>, Col, 0),
+                                    <article
+                                        key={TaskId}
+                                        data-task-id={TaskId}
+                                        draggable="true"
+                                        class={classes([
+                                            <<"task-card">>,
+                                            <<"prio-border-", Prio/binary>>,
+                                            {<<"dragging">>, DragId =:= TaskId},
+                                            {<<"drop-before">>, DropBeforeId =:= TaskId andalso DragId =/= TaskId}
+                                        ])}
+                                        onDragStart={fun(E) ->
+                                            DragId := TaskId,
+                                            case E.dataTransfer =/= undefined of
+                                                true -> E.dataTransfer.setData(<<"text/plain">>, integer_to_binary(TaskId));
+                                                false -> ok
+                                            end
+                                        end}
+                                        onDragOver={fun(E) ->
+                                            E.preventDefault(),
+                                            E.stopPropagation(),
+                                            case DropColId =/= ColId of
+                                                true -> DropColId := ColId;
+                                                false -> ok
+                                            end,
+                                            case DropBeforeId =/= TaskId of
+                                                true -> DropBeforeId := TaskId;
+                                                false -> ok
+                                            end
+                                        end}
+                                        onDrop={fun(E) ->
+                                            E.preventDefault(),
+                                            E.stopPropagation(),
+                                            Tid = case DragId > 0 of
+                                                true -> DragId;
+                                                false ->
+                                                    case E.dataTransfer =/= undefined of
+                                                        true -> binary_to_integer(E.dataTransfer.getData(<<"text/plain">>));
+                                                        false -> 0
+                                                    end
+                                            end,
+                                            ExecuteMove(Tid, ColId, TaskId)
+                                        end}
+                                        onDragEnd={fun() ->
+                                            DragId := 0,
+                                            DropColId := 0,
+                                            DropBeforeId := 0
+                                        end}
+                                        onClick={fun() -> OpenDrawer(TaskId) end}
+                                    >
+                                        <div class="card-top">
+                                            <span class="task-code">{maps:get(<<"code">>, Task)}</span>
+                                            <div class="row-gap">
+                                                <span class={classes([<<"type-pill">>, <<"type-", TaskType/binary>>])}>{string:uppercase(TaskType)}</span>
+                                                <span class="pts-pill">{maps:get(<<"story_points">>, Task, 0)}pt</span>
+                                            </div>
+                                        </div>
+
+                                        <h3 class="card-title">{maps:get(<<"title">>, Task)}</h3>
+
+                                        {case length(TaskLabels) > 0 of
+                                            true ->
+                                                <div class="label-row">
+                                                    {[
+                                                        <span key={Lb} class="label-chip">{Lb}</span>
+                                                        || Lb <- lists:sublist(TaskLabels, 3)
+                                                    ]}
+                                                </div>;
+                                            false ->
+                                                undefined
+                                        end}
+
+                                        <div class="card-foot">
+                                            <div class="card-meta">
+                                                <span class={classes([<<"prio-dot">>, <<"prio-", Prio/binary>>])} title={Prio}></span>
+                                                {case CheckTotal > 0 of
+                                                    true ->
+                                                        <span class={classes([<<"meta-tag">>, {<<"meta-done">>, CheckDone =:= CheckTotal}])}>
+                                                            ☑ {CheckDone}/{CheckTotal}
+                                                        </span>;
+                                                    false ->
+                                                        undefined
+                                                end}
+                                                {case maps:get(<<"comments_count">>, Task, 0) > 0 of
+                                                    true -> <span class="meta-tag">💬 {maps:get(<<"comments_count">>, Task, 0)}</span>;
+                                                    false -> undefined
+                                                end}
+                                                {case maps:get(<<"attachments_count">>, Task, 0) > 0 of
+                                                    true -> <span class="meta-tag">📎 {maps:get(<<"attachments_count">>, Task, 0)}</span>;
+                                                    false -> undefined
+                                                end}
+                                                {case DueDate =/= <<>> of
+                                                    true ->
+                                                        <span class={classes([<<"meta-tag">>, {<<"meta-overdue">>, maps:get(<<"is_overdue">>, Task, false) andalso not maps:get(<<"is_done">>, Col, false)}])}>
+                                                            📅 {string:slice(DueDate, 5)}
+                                                        </span>;
+                                                    false ->
+                                                        undefined
+                                                end}
+                                            </div>
+
+                                            <div class="card-controls">
+                                                {case PrevColId > 0 of
+                                                    true ->
+                                                        <button
+                                                            type="button"
+                                                            class="move-btn"
+                                                            title="Move to previous column"
+                                                            onClick={fun(E) ->
+                                                                E.stopPropagation(),
+                                                                ExecuteMove(TaskId, PrevColId, 0)
+                                                            end}
+                                                        >
+                                                            ←
+                                                        </button>;
+                                                    false ->
+                                                        undefined
+                                                end}
+                                                {case NextColId > 0 of
+                                                    true ->
+                                                        <button
+                                                            type="button"
+                                                            class="move-btn"
+                                                            title="Move to next column"
+                                                            onClick={fun(E) ->
+                                                                E.stopPropagation(),
+                                                                ExecuteMove(TaskId, NextColId, 0)
+                                                            end}
+                                                        >
+                                                            →
+                                                        </button>;
+                                                    false ->
+                                                        undefined
+                                                end}
+                                                <span class="mini-avatar" style={#{<<"background">> => maps:get(<<"assignee_color">>, Task, <<"#64748b">>)}} title={maps:get(<<"assignee_name">>, Task, <<"Unassigned">>)}>
+                                                    {maps:get(<<"assignee_initials">>, Task, <<"?">>)}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </article>
+                                end
+                                || Task <- ColTasks
+                            ]}
+                        </div>
+                    </div>
+                end
+                || Col <- Columns
+            ]}
+        </section>
+
+        {case DrawerOpen of
+            true ->
+                <div
+                    class="drawer-backdrop"
+                    style={#{<<"z-index">> => DrawerZ}}
+                    onClick={fun() ->
+                        lyn_ui:z_index_release(<<"modal">>, DrawerZ),
+                        DrawerOpen := false,
+                        DetailErr := <<>>
+                    end}
+                    onKeyDown={fun(E) ->
+                        case E.key =:= <<"Escape">> of
+                            true ->
+                                lyn_ui:z_index_release(<<"modal">>, DrawerZ),
+                                DrawerOpen := false,
+                                DetailErr := <<>>;
+                            false -> ok
+                        end
+                    end}
+                >
+                    <div class="drawer-panel" role="dialog" aria-modal="true" onClick={fun(E) -> E.stopPropagation() end}>
+                        <div class="drawer-head">
+                            <div class="row-gap">
+                                <span class="proj-key-badge" style={#{<<"background">> => maps:get(<<"color">>, Proj, <<"#6366f1">>)}}>{DetailCode}</span>
+                                <h2>Edit Task</h2>
+                            </div>
+                            <button
+                                type="button"
+                                class="icon-btn"
+                                onClick={fun() ->
+                                    lyn_ui:z_index_release(<<"modal">>, DrawerZ),
+                                    DrawerOpen := false,
+                                    DetailErr := <<>>
+                                end}
+                            >
+                                {CloseX}
+                            </button>
+                        </div>
+
+                        <div class="drawer-body">
+                            <form
+                                class="stack"
+                                onSubmit={fun(E) ->
+                                    E.preventDefault(),
+                                    DetailSaving := true,
+                                    DetailErr := <<>>,
+                                    Res = kanban_actions:save_task_detail(
+                                        DetailId, DetailTitle, DetailDesc, DetailColId, DetailSprintId,
+                                        DetailPriority, DetailType, DetailPts, DetailAssigneeId, DetailDue, DetailLabels
+                                    ),
+                                    DetailSaving := false,
+                                    case maps:get(<<"ok">>, Res, false) of
+                                        true ->
+                                            Board := maps:get(<<"board">>, Res, Board),
+                                            Toast := (<<"Saved ", DetailCode/binary, ".">>),
+                                            lyn_ui:z_index_release(<<"modal">>, DrawerZ),
+                                            DrawerOpen := false;
+                                        false ->
+                                            DetailErr := maps:get(<<"error">>, Res, <<"Could not save task.">>)
+                                    end
+                                end}
+                            >
+                                <label class="field">
+                                    <span>Title</span>
+                                    <input type="text" value={DetailTitle} onInput={fun(E) -> DetailTitle := E.target.value end} required />
+                                </label>
+
+                                <label class="field">
+                                    <span>Description</span>
+                                    <textarea rows="3" value={DetailDesc} onInput={fun(E) -> DetailDesc := E.target.value end}></textarea>
+                                </label>
+
+                                <div class="form-grid-2">
+                                    <label class="field">
+                                        <span>Column</span>
+                                        <select value={integer_to_binary(DetailColId)} onChange={fun(E) -> DetailColId := binary_to_integer(E.target.value) end}>
+                                            {[
+                                                <option key={maps:get(<<"id">>, C)} value={integer_to_binary(maps:get(<<"id">>, C))}>
+                                                    {maps:get(<<"name">>, C)}
+                                                </option>
+                                                || C <- Columns
+                                            ]}
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Sprint</span>
+                                        <select value={integer_to_binary(DetailSprintId)} onChange={fun(E) -> DetailSprintId := binary_to_integer(E.target.value) end}>
+                                            <option value="0">Backlog (Unscheduled)</option>
+                                            {[
+                                                <option key={maps:get(<<"id">>, S)} value={integer_to_binary(maps:get(<<"id">>, S))}>
+                                                    {maps:get(<<"name">>, S)}
+                                                </option>
+                                                || S <- Sprints
+                                            ]}
+                                        </select>
+                                    </label>
+                                </div>
+
+                                <div class="form-grid-3">
+                                    <label class="field">
+                                        <span>Priority</span>
+                                        <select value={DetailPriority} onChange={fun(E) -> DetailPriority := E.target.value end}>
+                                            <option value="urgent">Urgent</option>
+                                            <option value="high">High</option>
+                                            <option value="medium">Medium</option>
+                                            <option value="low">Low</option>
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Type</span>
+                                        <select value={DetailType} onChange={fun(E) -> DetailType := E.target.value end}>
+                                            <option value="feature">Feature</option>
+                                            <option value="bug">Bug</option>
+                                            <option value="chore">Chore</option>
+                                            <option value="spike">Spike</option>
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Points</span>
+                                        <input type="number" min="0" max="40" value={integer_to_binary(DetailPts)} onInput={fun(E) -> DetailPts := binary_to_integer(E.target.value) end} />
+                                    </label>
+                                </div>
+
+                                <div class="form-grid-2">
+                                    <label class="field">
+                                        <span>Assignee</span>
+                                        <select value={integer_to_binary(DetailAssigneeId)} onChange={fun(E) -> DetailAssigneeId := binary_to_integer(E.target.value) end}>
+                                            <option value="0">Unassigned</option>
+                                            {[
+                                                <option key={maps:get(<<"id">>, U)} value={integer_to_binary(maps:get(<<"id">>, U))}>
+                                                    {maps:get(<<"name">>, U)}
+                                                </option>
+                                                || U <- Users
+                                            ]}
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Due Date</span>
+                                        <input type="date" value={DetailDue} onInput={fun(E) -> DetailDue := E.target.value end} />
+                                    </label>
+                                </div>
+
+                                <label class="field">
+                                    <span>Labels (comma-separated)</span>
+                                    <input type="text" value={DetailLabels} onInput={fun(E) -> DetailLabels := E.target.value end} placeholder="kanban, backend, ux" />
+                                </label>
+
+                                {case DetailErr =/= <<>> of
+                                    true -> <div class="alert alert-danger">{DetailErr}</div>;
+                                    false -> undefined
+                                end}
+
+                                <div class="row-between">
+                                    {case CanDeleteTask of
+                                        true ->
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-danger"
+                                                onClick={fun() ->
+                                                    Res = kanban_actions:delete_task(DetailId),
+                                                    case maps:get(<<"ok">>, Res, false) of
+                                                        true ->
+                                                            Board := maps:get(<<"board">>, Res, Board),
+                                                            Toast := (<<"Deleted ", DetailCode/binary, ".">>),
+                                                            lyn_ui:z_index_release(<<"modal">>, DrawerZ),
+                                                            DrawerOpen := false;
+                                                        false ->
+                                                            DetailErr := maps:get(<<"error">>, Res, <<"Delete failed.">>)
+                                                    end
+                                                end}
+                                            >
+                                                Delete Task
+                                            </button>;
+                                        false ->
+                                            <span></span>
+                                    end}
+                                    {case CanEditTask of
+                                        true ->
+                                            <button type="submit" class="btn btn-primary" disabled={DetailSaving}>
+                                                {case DetailSaving of true -> <<"Saving...">>; false -> <<"Save Changes">> end}
+                                            </button>;
+                                        false ->
+                                            undefined
+                                    end}
+                                </div>
+                            </form>
+
+                            <hr class="sep" />
+
+                            <section class="drawer-section">
+                                <h3>Subtask Checklist ({length(DetailChecklist)})</h3>
+                                <div class="checklist">
+                                    {[
+                                        <label key={Idx} class={classes([<<"check-row">>, {<<"done">>, maps:get(<<"done">>, Item, false)}])}>
+                                            <input
+                                                type="checkbox"
+                                                checked={maps:get(<<"done">>, Item, false)}
+                                                onChange={fun() ->
+                                                    Res = kanban_actions:toggle_checklist_item(DetailId, Idx),
+                                                    case maps:get(<<"ok">>, Res, false) of
+                                                        true ->
+                                                            DetailChecklist := maps:get(<<"checklist">>, Res, DetailChecklist),
+                                                            Board := maps:get(<<"board">>, Res, Board);
+                                                        false ->
+                                                            DetailErr := maps:get(<<"error">>, Res, <<"Update failed.">>)
+                                                    end
+                                                end}
+                                            />
+                                            <span>{maps:get(<<"text">>, Item, <<>>)}</span>
+                                        </label>
+                                        || {Idx, Item} <- lists:enumerate(0, DetailChecklist)
+                                    ]}
+                                </div>
+                                <form
+                                    class="inline-form"
+                                    onSubmit={fun(E) ->
+                                        E.preventDefault(),
+                                        Clean = string:trim(NewCheckText),
+                                        case Clean =/= <<>> of
+                                            false -> ok;
+                                            true ->
+                                                Res = kanban_actions:add_checklist_item(DetailId, Clean),
+                                                case maps:get(<<"ok">>, Res, false) of
+                                                    true ->
+                                                        DetailChecklist := maps:get(<<"checklist">>, Res, DetailChecklist),
+                                                        Board := maps:get(<<"board">>, Res, Board),
+                                                        NewCheckText := <<>>;
+                                                    false ->
+                                                        DetailErr := maps:get(<<"error">>, Res, <<"Could not add subtask.">>)
+                                                end
+                                        end
+                                    end}
+                                >
+                                    <input
+                                        type="text"
+                                        placeholder="Add subtask..."
+                                        value={NewCheckText}
+                                        onInput={fun(E) -> NewCheckText := E.target.value end}
+                                    />
+                                    <button type="submit" class="btn btn-sm btn-ghost">Add</button>
+                                </form>
+                            </section>
+
+                            <hr class="sep" />
+
+                            <section class="drawer-section">
+                                <div class="row-between">
+                                    <h3>Attachments ({length(DetailAttachments)})</h3>
+                                    <span class="small muted">Multipart upload + live progress</span>
+                                </div>
+                                <div class="upload-box">
+                                    <input
+                                        type="file"
+                                        disabled={UpLoading}
+                                        onChange={fun(E) ->
+                                            File = case E.target.files =/= undefined of
+                                                true -> E.target.files.item(0);
+                                                false -> undefined
+                                            end,
+                                            case File =/= undefined of
+                                                false -> ok;
+                                                true ->
+                                                    UpLoading := true,
+                                                    UpProgress := 35,
+                                                    UpErr := <<>>,
+                                                    UpDoneName := <<>>,
+                                                    Url = <<"/api/tasks/", (integer_to_binary(DetailId))/binary, "/attachments">>,
+                                                    fetch(Url, #{
+                                                        <<"method">> => <<"POST">>,
+                                                        <<"headers">> => #{
+                                                            <<"x-file-name">> => File.name,
+                                                            <<"content-type">> => File.type
+                                                        },
+                                                        <<"body">> => File
+                                                    }).then(fun() ->
+                                                        UpProgress := 100,
+                                                        UpDoneName := File.name,
+                                                        UpLoading := false
+                                                    end)
+                                            end
+                                        end}
+                                    />
+                                    {case UpLoading of
+                                        true ->
+                                            <div class="progress-track">
+                                                <div class="progress-fill" style={#{<<"width">> => <<(integer_to_binary(UpProgress))/binary, "%">>}}></div>
+                                            </div>;
+                                        false ->
+                                            undefined
+                                    end}
+                                    {case UpDoneName =/= <<>> of
+                                        true ->
+                                            <div class="row-between small ok-text">
+                                                <span>Uploaded {UpDoneName} (100%)</span>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm btn-ghost"
+                                                    onClick={fun() ->
+                                                        Fresh = kanban_actions:get_task_detail(DetailId),
+                                                        case maps:get(<<"ok">>, Fresh, false) of
+                                                            true -> DetailAttachments := maps:get(<<"attachments">>, Fresh, DetailAttachments);
+                                                            false -> ok
+                                                        end
+                                                    end}
+                                                >
+                                                    ↻ Refresh List
+                                                </button>
+                                            </div>;
+                                        false ->
+                                            undefined
+                                    end}
+                                    {case UpErr =/= <<>> of
+                                        true -> <div class="alert alert-danger">{UpErr}</div>;
+                                        false -> undefined
+                                    end}
+                                </div>
+                                {case length(DetailAttachments) > 0 of
+                                    true ->
+                                        <div class="att-list">
+                                            {[
+                                                <a key={maps:get(<<"id">>, A)} href={maps:get(<<"download_url">>, A)} class="att-item" data-reload>
+                                                    <span>📎 {maps:get(<<"file_name">>, A)}</span>
+                                                    <span class="small muted">{maps:get(<<"size_kb">>, A, 1)} KB</span>
+                                                </a>
+                                                || A <- DetailAttachments
+                                            ]}
+                                        </div>;
+                                    false ->
+                                        <div class="small muted">No files attached yet.</div>
+                                end}
+                            </section>
+
+                            <hr class="sep" />
+
+                            <section class="drawer-section">
+                                <h3>Discussion ({length(DetailComments)})</h3>
+                                <div class="comment-list">
+                                    {[
+                                        <div key={maps:get(<<"id">>, C)} class="comment-card">
+                                            <div class="row-between small">
+                                                <strong>{maps:get(<<"author">>, C)}</strong>
+                                                <span class="muted">{maps:get(<<"at">>, C)}</span>
+                                            </div>
+                                            <p>{maps:get(<<"body">>, C)}</p>
+                                        </div>
+                                        || C <- DetailComments
+                                    ]}
+                                </div>
+                                <form
+                                    class="inline-form"
+                                    onSubmit={fun(E) ->
+                                        E.preventDefault(),
+                                        Clean = string:trim(NewCommentText),
+                                        case Clean =/= <<>> of
+                                            false -> ok;
+                                            true ->
+                                                Res = kanban_actions:add_task_comment(DetailId, Clean),
+                                                case maps:get(<<"ok">>, Res, false) of
+                                                    true ->
+                                                        DetailComments := maps:get(<<"comments">>, Res, DetailComments),
+                                                        Board := maps:get(<<"board">>, Res, Board),
+                                                        NewCommentText := <<>>;
+                                                    false ->
+                                                        DetailErr := maps:get(<<"error">>, Res, <<"Could not post comment.">>)
+                                                end
+                                        end
+                                    end}
+                                >
+                                    <input
+                                        type="text"
+                                        placeholder="Write a comment..."
+                                        value={NewCommentText}
+                                        onInput={fun(E) -> NewCommentText := E.target.value end}
+                                    />
+                                    <button type="submit" class="btn btn-sm btn-primary">Post</button>
+                                </form>
+                            </section>
+                        </div>
+                    </div>
+                </div>;
+            false ->
+                undefined
+        end}
+
+        {case ColModalOpen of
+            true ->
+                <div
+                    class="modal-backdrop"
+                    style={#{<<"z-index">> => ColModalZ}}
+                    onClick={fun() ->
+                        lyn_ui:z_index_release(<<"modal">>, ColModalZ),
+                        ColModalOpen := false
+                    end}
+                >
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={fun(E) -> E.stopPropagation() end}>
+                        <div class="modal-head">
+                            <h2>{case ColEditId > 0 of true -> <<"Edit Column">>; false -> <<"Add Board Column">> end}</h2>
+                            <button
+                                type="button"
+                                class="icon-btn"
+                                onClick={fun() ->
+                                    lyn_ui:z_index_release(<<"modal">>, ColModalZ),
+                                    ColModalOpen := false
+                                end}
+                            >
+                                {CloseX}
+                            </button>
+                        </div>
+                        <form
+                            class="stack"
+                            onSubmit={fun(E) ->
+                                E.preventDefault(),
+                                ColErr := <<>>,
+                                Res = kanban_actions:save_board_column(ProjId, ColEditId, ColEditName, ColEditColor, ColEditWip),
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        Board := maps:get(<<"board">>, Res, Board),
+                                        Toast := case ColEditId > 0 of true -> <<"Column updated.">>; false -> <<"Column added to board.">> end,
+                                        lyn_ui:z_index_release(<<"modal">>, ColModalZ),
+                                        ColModalOpen := false;
+                                    false ->
+                                        ColErr := maps:get(<<"error">>, Res, <<"Could not save column.">>)
+                                end
+                            end}
+                        >
+                            <label class="field">
+                                <span>Column Name</span>
+                                <input type="text" value={ColEditName} onInput={fun(E) -> ColEditName := E.target.value end} placeholder="e.g. QA Testing" required />
+                            </label>
+                            <div class="form-grid-2">
+                                <label class="field">
+                                    <span>Accent Color</span>
+                                    <input type="color" value={ColEditColor} onInput={fun(E) -> ColEditColor := E.target.value end} />
+                                </label>
+                                <label class="field">
+                                    <span>WIP Limit (0 = unlimited)</span>
+                                    <input type="number" min="0" max="50" value={integer_to_binary(ColEditWip)} onInput={fun(E) -> ColEditWip := binary_to_integer(E.target.value) end} />
+                                </label>
+                            </div>
+                            {case ColErr =/= <<>> of
+                                true -> <div class="alert alert-danger">{ColErr}</div>;
+                                false -> undefined
+                            end}
+                            <div class="row-between">
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost"
+                                    onClick={fun() ->
+                                        lyn_ui:z_index_release(<<"modal">>, ColModalZ),
+                                        ColModalOpen := false
+                                    end}
+                                >
+                                    Cancel
+                                </button>
+                                <button type="submit" class="btn btn-primary">
+                                    {case ColEditId > 0 of true -> <<"Save Column">>; false -> <<"Create Column">> end}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>;
+            false ->
+                undefined
+        end}
+    </div>.

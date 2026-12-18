@@ -1,0 +1,534 @@
+-module(coop_approvals).
+
+%% Approvals Queue (`/approvals`): membership signups, staff loan reviews & disbursements,
+%% board high-value loan votes, petty cash voucher approvals, and loans awaiting co-makers.
+
+approvals_result(M, Res) ->
+    case maps:get(<<"ok">>, Res, false) of
+        true -> #{<<"ok">> => true, <<"data">> => coop_store:get_approvals_data(maps:get(<<"id">>, M))};
+        false -> Res
+    end.
+
+-rpc.
+submit_member_decision(TargetId, Decision) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> approvals_result(M, coop_store:approve_member_signup(maps:get(<<"id">>, M), TargetId, Decision))
+    end.
+
+-rpc.
+submit_staff_loan_decision(LoanId, Decision, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> approvals_result(M, coop_store:review_loan_staff(maps:get(<<"id">>, M), LoanId, Decision, Note))
+    end.
+
+-rpc.
+submit_board_loan_decision(LoanId, Vote, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> approvals_result(M, coop_store:review_loan_board(maps:get(<<"id">>, M), LoanId, Vote, Note))
+    end.
+
+-rpc.
+submit_disburse_loan(LoanId) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> approvals_result(M, coop_store:disburse_loan(maps:get(<<"id">>, M), LoanId))
+    end.
+
+-rpc.
+submit_petty_cash_action(VoucherId, Action) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> approvals_result(M, coop_store:action_petty_cash_voucher(maps:get(<<"id">>, M), VoucherId, Action, #{}))
+    end.
+
+-component.
+approvals_portal(Initial) ->
+    InitActor = maps:get(<<"actor">>, Initial, #{}),
+    Data = state(Initial),
+    ReviewNote = state(<<>>),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+
+    CanStaff = (maps:get(<<"isEmployee">>, InitActor, false) =:= true) orelse
+               (maps:get(<<"isDirector">>, InitActor, false) =:= true),
+    CanBoard = maps:get(<<"isDirector">>, InitActor, false) =:= true,
+    Dot = <<194, 183>>,
+    DotSep = <<32, 194, 183, 32>>,
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    PendingMembers = maps:get(<<"pendingMembers">>, Data, []),
+    StaffLoanQueue = maps:get(<<"staffLoanQueue">>, Data, []),
+    BoardLoanQueue = maps:get(<<"boardLoanQueue">>, Data, []),
+    PettyCashQueue = maps:get(<<"pettyCashQueue">>, Data, []),
+    AwaitingCoMakerLoans = maps:get(<<"awaitingCoMakerLoans">>, Data, []),
+    CoMakerRequests = maps:get(<<"coMakerRequests">>, Data, []),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case CanStaff of
+            false ->
+                <div class="alert alert-warning">
+                    You are viewing the Approvals Queue in read-only mode. Switch to an Employee (Marco / Sofia / David) or Board Director (Elena / Ramon) to approve items.
+                </div>;
+            true -> undefined
+        end}
+
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="card">
+            <div class="field" style="max-width:460px;">
+                <label for="app-note">Reviewer Remarks (Optional for loan approvals/rejections)</label>
+                <input id="app-note" value={ReviewNote} onInput={fun(E) -> ReviewNote := e_value(E) end} placeholder="e.g., CBU verified, approved for release" />
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">1. Pending Membership Signups ({length(PendingMembers)})</h2>
+                    <div class="card-sub">New member applications awaiting approval before activation</div>
+                </div>
+            </div>
+            {case length(PendingMembers) =:= 0 of
+                true ->
+                    <div class="empty-state">No pending membership applications.</div>;
+                false ->
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Code</th>
+                                    <th>Applicant</th>
+                                    <th>Email / Dept</th>
+                                    <th class="num">CBU Pledge</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"id">>, Pm)}>
+                                        <td class="mono">{maps:get(<<"memberCode">>, Pm)}</td>
+                                        <td><strong>{maps:get(<<"name">>, Pm)}</strong></td>
+                                        <td>{maps:get(<<"email">>, Pm)} {Dot} {maps:get(<<"department">>, Pm)}</td>
+                                        <td class="num">₱{Fmt(maps:get(<<"pledgedShareCapital">>, Pm, 0))}</td>
+                                        <td>
+                                            {case CanStaff of
+                                                true ->
+                                                    <div class="row-actions">
+                                                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_approvals:submit_member_decision(maps:get(<<"id">>, Pm), <<"approve">>),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                true ->
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Member approved & initial CBU credited!">>,
+                                                                    Data := maps:get(<<"data">>, Res);
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Action failed.">>)
+                                                            end
+                                                        end}>Approve & Activate</button>
+                                                        <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_approvals:submit_member_decision(maps:get(<<"id">>, Pm), <<"reject">>),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                true ->
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Membership application rejected.">>,
+                                                                    Data := maps:get(<<"data">>, Res);
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Action failed.">>)
+                                                            end
+                                                        end}>Reject</button>
+                                                    </div>;
+                                                false ->
+                                                    <span class="badge badge-warning">Pending Staff</span>
+                                            end}
+                                        </td>
+                                    </tr>
+                                    || Pm <- PendingMembers
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+            end}
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">2. Staff Loan Review & Disbursement ({length(StaffLoanQueue)})</h2>
+                    <div class="card-sub">Loans that passed co-maker consent and await Credit Officer approval or disbursement</div>
+                </div>
+            </div>
+            {case length(StaffLoanQueue) =:= 0 of
+                true ->
+                    <div class="empty-state">No loans awaiting staff review or disbursement.</div>;
+                false ->
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Loan #</th>
+                                    <th>Borrower</th>
+                                    <th>Type</th>
+                                    <th class="num">Amount</th>
+                                    <th>Status</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"id">>, L)}>
+                                        <td class="mono">{maps:get(<<"loanNumber">>, L)}</td>
+                                        <td>{maps:get(<<"memberName">>, L)}</td>
+                                        <td>{maps:get(<<"configName">>, L)}</td>
+                                        <td class="num">₱{Fmt(maps:get(<<"principal">>, L, 0))}</td>
+                                        <td><span class="badge badge-info">{maps:get(<<"status">>, L)}</span></td>
+                                        <td>
+                                            {case CanStaff of
+                                                false ->
+                                                    <span class="muted">Staff required</span>;
+                                                true ->
+                                                    case maps:get(<<"status">>, L) of
+                                                        <<"pending_staff">> ->
+                                                            <div class="row-actions">
+                                                                <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                                    Busy := true,
+                                                                    Res = coop_approvals:submit_staff_loan_decision(maps:get(<<"id">>, L), <<"approve">>, ReviewNote),
+                                                                    Busy := false,
+                                                                    case maps:get(<<"ok">>, Res, false) of
+                                                                        true ->
+                                                                            ReviewNote := <<>>,
+                                                                            FeedbackTone := <<"success">>,
+                                                                            Feedback := <<"Loan reviewed and forwarded!">>,
+                                                                            Data := maps:get(<<"data">>, Res);
+                                                                        false ->
+                                                                            FeedbackTone := <<"danger">>,
+                                                                            Feedback := maps:get(<<"error">>, Res, <<"Review failed.">>)
+                                                                    end
+                                                                end}>Approve</button>
+                                                                <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                                    Busy := true,
+                                                                    Res = coop_approvals:submit_staff_loan_decision(maps:get(<<"id">>, L), <<"reject">>, ReviewNote),
+                                                                    Busy := false,
+                                                                    case maps:get(<<"ok">>, Res, false) of
+                                                                        true ->
+                                                                            ReviewNote := <<>>,
+                                                                            FeedbackTone := <<"success">>,
+                                                                            Feedback := <<"Loan rejected.">>,
+                                                                            Data := maps:get(<<"data">>, Res);
+                                                                        false ->
+                                                                            FeedbackTone := <<"danger">>,
+                                                                            Feedback := maps:get(<<"error">>, Res, <<"Review failed.">>)
+                                                                    end
+                                                                end}>Reject</button>
+                                                            </div>;
+                                                        <<"approved">> ->
+                                                            <button type="button" class="btn btn-accent btn-sm" disabled={Busy} onClick={fun() ->
+                                                                Busy := true,
+                                                                Res = coop_approvals:submit_disburse_loan(maps:get(<<"id">>, L)),
+                                                                Busy := false,
+                                                                case maps:get(<<"ok">>, Res, false) of
+                                                                    true ->
+                                                                        FeedbackTone := <<"success">>,
+                                                                        Feedback := <<"Loan disbursed and amortization schedule generated!">>,
+                                                                        Data := maps:get(<<"data">>, Res);
+                                                                    false ->
+                                                                        FeedbackTone := <<"danger">>,
+                                                                        Feedback := maps:get(<<"error">>, Res, <<"Disbursement failed.">>)
+                                                                end
+                                                            end}>Disburse Funds / Release</button>;
+                                                        _ ->
+                                                            <span class="muted">Staff required</span>
+                                                    end
+                                            end}
+                                        </td>
+                                    </tr>
+                                    || L <- StaffLoanQueue
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+            end}
+        </div>
+
+        <div class="grid grid-2">
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">3. Board Loan Queue ({length(BoardLoanQueue)})</h2>
+                        <div class="card-sub">High-value loans requiring Board of Directors quorum</div>
+                    </div>
+                    <a class="btn btn-sm" href="/board">Board Portal</a>
+                </div>
+                {case length(BoardLoanQueue) =:= 0 of
+                    true ->
+                        <div class="empty-state">No loans currently awaiting Board vote.</div>;
+                    false ->
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Loan #</th>
+                                        <th>Borrower</th>
+                                        <th class="num">Amount</th>
+                                        <th>Votes</th>
+                                        <th>Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={maps:get(<<"id">>, L)}>
+                                            <td class="mono">{maps:get(<<"loanNumber">>, L)}</td>
+                                            <td>{maps:get(<<"memberName">>, L)}</td>
+                                            <td class="num">₱{Fmt(maps:get(<<"principal">>, L, 0))}</td>
+                                            <td><span class="badge">{length(maps:get(<<"boardVotes">>, L, []))} cast</span></td>
+                                            <td>
+                                                {case CanBoard of
+                                                    true ->
+                                                        <div class="row-actions">
+                                                            <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                                Busy := true,
+                                                                Res = coop_approvals:submit_board_loan_decision(maps:get(<<"id">>, L), <<"approve">>, ReviewNote),
+                                                                Busy := false,
+                                                                case maps:get(<<"ok">>, Res, false) of
+                                                                    true ->
+                                                                        ReviewNote := <<>>,
+                                                                        FeedbackTone := <<"success">>,
+                                                                        Feedback := <<"Board vote recorded.">>,
+                                                                        Data := maps:get(<<"data">>, Res);
+                                                                    false ->
+                                                                        FeedbackTone := <<"danger">>,
+                                                                        Feedback := maps:get(<<"error">>, Res, <<"Board vote failed.">>)
+                                                                end
+                                                            end}>Vote Approve</button>
+                                                            <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                                Busy := true,
+                                                                Res = coop_approvals:submit_board_loan_decision(maps:get(<<"id">>, L), <<"reject">>, ReviewNote),
+                                                                Busy := false,
+                                                                case maps:get(<<"ok">>, Res, false) of
+                                                                    true ->
+                                                                        ReviewNote := <<>>,
+                                                                        FeedbackTone := <<"success">>,
+                                                                        Feedback := <<"Board vote recorded.">>,
+                                                                        Data := maps:get(<<"data">>, Res);
+                                                                    false ->
+                                                                        FeedbackTone := <<"danger">>,
+                                                                        Feedback := maps:get(<<"error">>, Res, <<"Board vote failed.">>)
+                                                                end
+                                                            end}>Vote Reject</button>
+                                                        </div>;
+                                                    false ->
+                                                        <span class="muted">Directors only</span>
+                                                end}
+                                            </td>
+                                        </tr>
+                                        || L <- BoardLoanQueue
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                end}
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">4. Petty Cash Approvals ({length(PettyCashQueue)})</h2>
+                        <div class="card-sub">Vouchers awaiting approval or cash release</div>
+                    </div>
+                    <a class="btn btn-sm" href="/petty-cash">Petty Cash</a>
+                </div>
+                {case length(PettyCashQueue) =:= 0 of
+                    true ->
+                        <div class="empty-state">No pending petty cash vouchers.</div>;
+                    false ->
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Voucher</th>
+                                        <th>Payee</th>
+                                        <th class="num">Amount</th>
+                                        <th>Status</th>
+                                        <th>Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={maps:get(<<"id">>, V)}>
+                                            <td class="mono">{maps:get(<<"voucherNo">>, V)}</td>
+                                            <td>{maps:get(<<"payee">>, V)}</td>
+                                            <td class="num">₱{Fmt(maps:get(<<"amount">>, V, 0))}</td>
+                                            <td><span class="badge badge-warning">{maps:get(<<"status">>, V)}</span></td>
+                                            <td>
+                                                {case CanStaff of
+                                                    false -> undefined;
+                                                    true ->
+                                                        case maps:get(<<"status">>, V) of
+                                                            <<"requested">> ->
+                                                                <div class="row-actions">
+                                                                    <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                                        Busy := true,
+                                                                        Res = coop_approvals:submit_petty_cash_action(maps:get(<<"id">>, V), <<"approve">>),
+                                                                        Busy := false,
+                                                                        case maps:get(<<"ok">>, Res, false) of
+                                                                            true ->
+                                                                                FeedbackTone := <<"success">>,
+                                                                                Feedback := <<"Petty cash voucher updated (approve).">>,
+                                                                                Data := maps:get(<<"data">>, Res);
+                                                                            false ->
+                                                                                FeedbackTone := <<"danger">>,
+                                                                                Feedback := maps:get(<<"error">>, Res, <<"Petty cash action failed.">>)
+                                                                        end
+                                                                    end}>Approve</button>
+                                                                    <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                                        Busy := true,
+                                                                        Res = coop_approvals:submit_petty_cash_action(maps:get(<<"id">>, V), <<"reject">>),
+                                                                        Busy := false,
+                                                                        case maps:get(<<"ok">>, Res, false) of
+                                                                            true ->
+                                                                                FeedbackTone := <<"success">>,
+                                                                                Feedback := <<"Petty cash voucher updated (reject).">>,
+                                                                                Data := maps:get(<<"data">>, Res);
+                                                                            false ->
+                                                                                FeedbackTone := <<"danger">>,
+                                                                                Feedback := maps:get(<<"error">>, Res, <<"Petty cash action failed.">>)
+                                                                        end
+                                                                    end}>Reject</button>
+                                                                </div>;
+                                                            <<"approved">> ->
+                                                                <button type="button" class="btn btn-accent btn-sm" disabled={Busy} onClick={fun() ->
+                                                                    Busy := true,
+                                                                    Res = coop_approvals:submit_petty_cash_action(maps:get(<<"id">>, V), <<"disburse">>),
+                                                                    Busy := false,
+                                                                    case maps:get(<<"ok">>, Res, false) of
+                                                                        true ->
+                                                                            FeedbackTone := <<"success">>,
+                                                                            Feedback := <<"Petty cash voucher updated (disburse).">>,
+                                                                            Data := maps:get(<<"data">>, Res);
+                                                                        false ->
+                                                                            FeedbackTone := <<"danger">>,
+                                                                            Feedback := maps:get(<<"error">>, Res, <<"Petty cash action failed.">>)
+                                                                    end
+                                                                end}>Disburse</button>;
+                                                            _ -> undefined
+                                                        end
+                                                end}
+                                            </td>
+                                        </tr>
+                                        || V <- PettyCashQueue
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                end}
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <h2 class="card-title">5. Loans Awaiting Co-Maker Acceptance ({length(AwaitingCoMakerLoans)})</h2>
+            </div>
+            {case length(AwaitingCoMakerLoans) =:= 0 of
+                true ->
+                    <div class="empty-state">No loans blocked on co-makers.</div>;
+                false ->
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Loan #</th>
+                                    <th>Borrower</th>
+                                    <th>Product</th>
+                                    <th class="num">Amount</th>
+                                    <th>Co-Maker Status</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"id">>, L)}>
+                                        <td class="mono">{maps:get(<<"loanNumber">>, L)}</td>
+                                        <td>{maps:get(<<"memberName">>, L)}</td>
+                                        <td>{maps:get(<<"configName">>, L)}</td>
+                                        <td class="num">₱{Fmt(maps:get(<<"principal">>, L, 0))}</td>
+                                        <td>
+                                            {iolist_to_binary(lists:join(DotSep, [
+                                                <<(maps:get(<<"coMakerName">>, Cm))/binary, ": ", (maps:get(<<"status">>, Cm))/binary>>
+                                                || Cm <- lists:filter(fun(C) -> maps:get(<<"loanId">>, C) =:= maps:get(<<"id">>, L) end, CoMakerRequests)
+                                            ]))}
+                                        </td>
+                                    </tr>
+                                    || L <- AwaitingCoMakerLoans
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+            end}
+        </div>
+    </div>.
+
+-page("/approvals").
+approvals() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_approvals_data(maps:get(<<"id">>, M)),
+            <Shell
+                title="Approvals Queue"
+                subtitle="Membership signups, loan reviews, disbursements & petty cash approvals"
+                activePath="/approvals"
+                member={maps:get(<<"actor">>, Data)}
+                badges={coop_auth:member_badges(maps:get(<<"id">>, M))}
+            >
+                <ApprovalsPortal initial={Data} />
+            </Shell>
+    end.

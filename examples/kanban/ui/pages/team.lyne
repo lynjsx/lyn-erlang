@@ -1,0 +1,138 @@
+-module(kanban_team).
+-page("/team").
+
+team() ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    UserRole = case User of
+        undefined -> <<>>;
+        _ -> string:lowercase(lyn:to_bin(maps:get(<<"role">>, User, <<>>)))
+    end,
+    IsLead = UserRole =:= <<"admin">> orelse UserRole =:= <<"lead">>,
+    DefaultEmail = case User of
+        undefined -> <<"maya@sprintflow.io">>;
+        _ -> lyn:to_bin(maps:get(<<"email">>, User, <<"maya@sprintflow.io">>))
+    end,
+
+    Team = state(kanban_actions:load_team_workload()),
+    Toast = context(<<"toast">>, <<>>),
+    Recipient = state(DefaultEmail),
+    Sending = state(false),
+    MailErr = state(<<>>),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+
+    lyn_page:title(<<"Team Workload & Email Digest — SprintFlow">>),
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <h1>Team Capacity & Digest</h1>
+                <p class="muted">
+                    Live story-point utilization{DotSep}{maps:get(<<"unassignedCount">>, Team, 0)} unassigned task(s) ({maps:get(<<"unassignedPts">>, Team, 0)} pts)
+                </p>
+            </div>
+        </header>
+
+        <section class="team-grid">
+            {[
+                begin
+                    Status = maps:get(<<"status">>, M, <<"available">>),
+                    UtilPct = maps:get(<<"utilization_pct">>, M, 0),
+                    BarPct = min(100, UtilPct),
+                    <article key={maps:get(<<"id">>, M)} class="panel">
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <div class="avatar" style={#{<<"background">> => maps:get(<<"avatar_color">>, M, <<"#6366f1">>)}}>
+                                    {string:uppercase(string:slice(maps:get(<<"name">>, M, <<"?">>), 0, 2))}
+                                </div>
+                                <div>
+                                    <strong>{maps:get(<<"name">>, M)}</strong>
+                                    <div class="small muted">{maps:get(<<"title">>, M)}</div>
+                                </div>
+                            </div>
+                            <span class={classes([<<"pill">>, <<"pill-", Status/binary>>])}>{string:uppercase(Status)}</span>
+                        </div>
+
+                        <div class="util-bar-wrap">
+                            <div class="row-between small">
+                                <span>Active Load</span>
+                                <strong>{maps:get(<<"open_pts">>, M, 0)} / {maps:get(<<"capacity_pts">>, M, 20)} pts ({UtilPct}%)</strong>
+                            </div>
+                            <div class="progress-track">
+                                <div
+                                    class={classes([<<"progress-fill">>, {<<"fill-danger">>, UtilPct > 100}])}
+                                    style={#{<<"width">> => <<(integer_to_binary(BarPct))/binary, "%">>}}
+                                ></div>
+                            </div>
+                        </div>
+
+                        <div class="row-between small muted">
+                            <span>{maps:get(<<"open_tasks">>, M, 0)} open{DotSep}{maps:get(<<"done_pts">>, M, 0)} pts done</span>
+                            <span>{maps:get(<<"urgent">>, M, 0)} urgent{DotSep}{maps:get(<<"bugs">>, M, 0)} bugs</span>
+                        </div>
+                    </article>
+                end
+                || M <- maps:get(<<"members">>, Team, [])
+            ]}
+        </section>
+
+        <section class="panel">
+            <div class="row-between">
+                <div>
+                    <h2>Queueable Email Digest (Lyn Mailer + Queue)</h2>
+                    <p class="small muted">
+                        Dispatches an HTML + plain-text workload digest via <code>lyn_mail:queue/1</code> ({maps:get(<<"sentDigestsCount">>, Team, 0)} sent to dev mail log)
+                    </p>
+                </div>
+            </div>
+
+            {case IsLead of
+                true ->
+                    <form
+                        class="inline-form"
+                        onSubmit={fun(E) ->
+                            E.preventDefault(),
+                            Sending := true,
+                            MailErr := <<>>,
+                            Res = kanban_actions:send_sprint_digest(Recipient),
+                            Sending := false,
+                            case maps:get(<<"ok">>, Res, false) of
+                                true ->
+                                    Team := maps:get(<<"team">>, Res, Team),
+                                    Jid = integer_to_binary(maps:get(<<"jobId">>, Res, 0)),
+                                    ToAddr = maps:get(<<"to">>, Res, Recipient),
+                                    Toast := (<<"Queued & delivered Sprint Digest email (#", Jid/binary, ") to ", ToAddr/binary, "!">>);
+                                false ->
+                                    MailErr := maps:get(<<"error">>, Res, <<"Could not send digest.">>)
+                            end
+                        end}
+                    >
+                        <input
+                            type="email"
+                            value={Recipient}
+                            onInput={fun(E) -> Recipient := E.target.value end}
+                            placeholder="recipient@sprintflow.io"
+                            required
+                        />
+                        <button type="submit" class="btn btn-primary" disabled={Sending}>
+                            {case Sending of true -> <<"Sending...">>; false -> <<"✉ Send Digest Email">> end}
+                        </button>
+                    </form>;
+                false ->
+                    <p class="small muted">Switch to Admin or Lead role in the sidebar to trigger team digest emails.</p>
+            end}
+
+            {case MailErr =/= <<>> of
+                true -> <div class="alert alert-danger">{MailErr}</div>;
+                false -> undefined
+            end}
+
+            {case maps:get(<<"lastDigest">>, Team, <<>>) =/= <<>> of
+                true -> <pre class="mail-preview">{maps:get(<<"lastDigest">>, Team, <<>>)}</pre>;
+                false -> undefined
+            end}
+        </section>
+    </div>.

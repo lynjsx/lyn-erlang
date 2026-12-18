@@ -1,0 +1,13 @@
+-module(forum_login).
+
+-page("/login").
+login(ReqParams) ->
+    Next = forum_format:safe_next(maps:get(<<"next">>, ReqParams, <<"/">>)),
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:title(forum_format:page_title(<<"Sign in">>)),
+            <div class="auth-page">{forum_auth:login_form(#{<<"next">> => Next})}</div>;
+        _User ->
+            lyn_page:redirect(Next),
+            <div />
+    end.

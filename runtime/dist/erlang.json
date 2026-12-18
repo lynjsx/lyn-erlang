@@ -1,0 +1,553 @@
+{
+ "params": "{php,global,entriesOf,fromEntries,isArrayLike,isNumericString,isPlainObject,keysOf,raw,setKey,toNumber,typeName,utf8Length,valuesOf,delKey,toJson,parseJson}",
+ "helpers": {
+  "erlRound": "function erlRound(o,t){const n=t||0,r=Math.pow(10,n),a=Math.abs(o)*r,e=Number(a.toPrecision(15)),u=Math.floor(e+.5)/r;return o<0?-u:u}",
+  "zState": "function zState(){return global.__lynZ||(global.__lynZ={layers:{base:0,sticky:100,dropdown:200,overlay:300,drawer:400,modal:500,popover:600,toast:700,tooltip:800},stacks:{}}),global.__lynZ}",
+  "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch{}}return[]}",
+  "permMatches": "function permMatches(t,r){const i=String(r||\"\").trim().toLowerCase();if(!i)return!1;for(const r of t){const t=String(r||\"\").trim().toLowerCase();if(t){if(\"*\"===t||t===i)return!0;if(t.endsWith(\".*\")&&i.startsWith(t.slice(0,-1)))return!0;if(t.endsWith(\":*\")&&i.startsWith(t.slice(0,-1)))return!0}}return!1}",
+  "safeKey": "function safeKey(t){const o=String(t);return\"__proto__\"===o||\"constructor\"===o||\"prototype\"===o}",
+  "toList": "function toList(r){return null==r?[]:Array.isArray(r)?r:\"object\"==typeof r?entriesOf(r):[]}",
+  "deepEq": "function deepEq(r,e){if(r===e)return!0;if(null===r||null===e||void 0===r||void 0===e)return r==e;if(\"object\"!=typeof r||\"object\"!=typeof e)return!1;if(Array.isArray(r)!==Array.isArray(e))return!1;if(Array.isArray(r)){if(r.length!==e.length)return!1;for(let t=0;t<r.length;t++)if(!deepEq(r[t],e[t]))return!1;return!0}const t=keysOf(r),n=keysOf(e);if(t.length!==n.length)return!1;for(const n of t)if(!Object.prototype.hasOwnProperty.call(e,n)||!deepEq(r[n],e[n]))return!1;return!0}",
+  "rank": "function rank(r){return\"number\"==typeof r?0:null==r||\"boolean\"==typeof r?1:Array.isArray(r)?3:\"object\"==typeof r?2:4}",
+  "erlCmp": "function erlCmp(r,n){const t=rank(r),e=rank(n);if(t!==e)return t-e;if(0===t)return r-n;if(1===t)return erlCmp(null==r?\"undefined\":String(r),null==n?\"undefined\":String(n));if(3===t){for(let t=0;t<r.length&&t<n.length;t++){const e=erlCmp(r[t],n[t]);if(0!==e)return e}return r.length-n.length}if(2===t){const t=keysOf(r).map(String).sort(erlCmp),e=keysOf(n).map(String).sort(erlCmp);return t.length-e.length||erlCmp(t,e)||erlCmp(t.map(n=>r[n]),e.map(r=>n[r]))}if(r===n)return 0;const l=Array.from(r),f=Array.from(n);for(let r=0;r<l.length&&r<f.length;r++){const n=l[r].codePointAt(0)-f[r].codePointAt(0);if(0!==n)return n}return l.length-f.length}"
+ },
+ "functions": {
+  "erl_truthy": "erl_truthy:l=>!1!==l&&null!=l&&\"undefined\"!==l&&\"nil\"!==l&&\"\"!==l",
+  "erl_eq": "erl_eq:(e,q)=>deepEq(e,q)",
+  "erl_neq": "erl_neq:(e,q)=>!deepEq(e,q)",
+  "erl_lt": "erl_lt:(l,r)=>erlCmp(l,r)<0",
+  "erl_le": "erl_le:(e,l)=>erlCmp(e,l)<=0",
+  "erl_gt": "erl_gt:(r,e)=>erlCmp(r,e)>0",
+  "erl_ge": "erl_ge:(e,r)=>erlCmp(e,r)>=0",
+  "erl_guard": "erl_guard(r){try{return!0===r()}catch(r){if(r&&r.erl)return!1;throw r}}",
+  "erl_no_match": "erl_no_match(o,r){throw new Error(o+(arguments.length>1?\": no match for \"+toJson(raw(r)):\"\"))}",
+  "erl_error": "erl_error(r){throw Object.assign(new Error(toJson(raw(r))),{erl:[\"error\",r]})}",
+  "erl_throw": "erl_throw(r){throw Object.assign(new Error(toJson(raw(r))),{erl:[\"throw\",r]})}",
+  "erl_class": "erl_class:r=>r&&r.erl?r.erl[0]:\"error\"",
+  "erl_reason": "erl_reason:e=>e&&e.erl?e.erl[1]:e&&void 0!==e.message?e.message:e",
+  "erl_divide": "erl_divide:(r,e)=>(0===Number(e)&&php.erl_error(\"badarith\"),r/e)",
+  "lyn_param": "lyn_param:(o,t)=>null!==o&&\"object\"==typeof o&&Object.prototype.hasOwnProperty.call(o,t)?o[t]:o",
+  "erl_concat": "erl_concat:(l,n)=>(null==l?\"\":String(l))+(null==n?\"\":String(n))",
+  "erl_list_concat": "erl_list_concat(r,t){if(\"string\"==typeof r&&\"string\"==typeof t)return r+t;const n=Array.isArray(r)?r:null==r?[]:[r],a=Array.isArray(t)?t:null==t?[]:[t];return n.concat(a)}",
+  "erl_list_sub": "erl_list_sub(r,s){const e=Array.isArray(r)?r.slice():[],i=Array.isArray(s)?s:[];for(const r of i){const s=e.findIndex(s=>deepEq(s,r));-1!==s&&e.splice(s,1)}return e}",
+  "erl_cons": "erl_cons:(r,a)=>[r,...Array.isArray(a)?a:[]]",
+  "erl_get": "erl_get(r,e,n){if(null==r)return void 0===n?null:n;if(Array.isArray(r)&&\"number\"==typeof e&&Number.isInteger(e)){const l=e<0?r.length+e:e;return l>=0&&l<r.length?r[l]:void 0===n?null:n}if(safeKey(e))return void 0===n?null:n;const l=php.at(r,e);return void 0===l?void 0===n?null:n:l}",
+  "erl_map_update": "erl_map_update(e,r){const t={};if(e&&\"object\"==typeof e&&!Array.isArray(e))for(const[r,f]of entriesOf(e))safeKey(r)||setKey(t,r,f);if(r&&\"object\"==typeof r&&!Array.isArray(r))for(const[e,f]of entriesOf(r))safeKey(e)||setKey(t,e,f);return t}",
+  "to_string": "to_string:r=>null==r||\"undefined\"===r?\"\":\"boolean\"==typeof r?r?\"true\":\"false\":Array.isArray(r)?php.iolist_to_binary(r):\"number\"==typeof r?php.strval(r):String(r)",
+  "iolist_to_binary": "iolist_to_binary:i=>null==i?\"\":Array.isArray(i)?i.map(i=>php.iolist_to_binary(i)).join(\"\"):String(i)",
+  "integer_to_binary": "integer_to_binary:(r,t)=>Math.trunc(Number(r)||0).toString(t||10).toUpperCase()",
+  "integer_to_list": "integer_to_list:(t,r)=>Math.trunc(Number(t)||0).toString(r||10).toUpperCase()",
+  "binary_to_integer": "binary_to_integer(r,t){const a=php.iolist_to_binary(r);return(void 0===t||10===t?/^[+-]?\\d+$/:/^[+-]?[0-9a-z]+$/i).test(a)&&!Number.isNaN(parseInt(a,t||10))||php.erl_error(\"badarg\"),parseInt(a,t||10)}",
+  "list_to_integer": "list_to_integer:(t,e)=>php.binary_to_integer(t,e)",
+  "float_to_binary": "float_to_binary(r,a){const t=Number(r)||0;if(Array.isArray(a))for(const r of a)if(Array.isArray(r)&&\"decimals\"===r[0])return t.toFixed(Math.max(0,Math.trunc(Number(r[1])||0)));return String(t)}",
+  "binary_to_float": "binary_to_float:r=>(/^[+-]?\\d+\\.\\d+(?:[eE][+-]?\\d+)?$/.test(php.iolist_to_binary(r))||php.erl_error(\"badarg\"),parseFloat(r))",
+  "atom_to_binary": "atom_to_binary:a=>null==a?\"\":String(a)",
+  "binary_to_atom": "binary_to_atom:a=>php.strval(a)",
+  "list_to_binary": "list_to_binary:i=>php.iolist_to_binary(i)",
+  "binary_to_list": "binary_to_list:r=>Array.from(php.strval(r))",
+  "length": "length:r=>Array.isArray(r)?r.length:php.erl_error(\"badarg\")",
+  "byte_size": "byte_size:r=>\"string\"==typeof r?utf8Length(r):php.erl_error(\"badarg\")",
+  "map_size": "map_size:e=>isPlainObject(e)?keysOf(e).length:php.erl_error(\"badmap\")",
+  "tuple_size": "tuple_size:r=>Array.isArray(r)?r.length:php.erl_error(\"badarg\")",
+  "element": "element:(r,e)=>Array.isArray(e)&&Number.isInteger(r)&&r>0&&r<=e.length?e[r-1]:php.erl_error(\"badarg\")",
+  "hd": "hd:r=>Array.isArray(r)&&r.length?r[0]:php.erl_error(\"badarg\")",
+  "tl": "tl:r=>Array.isArray(r)&&r.length?r.slice(1):php.erl_error(\"badarg\")",
+  "abs": "abs:a=>Math.abs(Number(a)||0)",
+  "round": "round:(r,o)=>erlRound(Number(r)||0,o||0)",
+  "trunc": "trunc:r=>Math.trunc(Number(r)||0)",
+  "floor": "floor:o=>Math.floor(Number(o)||0)",
+  "ceil": "ceil:e=>Math.ceil(Number(e)||0)",
+  "min": "min:(m,r)=>erlCmp(m,r)<=0?m:r",
+  "max": "max:(a,m)=>erlCmp(a,m)>=0?a:m",
+  "rem": "rem:(r,e)=>Number.isInteger(r)&&Number.isInteger(e)&&0!==e?r%e+0:php.erl_error(\"badarith\")",
+  "div": "div:(r,e)=>Number.isInteger(r)&&Number.isInteger(e)&&0!==e?Math.trunc(r/e)+0:php.erl_error(\"badarith\")",
+  "is_binary": "is_binary:i=>\"string\"==typeof i",
+  "is_integer": "is_integer:e=>\"number\"==typeof e&&Number.isInteger(e)",
+  "is_float": "is_float:e=>\"number\"==typeof e&&!Number.isInteger(e)",
+  "is_number": "is_number:e=>\"number\"==typeof e&&!Number.isNaN(e)",
+  "is_boolean": "is_boolean:o=>\"boolean\"==typeof o",
+  "is_list": "is_list:r=>Array.isArray(r)",
+  "is_map": "is_map:a=>isPlainObject(a)",
+  "is_tuple": "is_tuple:r=>Array.isArray(r)",
+  "is_atom": "is_atom:o=>\"string\"==typeof o||\"boolean\"==typeof o||null===o",
+  "lists_map": "lists_map:(a,s)=>toList(s).map(s=>a(s))",
+  "lists_filter": "lists_filter:(t,r)=>toList(r).filter(r=>php.erl_truthy(t(r)))",
+  "lists_filtermap": "lists_filtermap(r,s){const t=[];for(const o of toList(s)){const s=r(o);!0===s?t.push(o):Array.isArray(s)&&\"true\"===s[0]&&t.push(s[1])}return t}",
+  "lists_foldl": "lists_foldl(o,t,l){let r=t;for(const t of toList(l))r=o(t,r);return r}",
+  "lists_foldr": "lists_foldr(t,l,o){let r=l;const e=toList(o);for(let l=e.length-1;l>=0;l--)r=t(e[l],r);return r}",
+  "lists_any": "lists_any:(t,s)=>toList(s).some(s=>php.erl_truthy(t(s)))",
+  "lists_all": "lists_all:(t,l)=>toList(l).every(l=>php.erl_truthy(t(l)))",
+  "lists_member": "lists_member:(e,s)=>toList(s).some(s=>deepEq(s,e))",
+  "lists_nth": "lists_nth(t,n){const r=toList(n),l=Math.trunc(Number(t)||1)-1;return l>=0&&l<r.length?r[l]:null}",
+  "lists_nthtail": "lists_nthtail:(t,a)=>toList(a).slice(Math.max(0,Math.trunc(Number(t)||0)))",
+  "lists_reverse": "lists_reverse(e,s){const t=toList(e).slice().reverse();return void 0!==s?t.concat(toList(s)):t}",
+  "lists_sort": "lists_sort(t,r){const o=\"function\"==typeof t,s=o?t:null,l=toList(o?r:t).slice();return s?l.sort((t,r)=>php.erl_truthy(s(t,r))?-1:1):l.sort(erlCmp)}",
+  "lists_usort": "lists_usort(s,t){const o=php.lists_sort(s,t),r=[];for(const s of o)r.length&&deepEq(r[r.length-1],s)||r.push(s);return r}",
+  "lists_zip": "lists_zip(t,s){const i=toList(s);return toList(t).map((t,s)=>[t,i[s]])}",
+  "lists_keysort": "lists_keysort(t,r){const s=Math.trunc(Number(t)||1)-1;return toList(r).slice().sort((t,r)=>erlCmp(t[s],r[s]))}",
+  "lists_duplicate": "lists_duplicate:(a,r)=>new Array(Math.max(0,Math.trunc(Number(a)||0))).fill(r)",
+  "lists_concat": "lists_concat:t=>toList(t).map(t=>php.to_string(t)).join(\"\")",
+  "lists_uniq": "lists_uniq(o){const s=[];for(const t of toList(o))s.some(o=>deepEq(o,t))||s.push(t);return s}",
+  "lists_flatten": "lists_flatten:t=>toList(t).flat(1/0)",
+  "lists_append": "lists_append(t,o){if(void 0!==o)return toList(t).concat(toList(o));const s=[];for(const o of toList(t))for(const t of toList(o))s.push(t);return s}",
+  "lists_flatmap": "lists_flatmap(o,t){const s=[];for(const f of toList(t))for(const t of toList(o(f)))s.push(t);return s}",
+  "lists_foreach": "lists_foreach(o,r){for(const t of toList(r))o(t);return\"ok\"}",
+  "lists_sublist": "lists_sublist(t,r,a){const s=toList(t);if(void 0===a)return s.slice(0,Math.max(0,Math.trunc(Number(r)||0)));const u=Math.max(0,Math.trunc(Number(r)||1)-1);return s.slice(u,u+Math.max(0,Math.trunc(Number(a)||0)))}",
+  "lists_last": "lists_last(t){const l=toList(t);return l.length?l[l.length-1]:null}",
+  "lists_droplast": "lists_droplast(t){const s=toList(t);return s.length?s.slice(0,-1):[]}",
+  "lists_delete": "lists_delete(e,s){const t=toList(s).slice(),i=t.findIndex(s=>deepEq(s,e));return-1!==i&&t.splice(i,1),t}",
+  "lists_sum": "lists_sum(t){let o=0;for(const r of toList(t))o+=Number(r)||0;return o}",
+  "lists_min": "lists_min(t){const l=toList(t);if(!l.length)return null;let e=l[0];for(let t=1;t<l.length;t++)erlCmp(l[t],e)<0&&(e=l[t]);return e}",
+  "lists_max": "lists_max(t){const l=toList(t);if(!l.length)return null;let e=l[0];for(let t=1;t<l.length;t++)erlCmp(l[t],e)>0&&(e=l[t]);return e}",
+  "lists_seq": "lists_seq(t,r,u){const e=void 0===u?1:Math.trunc(Number(u)||1),h=[];if(e>0)for(let u=Math.trunc(t);u<=Math.trunc(r);u+=e)h.push(u);else if(e<0)for(let u=Math.trunc(t);u>=Math.trunc(r);u+=e)h.push(u);return h}",
+  "lists_join": "lists_join:(i,t)=>toList(t).map(i=>null==i?\"\":String(i)).join(php.strval(i))",
+  "lists_enumerate": "lists_enumerate(t,r){const e=void 0!==r,a=e?Math.trunc(Number(t)||1):1;return toList(e?r:t).map((t,r)=>[a+r,t])}",
+  "lists_search": "lists_search(r,t){for(const e of toList(t))if(php.erl_truthy(r(e)))return[\"value\",e];return!1}",
+  "lists_keyfind": "lists_keyfind(r,t,e){const n=Math.trunc(Number(t)||1)-1;for(const t of toList(e))if(Array.isArray(t)&&deepEq(t[n],r))return t;return!1}",
+  "lists_partition": "lists_partition(t,o){const r=[],s=[];for(const i of toList(o))(php.erl_truthy(t(i))?r:s).push(i);return[r,s]}",
+  "maps_get": "maps_get:(e,p,a)=>php.erl_get(p,e,a)",
+  "maps_put": "maps_put(e,p,t){const a=php.erl_map_update(t,{});return safeKey(e)||setKey(a,String(e),p),a}",
+  "maps_remove": "maps_remove(e,r){const a=php.erl_map_update(r,{});return safeKey(e)||delKey(a,String(e)),a}",
+  "maps_find": "maps_find:(r,p)=>php.maps_is_key(r,p)?[\"ok\",p[String(r)]]:\"error\"",
+  "maps_map": "maps_map(e,s){const t={};if(isPlainObject(s))for(const[a,f]of entriesOf(s))safeKey(a)||setKey(t,a,e(a,f));return t}",
+  "maps_filter": "maps_filter(e,s){const t={};if(isPlainObject(s))for(const[f,r]of entriesOf(s))safeKey(f)||!0!==e(f,r)||setKey(t,f,r);return t}",
+  "maps_fold": "maps_fold(e,f,o){let r=f;if(isPlainObject(o))for(const[f,t]of entriesOf(o))r=e(f,t,r);return r}",
+  "maps_new": "maps_new:()=>({})",
+  "maps_merge": "maps_merge:(p,a)=>php.erl_map_update(p,a)",
+  "maps_keys": "maps_keys:s=>isPlainObject(s)?keysOf(s):[]",
+  "maps_values": "maps_values:a=>isPlainObject(a)?valuesOf(a):[]",
+  "maps_is_key": "maps_is_key:(e,a)=>!(!isPlainObject(a)||safeKey(e))&&Object.prototype.hasOwnProperty.call(a,String(e))",
+  "maps_size": "maps_size:p=>php.map_size(p)",
+  "maps_with": "maps_with(r,t){const e={};if(!isPlainObject(t)||!Array.isArray(r))return e;for(const o of r){const r=String(o);!safeKey(r)&&Object.prototype.hasOwnProperty.call(t,r)&&setKey(e,r,t[r])}return e}",
+  "maps_without": "maps_without(r,e){const t=new Set((Array.isArray(r)?r:[]).map(String)),s={};if(!isPlainObject(e))return s;for(const[r,a]of entriesOf(e))safeKey(r)||t.has(r)||setKey(s,r,a);return s}",
+  "maps_update_with": "maps_update_with(e,t,p,a){const r=void 0!==a,o=r?a:p,s=php.erl_map_update(o,{}),y=String(e);return safeKey(y)||(Object.prototype.hasOwnProperty.call(s,y)?setKey(s,y,t(s[y])):r&&setKey(s,y,p)),s}",
+  "maps_to_list": "maps_to_list:i=>isPlainObject(i)?entriesOf(i):[]",
+  "maps_from_list": "maps_from_list(r){const t={};for(const s of toList(r))Array.isArray(s)&&s.length>=2&&!safeKey(s[0])&&setKey(t,String(s[0]),s[1]);return t}",
+  "string_trim": "string_trim(r,t){const a=php.strval(r);return\"leading\"===t?a.replace(/^\\s+/,\"\"):\"trailing\"===t?a.replace(/\\s+$/,\"\"):a.trim()}",
+  "string_uppercase": "string_uppercase:p=>php.strval(p).toUpperCase()",
+  "string_lowercase": "string_lowercase:r=>php.strval(r).toLowerCase()",
+  "string_titlecase": "string_titlecase(e){const t=php.strval(e);return t.length?t[0].toUpperCase()+t.slice(1).toLowerCase():\"\"}",
+  "string_length": "string_length:r=>Array.from(php.strval(r)).length",
+  "string_find": "string_find(n,t,r){const i=php.strval(n),s=php.strval(t);if(\"\"===s)return i;const a=\"trailing\"===r?i.lastIndexOf(s):i.indexOf(s);return-1===a?\"nomatch\":i.slice(a)}",
+  "string_prefix": "string_prefix(t,r){const s=php.strval(t),a=php.strval(r);return s.startsWith(a)?s.slice(a.length):\"nomatch\"}",
+  "string_split": "string_split(t,l,r){const i=php.strval(t),n=php.strval(l);if(\"\"===n)return[i];if(\"all\"===r)return i.split(n);const s=\"trailing\"===r?i.lastIndexOf(n):i.indexOf(n);return-1===s?[i]:[i.slice(0,s),i.slice(s+n.length)]}",
+  "string_replace": "string_replace(r,t,l,n){const e=php.strval(r),i=php.strval(t),s=php.strval(l);if(\"\"===i)return e;if(\"all\"===n)return e.split(i).join(s);const a=\"trailing\"===n?e.lastIndexOf(i):e.indexOf(i);return-1===a?e:e.slice(0,a)+s+e.slice(a+i.length)}",
+  "string_slice": "string_slice(r,t,a){const n=Array.from(php.strval(r)),c=Math.max(0,Math.trunc(Number(t)||0));return null==a?n.slice(c).join(\"\"):n.slice(c,c+Math.max(0,Math.trunc(Number(a)||0))).join(\"\")}",
+  "string_reverse": "string_reverse:r=>Array.from(php.strval(r)).reverse().join(\"\")",
+  "string_pad": "string_pad(a,t,r,p){const d=php.strval(a),n=Math.max(0,Math.trunc(Number(t)||0)),h=void 0===p?\" \":php.strval(p);return\"leading\"===r?d.padStart(n,h):d.padEnd(n,h)}",
+  "string_equal": "string_equal(r,t,a){const e=php.strval(r),o=php.strval(t);return a?e.toLowerCase()===o.toLowerCase():e===o}",
+  "string_to_integer": "string_to_integer(r){const e=/^[+-]?\\d+/.exec(php.strval(r));return e?[parseInt(e[0],10),php.strval(r).slice(e[0].length)]:[\"error\",\"no_integer\"]}",
+  "string_to_float": "string_to_float(r){const t=/^[+-]?\\d+\\.\\d+(?:[eE][+-]?\\d+)?/.exec(php.strval(r));return t?[parseFloat(t[0]),php.strval(r).slice(t[0].length)]:[\"error\",\"no_float\"]}",
+  "string_is_empty": "string_is_empty:r=>\"\"===r||Array.isArray(r)&&0===r.length",
+  "binary_split": "binary_split(r,l,i){const s=php.strval(r),t=php.strval(l),a=Array.isArray(i)&&i.includes(\"global\"),p=Array.isArray(i)&&i.includes(\"trim_all\");let n=a?s.split(t):php.string_split(s,t);return p&&(n=n.filter(r=>\"\"!==r)),n}",
+  "binary_replace": "binary_replace(r,a,l,e){const n=Array.isArray(e)&&e.includes(\"global\");return php.string_replace(r,a,l,n?\"all\":\"leading\")}",
+  "binary_match": "binary_match(t,a){const r=php.strval(t).indexOf(php.strval(a));return-1===r?\"nomatch\":[r,php.strval(a).length]}",
+  "binary_part": "binary_part:(r,a,i)=>php.string_slice(r,a,i)",
+  "binary_copy": "binary_copy:(a,r)=>php.strval(a).repeat(Math.max(0,Math.trunc(Number(r)||0)))",
+  "math_sqrt": "math_sqrt:r=>Math.sqrt(Number(r)||0)",
+  "math_pow": "math_pow:(a,m)=>Math.pow(Number(a)||0,Number(m)||0)",
+  "math_log": "math_log:a=>Math.log(Number(a)||1)",
+  "math_floor": "math_floor:o=>Math.floor(Number(o)||0)",
+  "math_ceil": "math_ceil:a=>Math.ceil(Number(a)||0)",
+  "classes": "classes(t){const r=[];for(const s of toList(t))if(s)if(\"string\"==typeof s){const t=s.trim();t&&r.push(t)}else if(Array.isArray(s)&&2===s.length)php.erl_truthy(s[1])&&r.push(String(s[0]));else if(isPlainObject(s))for(const[t,e]of entriesOf(s))php.erl_truthy(e)&&r.push(t);return r.join(\" \")}",
+  "str_contains": "str_contains:(s,a)=>php.strval(s).includes(php.strval(a))",
+  "str_starts_with": "str_starts_with:(t,s)=>php.strval(t).startsWith(php.strval(s))",
+  "str_ends_with": "str_ends_with:(s,t)=>php.strval(s).endsWith(php.strval(t))",
+  "trim": "trim:r=>php.strval(r).trim()",
+  "strtolower": "strtolower:o=>php.strval(o).toLowerCase()",
+  "strtoupper": "strtoupper:p=>php.strval(p).toUpperCase()",
+  "strlen": "strlen:t=>utf8Length(php.strval(t))",
+  "sprintf": "sprintf(t,...r){let e=0;return php.strval(t).replace(/%([-+0 #]*)(\\d+)?(?:\\.(\\d+))?([dfsxXoq%])/g,(t,n,u,i,s)=>{if(\"%\"===s)return\"%\";const o=r[e++];let c;if(\"d\"===s?c=String(Math.trunc(Number(o)||0)):\"f\"===s?c=(Number(o)||0).toFixed(void 0!==i?Number(i):6):\"x\"===s?c=(Math.trunc(Number(o)||0)>>>0).toString(16):\"X\"===s?c=(Math.trunc(Number(o)||0)>>>0).toString(16).toUpperCase():\"o\"===s?c=(Math.trunc(Number(o)||0)>>>0).toString(8):\"q\"===s?c=JSON.stringify(php.strval(o)):(c=php.strval(o),void 0!==i&&(c=c.slice(0,Number(i)))),u){const t=Number(u),r=n.includes(\"0\")&&!n.includes(\"-\")?\"0\":\" \";if(c.length<t){const e=r.repeat(t-c.length);c=n.includes(\"-\")?c+e:e+c}}return c})}",
+  "number_format": "number_format(a,r,t,o){const d=Math.max(0,php.intval(void 0===r?0:r)),p=void 0===t?\".\":php.strval(t),v=void 0===o?\",\":php.strval(o),e=erlRound(Number(a)||0,d),i=e<0?\"-\":\"\",l=Math.abs(e).toFixed(d),[h,n]=l.split(\".\");return i+h.replace(/\\B(?=(\\d{3})+(?!\\d))/g,v)+(void 0!==n?p+n:\"\")}",
+  "json_encode": "json_encode:o=>toJson(raw(o))",
+  "json_decode": "json_decode(r){try{return parseJson(php.strval(r))}catch{return null}}",
+  "rawurlencode": "rawurlencode:e=>encodeURIComponent(php.strval(e)).replace(/[!'()*]/g,e=>\"%\"+e.charCodeAt(0).toString(16).toUpperCase())",
+  "escape_html": "escape_html:a=>php.strval(a).replace(/[&<>\"']/g,a=>({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\",\"'\":\"&#039;\"}[a]))",
+  "slugify": "slugify:e=>php.strval(e).toLowerCase().replace(/[^a-z0-9]+/g,\"-\").replace(/^-+|-+$/g,\"\")||\"general\"",
+  "humanize": "humanize:e=>php.strval(e).replace(/([a-z])([A-Z])/g,\"$1 $2\").replace(/[_.-]+/g,\" \").trim().replace(/\\b\\w/g,e=>e.toUpperCase())",
+  "e_value": "e_value:a=>a&&a.target?a.target.value??\"\":\"\"",
+  "e_checked": "e_checked:e=>Boolean(e&&e.target&&e.target.checked)",
+  "e_key": "e_key:e=>e?e.key??\"\":\"\"",
+  "e_prevent": "e_prevent:e=>(e&&\"function\"==typeof e.preventDefault&&e.preventDefault(),null)",
+  "e_stop": "e_stop:o=>(o&&\"function\"==typeof o.stopPropagation&&o.stopPropagation(),null)",
+  "z_index": "z_index(r,t){const e=zState(),a=String(r||\"base\");return(Object.prototype.hasOwnProperty.call(e.layers,a)?e.layers[a]:0)+Math.trunc(Number(t)||0)}",
+  "z_index_next": "z_index_next(t){const a=zState(),e=String(t||\"modal\"),r=Object.prototype.hasOwnProperty.call(a.layers,e)?a.layers[e]:0,s=a.stacks[e]||(a.stacks[e]=[]),n=(s.length?Math.max(...s):r)+1;return s.push(n),n}",
+  "z_index_current": "z_index_current(t){const r=zState(),a=String(t||\"modal\"),e=Object.prototype.hasOwnProperty.call(r.layers,a)?r.layers[a]:0,n=r.stacks[a]||[];return n.length?Math.max(...n):e}",
+  "z_index_release": "z_index_release(r,t){const e=zState(),a=String(r||\"modal\"),n=e.stacks[a];if(!Array.isArray(n))return!1;const s=n.lastIndexOf(Math.trunc(Number(t)));return-1!==s&&(n.splice(s,1),!0)}",
+  "is_allowed": "is_allowed(e){const r=lynPermissions();return!!r.length&&String(e||\"\").split(/[|,]+/).map(e=>e.trim()).filter(Boolean).some(e=>permMatches(r,e))}",
+  "can": "can:a=>php.is_allowed(a)",
+  "isAllowed": "isAllowed:l=>php.is_allowed(l)"
+ },
+ "needs": {
+  "erlRound": [],
+  "zState": [],
+  "lynPermissions": [],
+  "permMatches": [],
+  "safeKey": [],
+  "toList": [],
+  "deepEq": [],
+  "rank": [],
+  "erlCmp": [
+   "rank"
+  ],
+  "erl_truthy": [],
+  "erl_eq": [
+   "deepEq"
+  ],
+  "erl_neq": [
+   "deepEq"
+  ],
+  "erl_lt": [
+   "erlCmp"
+  ],
+  "erl_le": [
+   "erlCmp"
+  ],
+  "erl_gt": [
+   "erlCmp"
+  ],
+  "erl_ge": [
+   "erlCmp"
+  ],
+  "erl_guard": [],
+  "erl_no_match": [],
+  "erl_error": [],
+  "erl_throw": [],
+  "erl_class": [],
+  "erl_reason": [],
+  "erl_divide": [
+   "erl_error"
+  ],
+  "lyn_param": [],
+  "erl_concat": [],
+  "erl_list_concat": [],
+  "erl_list_sub": [
+   "deepEq"
+  ],
+  "erl_cons": [],
+  "erl_get": [
+   "safeKey"
+  ],
+  "erl_map_update": [
+   "safeKey"
+  ],
+  "to_string": [
+   "iolist_to_binary"
+  ],
+  "iolist_to_binary": [],
+  "integer_to_binary": [],
+  "integer_to_list": [],
+  "binary_to_integer": [
+   "iolist_to_binary",
+   "erl_error"
+  ],
+  "list_to_integer": [
+   "binary_to_integer"
+  ],
+  "float_to_binary": [],
+  "binary_to_float": [
+   "iolist_to_binary",
+   "erl_error"
+  ],
+  "atom_to_binary": [],
+  "binary_to_atom": [],
+  "list_to_binary": [
+   "iolist_to_binary"
+  ],
+  "binary_to_list": [],
+  "length": [
+   "erl_error"
+  ],
+  "byte_size": [
+   "erl_error"
+  ],
+  "map_size": [
+   "erl_error"
+  ],
+  "tuple_size": [
+   "erl_error"
+  ],
+  "element": [
+   "erl_error"
+  ],
+  "hd": [
+   "erl_error"
+  ],
+  "tl": [
+   "erl_error"
+  ],
+  "abs": [],
+  "round": [
+   "erlRound"
+  ],
+  "trunc": [],
+  "floor": [],
+  "ceil": [],
+  "min": [
+   "erlCmp"
+  ],
+  "max": [
+   "erlCmp"
+  ],
+  "rem": [
+   "erl_error"
+  ],
+  "div": [
+   "erl_error"
+  ],
+  "is_binary": [],
+  "is_integer": [],
+  "is_float": [],
+  "is_number": [],
+  "is_boolean": [],
+  "is_list": [],
+  "is_map": [],
+  "is_tuple": [],
+  "is_atom": [],
+  "lists_map": [
+   "toList"
+  ],
+  "lists_filter": [
+   "erl_truthy",
+   "toList"
+  ],
+  "lists_filtermap": [
+   "toList"
+  ],
+  "lists_foldl": [
+   "toList"
+  ],
+  "lists_foldr": [
+   "toList"
+  ],
+  "lists_any": [
+   "erl_truthy",
+   "toList"
+  ],
+  "lists_all": [
+   "erl_truthy",
+   "toList"
+  ],
+  "lists_member": [
+   "toList",
+   "deepEq"
+  ],
+  "lists_nth": [
+   "toList"
+  ],
+  "lists_nthtail": [
+   "toList"
+  ],
+  "lists_reverse": [
+   "toList"
+  ],
+  "lists_sort": [
+   "erl_truthy",
+   "toList",
+   "erlCmp"
+  ],
+  "lists_usort": [
+   "lists_sort",
+   "deepEq"
+  ],
+  "lists_zip": [
+   "toList"
+  ],
+  "lists_keysort": [
+   "toList",
+   "erlCmp"
+  ],
+  "lists_duplicate": [],
+  "lists_concat": [
+   "to_string",
+   "toList"
+  ],
+  "lists_uniq": [
+   "toList",
+   "deepEq"
+  ],
+  "lists_flatten": [
+   "toList"
+  ],
+  "lists_append": [
+   "toList"
+  ],
+  "lists_flatmap": [
+   "toList"
+  ],
+  "lists_foreach": [
+   "toList"
+  ],
+  "lists_sublist": [
+   "toList"
+  ],
+  "lists_last": [
+   "toList"
+  ],
+  "lists_droplast": [
+   "toList"
+  ],
+  "lists_delete": [
+   "toList",
+   "deepEq"
+  ],
+  "lists_sum": [
+   "toList"
+  ],
+  "lists_min": [
+   "toList",
+   "erlCmp"
+  ],
+  "lists_max": [
+   "toList",
+   "erlCmp"
+  ],
+  "lists_seq": [],
+  "lists_join": [
+   "toList"
+  ],
+  "lists_enumerate": [
+   "toList"
+  ],
+  "lists_search": [
+   "erl_truthy",
+   "toList"
+  ],
+  "lists_keyfind": [
+   "toList",
+   "deepEq"
+  ],
+  "lists_partition": [
+   "erl_truthy",
+   "toList"
+  ],
+  "maps_get": [
+   "erl_get"
+  ],
+  "maps_put": [
+   "erl_map_update",
+   "safeKey"
+  ],
+  "maps_remove": [
+   "erl_map_update",
+   "safeKey"
+  ],
+  "maps_find": [
+   "maps_is_key"
+  ],
+  "maps_map": [
+   "safeKey"
+  ],
+  "maps_filter": [
+   "safeKey"
+  ],
+  "maps_fold": [],
+  "maps_new": [],
+  "maps_merge": [
+   "erl_map_update"
+  ],
+  "maps_keys": [],
+  "maps_values": [],
+  "maps_is_key": [
+   "safeKey"
+  ],
+  "maps_size": [
+   "map_size"
+  ],
+  "maps_with": [
+   "safeKey"
+  ],
+  "maps_without": [
+   "safeKey"
+  ],
+  "maps_update_with": [
+   "erl_map_update",
+   "safeKey"
+  ],
+  "maps_to_list": [],
+  "maps_from_list": [
+   "safeKey",
+   "toList"
+  ],
+  "string_trim": [],
+  "string_uppercase": [],
+  "string_lowercase": [],
+  "string_titlecase": [],
+  "string_length": [],
+  "string_find": [],
+  "string_prefix": [],
+  "string_split": [],
+  "string_replace": [],
+  "string_slice": [],
+  "string_reverse": [],
+  "string_pad": [],
+  "string_equal": [],
+  "string_to_integer": [],
+  "string_to_float": [],
+  "string_is_empty": [],
+  "binary_split": [
+   "string_split"
+  ],
+  "binary_replace": [
+   "string_replace"
+  ],
+  "binary_match": [],
+  "binary_part": [
+   "string_slice"
+  ],
+  "binary_copy": [],
+  "math_sqrt": [],
+  "math_pow": [],
+  "math_log": [],
+  "math_floor": [],
+  "math_ceil": [],
+  "classes": [
+   "erl_truthy",
+   "toList"
+  ],
+  "str_contains": [],
+  "str_starts_with": [],
+  "str_ends_with": [],
+  "trim": [],
+  "strtolower": [],
+  "strtoupper": [],
+  "strlen": [],
+  "sprintf": [],
+  "number_format": [
+   "erlRound"
+  ],
+  "json_encode": [],
+  "json_decode": [],
+  "rawurlencode": [],
+  "escape_html": [],
+  "slugify": [],
+  "humanize": [],
+  "e_value": [],
+  "e_checked": [],
+  "e_key": [],
+  "e_prevent": [],
+  "e_stop": [],
+  "z_index": [
+   "zState"
+  ],
+  "z_index_next": [
+   "zState"
+  ],
+  "z_index_current": [
+   "zState"
+  ],
+  "z_index_release": [
+   "zState"
+  ],
+  "is_allowed": [
+   "lynPermissions",
+   "permMatches"
+  ],
+  "can": [
+   "is_allowed"
+  ],
+  "isAllowed": [
+   "is_allowed"
+  ]
+ }
+}

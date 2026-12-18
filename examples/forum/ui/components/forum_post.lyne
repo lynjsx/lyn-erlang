@@ -1,0 +1,515 @@
+-module(forum_post).
+
+flair_info(<<"great-answer">>) -> {<<"🏆">>, <<"Great Answer">>};
+flair_info(<<"solver">>) -> {<<"✅">>, <<"Solver">>};
+flair_info(<<"regular">>) -> {<<"⭐">>, <<"Regular">>};
+flair_info(_) -> undefined.
+
+-component.
+post_card(Props) ->
+    Post = maps:get(<<"post">>, Props),
+    Thread = maps:get(<<"thread">>, Props),
+    Viewer = maps:get(<<"viewer">>, Props, undefined),
+    FirstUnread = maps:get(<<"firstUnread">>, Props, false),
+    Sep = forum_format:sep(),
+    Times = forum_format:times(),
+    Author = maps:get(<<"author">>, Post),
+    SignedIn = Viewer =/= undefined,
+    Staff = forum_store:is_staff(Viewer),
+    PostId = maps:get(<<"id">>, Post),
+    Number = maps:get(<<"number">>, Post),
+    AuthorUsername = maps:get(<<"username">>, Author),
+    AuthorName = maps:get(<<"name">>, Author),
+    AuthorHue = maps:get(<<"hue">>, Author),
+    AuthorRole = maps:get(<<"role">>, Author),
+    AuthorTrust = maps:get(<<"trust">>, Author),
+    AuthorRep = maps:get(<<"reputation">>, Author),
+    AuthorFlair = [Info || F <- maps:get(<<"flair">>, Author, []), (Info = flair_info(F)) =/= undefined],
+    Own = maps:get(<<"own">>, Post),
+    IsFirst = maps:get(<<"isFirst">>, Post),
+    IsSolution = maps:get(<<"isSolution">>, Post),
+    Locked = maps:get(<<"locked">>, Thread),
+    CanAccept = SignedIn andalso maps:get(<<"qa">>, Thread) andalso (not IsFirst) andalso (not maps:get(<<"deleted">>, Post)) andalso (maps:get(<<"isAuthor">>, Thread) orelse Staff),
+    CanEdit = (Own andalso (not Locked)) orelse Staff,
+    InitBody = maps:get(<<"body">>, Post, <<>>),
+    Quote = maps:get(<<"quote">>, Post, <<>>),
+    ReactionChoices = forum_store:reactions(),
+    FlagReasonList = [#{<<"k">> => K, <<"label">> => maps:get(K, forum_store:flag_reasons())} || K <- forum_store:flag_reason_order()],
+    ReplyToInfo = maps:get(<<"replyTo">>, Post, undefined),
+    ReplyChildren = maps:get(<<"replyChildren">>, Post, 0),
+    CreatedAt = maps:get(<<"createdAt">>, Post),
+    HiddenReasonInit = maps:get(<<"hiddenReason">>, Post, undefined),
+    InitHidden = HiddenReasonInit =/= undefined,
+    InitDeleted = maps:get(<<"deleted">>, Post, false),
+
+    Score = state(maps:get(<<"score">>, Post, 0)),
+    MyVote = state(maps:get(<<"myVote">>, Post, 0)),
+    Reactions = state(maps:get(<<"reactions">>, Post, [])),
+    Bookmarked = state(maps:get(<<"bookmarked">>, Post, false)),
+    Edits = state(maps:get(<<"editCount">>, Post, 0)),
+    Panel = state(<<>>),
+    Msg = state(<<>>),
+    Tone = state(<<"info">>),
+    Busy = state(false),
+    BodyHtml = state(maps:get(<<"html">>, Post, <<>>)),
+    EditBody = state(InitBody),
+    EditReason = state(<<>>),
+    History = state([]),
+    FlagReason = state(<<"spam">>),
+    FlagDetail = state(<<>>),
+    IsHidden = state(InitHidden),
+    IsDeleted = state(InitDeleted),
+    Draft = context(<<"draft">>, <<>>),
+    ReplyTo = context(<<"replyTo">>, #{<<"id">> => 0, <<"number">> => 0, <<"username">> => <<>>}),
+
+    ArtCls = classes([
+        <<"post">>,
+        {<<"is-solution">>, IsSolution},
+        {<<"is-first">>, IsFirst},
+        {<<"is-hidden">>, IsHidden},
+        {<<"is-deleted">>, IsDeleted}
+    ]),
+    <>
+        {case FirstUnread of
+            true -> <div class="unread-divider" id="unread"><span>New since your last visit</span></div>;
+            false -> undefined
+        end}
+        <article class={ArtCls} id={<<"p", (integer_to_binary(Number))/binary>>} aria-labelledby={<<"p", (integer_to_binary(Number))/binary, "-by">>}>
+            <aside class="post-author">
+                {forum_ui:avatar(#{<<"name">> => AuthorName, <<"hue">> => AuthorHue, <<"size">> => <<"lg">>, <<"username">> => AuthorUsername})}
+                <div class="post-author-meta">
+                    <a class="post-author-name" id={<<"p", (integer_to_binary(Number))/binary, "-by">>} href={<<"/u/", (string:lowercase(AuthorUsername))/binary>>}>{AuthorName}</a>
+                    <div class="post-author-badges">
+                        {forum_ui:role_badge(#{<<"role">> => AuthorRole})}
+                        {case maps:get(<<"isOp">>, Author, false) andalso (not IsFirst) of
+                            true -> <span class="op-badge" title="Started this thread">OP</span>;
+                            false -> undefined
+                        end}
+                        {[<span class="flair" title={FLbl}>{FIco}</span> || {FIco, FLbl} <- AuthorFlair]}
+                    </div>
+                    <div class="post-author-stats">
+                        <span title="Reputation">{forum_format:short_num(AuthorRep)} rep</span>
+                        <span title={<<"Trust level ", (integer_to_binary(AuthorTrust))/binary>>}>{forum_format:trust_name(AuthorTrust)}</span>
+                    </div>
+                    {case maps:get(<<"suspended">>, Author, false) of true -> <span class="suspended-tag">suspended</span>; false -> undefined end}
+                </div>
+            </aside>
+            <div class="post-main">
+                <header class="post-head">
+                    <span class="post-head-who">
+                        {forum_ui:avatar(#{<<"name">> => AuthorName, <<"hue">> => AuthorHue, <<"size">> => <<"xs">>})}
+                        <strong>{AuthorName}</strong>
+                        <span class="muted">@{AuthorUsername}</span>
+                    </span>
+                    {case ReplyToInfo of
+                        undefined -> undefined;
+                        Rt ->
+                            <a class="reply-to" href={<<"#p", (integer_to_binary(maps:get(<<"number">>, Rt)))/binary>>} title="In reply to">
+                                ↩ @{maps:get(<<"username">>, Rt)} #{maps:get(<<"number">>, Rt)}
+                            </a>
+                    end}
+                    <span class="post-head-right">
+                        {forum_ui:when_time(#{<<"ts">> => CreatedAt})}
+                        <a class="post-number" href={<<"/p/", (integer_to_binary(PostId))/binary>>} title="Link to this post">#{Number}</a>
+                    </span>
+                </header>
+
+                {case IsSolution of true -> <div class="solution-banner">✓ Accepted solution</div>; false -> undefined end}
+                {case IsDeleted of
+                    true -> <div class="notice notice-danger">This post was deleted{case Staff of true -> <<". Only staff can see it.">>; false -> <<".">> end}</div>;
+                    false -> undefined
+                end}
+                {case IsHidden andalso (not IsDeleted) of
+                    true ->
+                        <div class="notice notice-warn">
+                            {case HiddenReasonInit of undefined -> <<"Hidden by a moderator">>; HR -> HR end}.{case Staff orelse Own of true -> <<" Others can't see this post right now.">>; false -> <<>> end}
+                        </div>;
+                    false -> undefined
+                end}
+
+                {case BodyHtml =/= <<>> of
+                    true -> <div class="post-body md" id={<<"post-body-", (integer_to_binary(PostId))/binary>>} html={BodyHtml}></div>;
+                    false -> <div class="post-body muted">(content hidden)</div>
+                end}
+
+                {case ReplyChildren > 0 of
+                    true -> <div class="post-replies-hint muted">{ReplyChildren} {case ReplyChildren =:= 1 of true -> <<"reply">>; false -> <<"replies">> end} to this post</div>;
+                    false -> undefined
+                end}
+
+                <div class="post-actions">
+                    <div class="post-bar">
+                        <div class="vote" role="group" aria-label="Vote">
+                            <button type="button"
+                                class={case MyVote =:= 1 of true -> <<"vote-btn up on">>; false -> <<"vote-btn up">> end}
+                                aria-pressed={case MyVote =:= 1 of true -> <<"true">>; false -> <<"false">> end}
+                                title="This is useful"
+                                disabled={(not SignedIn) orelse Own orelse IsDeleted}
+                                onClick={fun() ->
+                                    PrevScore = Score,
+                                    PrevVote = MyVote,
+                                    Next = case MyVote =:= 1 of true -> 0; false -> 1 end,
+                                    Score := Score + Next - MyVote,
+                                    MyVote := Next,
+                                    R = forum_actions:cast_vote(PostId, Next),
+                                    case maps:get(<<"ok">>, R, false) of
+                                        true ->
+                                            Score := maps:get(<<"score">>, R, Score),
+                                            MyVote := maps:get(<<"myVote">>, R, Next);
+                                        false ->
+                                            Score := PrevScore,
+                                            MyVote := PrevVote,
+                                            Tone := <<"danger">>,
+                                            Msg := maps:get(<<"error">>, R, <<"Vote failed.">>)
+                                    end
+                                end}>▲</button>
+                            <span class={case Score > 0 of true -> <<"score pos">>; false -> case Score < 0 of true -> <<"score neg">>; false -> <<"score">> end end} aria-live="polite">{Score}</span>
+                            <button type="button"
+                                class={case MyVote =:= -1 of true -> <<"vote-btn down on">>; false -> <<"vote-btn down">> end}
+                                aria-pressed={case MyVote =:= -1 of true -> <<"true">>; false -> <<"false">> end}
+                                title="This is not useful"
+                                disabled={(not SignedIn) orelse Own orelse IsDeleted}
+                                onClick={fun() ->
+                                    PrevScore = Score,
+                                    PrevVote = MyVote,
+                                    Next = case MyVote =:= -1 of true -> 0; false -> -1 end,
+                                    Score := Score + Next - MyVote,
+                                    MyVote := Next,
+                                    R = forum_actions:cast_vote(PostId, Next),
+                                    case maps:get(<<"ok">>, R, false) of
+                                        true ->
+                                            Score := maps:get(<<"score">>, R, Score),
+                                            MyVote := maps:get(<<"myVote">>, R, Next);
+                                        false ->
+                                            Score := PrevScore,
+                                            MyVote := PrevVote,
+                                            Tone := <<"danger">>,
+                                            Msg := maps:get(<<"error">>, R, <<"Vote failed.">>)
+                                    end
+                                end}>▼</button>
+                        </div>
+
+                        <div class="reactions">
+                            {[
+                                <button key={maps:get(<<"emoji">>, Rx)} type="button"
+                                    class={case maps:get(<<"mine">>, Rx, false) of true -> <<"reaction mine">>; false -> <<"reaction">> end}
+                                    title={maps:get(<<"who">>, Rx, <<>>)}
+                                    disabled={not SignedIn}
+                                    onClick={fun() ->
+                                        R = forum_actions:react(PostId, maps:get(<<"emoji">>, Rx)),
+                                        case maps:get(<<"ok">>, R, false) of
+                                            true -> Reactions := maps:get(<<"reactions">>, R, Reactions);
+                                            false ->
+                                                Tone := <<"danger">>,
+                                                Msg := maps:get(<<"error">>, R, <<"Could not react.">>)
+                                        end
+                                    end}>{maps:get(<<"emoji">>, Rx)} <span>{maps:get(<<"n">>, Rx)}</span></button>
+                                || Rx <- Reactions
+                            ]}
+                            {case SignedIn of
+                                true ->
+                                    <button type="button" class="reaction add" aria-label="Add a reaction"
+                                        aria-expanded={case Panel =:= <<"react">> of true -> <<"true">>; false -> <<"false">> end}
+                                        onClick={fun() -> Panel := case Panel =:= <<"react">> of true -> <<>>; false -> <<"react">> end end}>☺+</button>;
+                                false -> undefined
+                            end}
+                        </div>
+
+                        <div class="post-tools">
+                            {case Edits > 0 of
+                                true ->
+                                    <button type="button" class="tool" title="See what changed" onClick={fun() ->
+                                        case Panel =:= <<"history">> of
+                                            true -> Panel := <<>>;
+                                            false ->
+                                                Busy := true,
+                                                R = forum_actions:revisions_of(PostId),
+                                                case maps:get(<<"ok">>, R, false) of
+                                                    true ->
+                                                        History := maps:get(<<"revisions">>, R, []),
+                                                        Panel := <<"history">>;
+                                                    false ->
+                                                        Tone := <<"danger">>,
+                                                        Msg := maps:get(<<"error">>, R, <<"Could not load history.">>)
+                                                end,
+                                                Busy := false
+                                        end
+                                    end}>✎ edited{case Edits > 1 of true -> <<" ", Times/binary, (integer_to_binary(Edits))/binary>>; false -> <<>> end}</button>;
+                                false -> undefined
+                            end}
+                            {case SignedIn andalso (not Locked) andalso (not IsDeleted) of
+                                true ->
+                                    <button type="button" class="tool" onClick={fun() ->
+                                        Sel = try string:trim(to_string(window.getSelection().toString())) catch _:_ -> <<>> end,
+                                        Txt = case Sel =/= <<>> of true -> Sel; false -> Quote end,
+                                        QuoteSep = case Draft =/= <<>> of true -> <<"\n\n">>; false -> <<>> end,
+                                        NextDraft = <<Draft/binary, QuoteSep/binary, "[quote=", AuthorUsername/binary, "#", (integer_to_binary(PostId))/binary, "]\n", Txt/binary, "\n[/quote]\n\n">>,
+                                        Draft := NextDraft,
+                                        ReplyTo := #{<<"id">> => PostId, <<"number">> => Number, <<"username">> => AuthorUsername},
+                                        try document.getElementById(<<"composer-body">>).focus() catch _:_ -> ok end
+                                    end}>❝ Quote</button>;
+                                false -> undefined
+                            end}
+                            {case SignedIn andalso (not Locked) andalso (not IsDeleted) of
+                                true ->
+                                    <button type="button" class="tool" onClick={fun() ->
+                                        ReplyTo := #{<<"id">> => PostId, <<"number">> => Number, <<"username">> => AuthorUsername},
+                                        try document.getElementById(<<"composer-body">>).focus() catch _:_ -> ok end
+                                    end}>↩ Reply</button>;
+                                false -> undefined
+                            end}
+                            <button type="button" class="tool" title="Copy a link to this post" onClick={fun() ->
+                                Origin = try location.origin catch _:_ -> <<>> end,
+                                try navigator.clipboard.writeText(<<Origin/binary, "/p/", (integer_to_binary(PostId))/binary>>) catch _:_ -> ok end,
+                                Tone := <<"success">>,
+                                Msg := <<"Link copied.">>,
+                                setTimeout(fun() -> Msg := <<>> end, 1800)
+                            end}>🔗</button>
+                            {case SignedIn of
+                                true ->
+                                    <button type="button"
+                                        class={case Bookmarked of true -> <<"tool on">>; false -> <<"tool">> end}
+                                        aria-pressed={case Bookmarked of true -> <<"true">>; false -> <<"false">> end}
+                                        title={case Bookmarked of true -> <<"Remove bookmark">>; false -> <<"Bookmark">> end}
+                                        onClick={fun() ->
+                                            Bookmarked := not Bookmarked,
+                                            R = forum_actions:bookmark(PostId),
+                                            case maps:get(<<"ok">>, R, false) of
+                                                true -> Bookmarked := maps:get(<<"bookmarked">>, R, Bookmarked);
+                                                false -> ok
+                                            end
+                                        end}>{case Bookmarked of true -> <<"★">>; false -> <<"☆">> end}</button>;
+                                false -> undefined
+                            end}
+                            {case CanAccept of
+                                true ->
+                                    <button type="button"
+                                        class={case IsSolution of true -> <<"tool accept on">>; false -> <<"tool accept">> end}
+                                        disabled={Busy}
+                                        onClick={fun() ->
+                                            Busy := true,
+                                            R = forum_actions:accept_answer(PostId),
+                                            case maps:get(<<"ok">>, R, false) of
+                                                true -> navigate(maps:get(<<"url">>, R, <<"/">>));
+                                                false ->
+                                                    Tone := <<"danger">>,
+                                                    Msg := maps:get(<<"error">>, R, <<"Could not update solution.">>)
+                                            end,
+                                            Busy := false
+                                        end}>{case IsSolution of true -> <<"✓ Solution">>; false -> <<"✓ Accept">> end}</button>;
+                                false -> undefined
+                            end}
+                            {case SignedIn of
+                                true ->
+                                    <button type="button" class="tool" aria-label="More actions"
+                                        aria-expanded={case Panel =:= <<"more">> of true -> <<"true">>; false -> <<"false">> end}
+                                        onClick={fun() -> Panel := case Panel =:= <<"more">> of true -> <<>>; false -> <<"more">> end end}>⋯</button>;
+                                false -> undefined
+                            end}
+                        </div>
+                    </div>
+
+                    {case Msg =/= <<>> of true -> <div class={<<"flash flash-", Tone/binary>>} role="status">{Msg}</div>; false -> undefined end}
+
+                    {case Panel =:= <<"react">> of
+                        true ->
+                            <div class="panel react-panel" role="group" aria-label="Reactions">
+                                {[
+                                    <button key={E} type="button" class="react-choice" onClick={fun() ->
+                                        R = forum_actions:react(PostId, E),
+                                        case maps:get(<<"ok">>, R, false) of
+                                            true ->
+                                                Reactions := maps:get(<<"reactions">>, R, Reactions),
+                                                Panel := <<>>;
+                                            false ->
+                                                Tone := <<"danger">>,
+                                                Msg := maps:get(<<"error">>, R, <<"Could not react.">>)
+                                        end
+                                    end}>{E}</button>
+                                    || E <- ReactionChoices
+                                ]}
+                            </div>;
+                        false -> undefined
+                    end}
+
+                    {case Panel =:= <<"more">> of
+                        true ->
+                            <div class="panel more-panel">
+                                {case CanEdit andalso (not IsDeleted) of
+                                    true -> <button type="button" class="btn btn-sm" onClick={fun() -> Panel := <<"edit">> end}>Edit</button>;
+                                    false -> undefined
+                                end}
+                                {case not Own of
+                                    true -> <button type="button" class="btn btn-sm" onClick={fun() -> Panel := <<"flag">> end}>⚑ Flag</button>;
+                                    false -> undefined
+                                end}
+                                {case (Own orelse Staff) andalso (not IsDeleted) of
+                                    true ->
+                                        <button type="button" class="btn btn-sm btn-danger" onClick={fun() ->
+                                            PromptTxt = case IsFirst of true -> <<"Delete this whole thread?">>; false -> <<"Delete this post?">> end,
+                                            case window.confirm(PromptTxt) of
+                                                true ->
+                                                    R = forum_actions:remove_post(PostId, <<>>),
+                                                    case maps:get(<<"ok">>, R, false) of
+                                                        true ->
+                                                            Redir = maps:get(<<"redirect">>, R, <<>>),
+                                                            case Redir =/= <<>> of
+                                                                true -> navigate(Redir);
+                                                                false ->
+                                                                    IsDeleted := true,
+                                                                    Panel := <<>>,
+                                                                    Tone := <<"info">>,
+                                                                    Msg := <<"Post deleted.">>
+                                                            end;
+                                                        false ->
+                                                            Tone := <<"danger">>,
+                                                            Msg := maps:get(<<"error">>, R, <<"Could not delete.">>)
+                                                    end;
+                                                false -> ok
+                                            end
+                                        end}>Delete</button>;
+                                    false -> undefined
+                                end}
+                                {case Staff andalso IsDeleted of
+                                    true ->
+                                        <button type="button" class="btn btn-sm" onClick={fun() ->
+                                            R = forum_actions:undelete_post(PostId),
+                                            case maps:get(<<"ok">>, R, false) of
+                                                true ->
+                                                    IsDeleted := false,
+                                                    Tone := <<"success">>,
+                                                    Msg := <<"Restored. Reload to see it in place.">>;
+                                                false ->
+                                                    Tone := <<"danger">>,
+                                                    Msg := maps:get(<<"error">>, R, <<"Error">>)
+                                            end
+                                        end}>Restore</button>;
+                                    false -> undefined
+                                end}
+                                {case Staff andalso (not IsDeleted) of
+                                    true ->
+                                        <button type="button" class="btn btn-sm" onClick={fun() ->
+                                            R = forum_actions:set_hidden(PostId, not IsHidden, <<"Hidden by a moderator">>),
+                                            case maps:get(<<"ok">>, R, false) of
+                                                true ->
+                                                    NH = maps:get(<<"hidden">>, R, not IsHidden),
+                                                    IsHidden := NH,
+                                                    Tone := <<"info">>,
+                                                    Msg := case NH of true -> <<"Hidden from members.">>; false -> <<"Visible again.">> end;
+                                                false ->
+                                                    Tone := <<"danger">>,
+                                                    Msg := maps:get(<<"error">>, R, <<"Error">>)
+                                            end
+                                        end}>{case IsHidden of true -> <<"Unhide">>; false -> <<"Hide">> end}</button>;
+                                    false -> undefined
+                                end}
+                            </div>;
+                        false -> undefined
+                    end}
+
+                    {case Panel =:= <<"edit">> of
+                        true ->
+                            <form class="panel edit-panel" onSubmit={fun(E) ->
+                                e_prevent(E),
+                                Busy := true,
+                                R = forum_actions:save_edit(PostId, EditBody, EditReason),
+                                case maps:get(<<"ok">>, R, false) of
+                                    true ->
+                                        BodyHtml := maps:get(<<"html">>, R, BodyHtml),
+                                        Edits := maps:get(<<"editCount">>, R, Edits),
+                                        Panel := <<>>,
+                                        EditReason := <<>>,
+                                        Tone := <<"success">>,
+                                        Msg := <<"Saved.">>;
+                                    false ->
+                                        Tone := <<"danger">>,
+                                        Msg := maps:get(<<"error">>, R, <<"Could not save edit.">>)
+                                end,
+                                Busy := false
+                            end}>
+                                <label class="sr-only" for={<<"edit-", (integer_to_binary(PostId))/binary>>}>Edit post</label>
+                                <textarea id={<<"edit-", (integer_to_binary(PostId))/binary>>} class="editor-textarea" rows="8" value={EditBody} onInput={fun(E) -> EditBody := E.target.value end}></textarea>
+                                <div class="edit-row">
+                                    <input type="text" class="input" placeholder="Reason for the edit (optional, shown in the history)" value={EditReason} onInput={fun(E) -> EditReason := E.target.value end} />
+                                    <button type="button" class="btn btn-ghost btn-sm" onClick={fun() -> Panel := <<>> end}>Cancel</button>
+                                    <button type="submit" class="btn btn-primary btn-sm" disabled={Busy orelse string:trim(EditBody) =:= <<>>}>{case Busy of true -> <<"Saving…">>; false -> <<"Save edit">> end}</button>
+                                </div>
+                                <div class="hint">Edits in the first 5 minutes don’t create a revision.</div>
+                            </form>;
+                        false -> undefined
+                    end}
+
+                    {case Panel =:= <<"flag">> of
+                        true ->
+                            <form class="panel flag-panel" onSubmit={fun(E) ->
+                                e_prevent(E),
+                                Busy := true,
+                                R = forum_actions:flag(PostId, FlagReason, FlagDetail),
+                                case maps:get(<<"ok">>, R, false) of
+                                    true ->
+                                        Panel := <<>>,
+                                        Tone := <<"success">>,
+                                        Msg := case maps:get(<<"hidden">>, R, false) of
+                                            true -> <<"Thanks. Enough members flagged this post that it is now hidden until a moderator reviews it.">>;
+                                            false -> <<"Thanks. A moderator will take a look.">>
+                                        end,
+                                        FlagDetail := <<>>;
+                                    false ->
+                                        Tone := <<"danger">>,
+                                        Msg := maps:get(<<"error">>, R, <<"Could not send flag.">>)
+                                end,
+                                Busy := false
+                            end}>
+                                <fieldset>
+                                    <legend>Why should moderators look at this post?</legend>
+                                    {[
+                                        <label key={maps:get(<<"k">>, FR)} class="radio">
+                                            <input type="radio" name={<<"flag-", (integer_to_binary(PostId))/binary>>}
+                                                value={maps:get(<<"k">>, FR)}
+                                                checked={FlagReason =:= maps:get(<<"k">>, FR)}
+                                                onChange={fun() -> FlagReason := maps:get(<<"k">>, FR) end} />
+                                            {maps:get(<<"label">>, FR)}
+                                        </label>
+                                        || FR <- FlagReasonList
+                                    ]}
+                                </fieldset>
+                                <textarea class="input" rows="2"
+                                    placeholder={case FlagReason =:= <<"other">> of true -> <<"Tell the moderators what is wrong (required)">>; false -> <<"Anything the moderators should know (optional)">> end}
+                                    value={FlagDetail}
+                                    onInput={fun(E) -> FlagDetail := E.target.value end}></textarea>
+                                <div class="edit-row">
+                                    <button type="button" class="btn btn-ghost btn-sm" onClick={fun() -> Panel := <<>> end}>Cancel</button>
+                                    <button type="submit" class="btn btn-danger btn-sm" disabled={Busy}>Send flag</button>
+                                </div>
+                            </form>;
+                        false -> undefined
+                    end}
+
+                    {case Panel =:= <<"history">> of
+                        true ->
+                            <div class="panel history-panel">
+                                <div class="panel-head">
+                                    <strong>Edit history</strong>
+                                    <button type="button" class="link-btn" onClick={fun() -> Panel := <<>> end}>Close</button>
+                                </div>
+                                {[
+                                    <div class="revision">
+                                        <div class="revision-meta">
+                                            <strong>{maps:get(<<"editor">>, Rev, <<>>)}</strong> edited{Sep}{maps:get(<<"when">>, Rev, <<>>)}{case maps:get(<<"reason">>, Rev, <<>>) of <<>> -> <<>>; Rsn -> <<Sep/binary, "“", Rsn/binary, "”">> end}
+                                        </div>
+                                        <pre class="diff">
+                                            {[
+                                                <span class={case maps:get(<<"t">>, Op) of <<"+">> -> <<"diff-add">>; <<"-">> -> <<"diff-del">>; _ -> <<>> end}>{maps:get(<<"s">>, Op, <<>>)}</span>
+                                                || Op <- maps:get(<<"ops">>, Rev, [])
+                                            ]}
+                                        </pre>
+                                    </div>
+                                    || Rev <- History
+                                ]}
+                            </div>;
+                        false -> undefined
+                    end}
+                </div>
+            </div>
+        </article>
+    </>.

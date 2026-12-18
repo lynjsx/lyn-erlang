@@ -1,0 +1,54 @@
+-module(roster_endpoints).
+
+%% Custom JSON & CSV Download API Endpoints for ShiftGrid
+
+-route({get, "/api/health"}).
+health() ->
+    lyn_response:json(#{
+        <<"ok">> => true,
+        <<"app">> => <<"ShiftGrid">>,
+        <<"employees">> => lyn_query:count(lyn_db:table(<<"employees">>)),
+        <<"shifts">> => lyn_query:count(lyn_db:table(<<"shifts">>))
+    }).
+
+-route({get, "/api/roster"}).
+roster_api(Arg) ->
+    Params = as_map(Arg),
+    Week = maps:get(<<"week">>, Params, <<>>),
+    lyn_response:json(roster_actions:list_week_roster(Week)).
+
+-route({get, "/api/holidays"}).
+holidays(Arg) ->
+    Params = as_map(Arg),
+    Year = bootstrap:to_int(maps:get(<<"year">>, Params, 0)),
+    Country = maps:get(<<"country">>, Params, <<"US">>),
+    lyn_response:json(roster_actions:get_holidays(Year, Country)).
+
+-route({get, "/api/roster/forecast"}).
+roster_forecast(Arg) ->
+    Params = as_map(Arg),
+    Week = maps:get(<<"week">>, Params, <<>>),
+    lyn_response:json(roster_actions:get_forecast(Week)).
+
+-route({get, "/api/payroll/:jobId::int/download"}).
+download_payroll(Arg) ->
+    Params = as_map(Arg),
+    JobId = bootstrap:to_int(maps:get(<<"jobId">>, Params, 0)),
+    File = filename:join(bootstrap:export_dir(), "payroll-" ++ integer_to_list(JobId) ++ ".csv"),
+    case roster_actions:owns_job(JobId) andalso filelib:is_regular(File) of
+        false ->
+            lyn_response:text(<<"Payroll export #", (integer_to_binary(JobId))/binary, " not found.\n">>, 404);
+        true ->
+            {ok, CsvBin} = file:read_file(File),
+            lyn_response:new(
+                CsvBin,
+                200,
+                #{
+                    <<"content-type">> => <<"text/csv; charset=utf-8">>,
+                    <<"content-disposition">> => <<"attachment; filename=\"shiftgrid-payroll-", (integer_to_binary(JobId))/binary, ".csv\"">>
+                }
+            )
+    end.
+
+as_map(M) when is_map(M) -> M;
+as_map(_) -> #{}.

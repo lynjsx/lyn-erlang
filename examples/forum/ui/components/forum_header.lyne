@@ -1,0 +1,305 @@
+-module(forum_header).
+
+-component.
+site_header(Props) ->
+    Viewer = maps:get(<<"viewer">>, Props, undefined),
+    <header class="site-header">
+        <div class="header-inner">
+            <a class="logo" href="/" aria-label="Agora home">
+                <span class="logo-mark" aria-hidden="true">
+                    <svg viewBox="0 0 64 64" width="28" height="28">
+                        <rect width="64" height="64" rx="14" fill="currentColor" />
+                        <path d="M14 20a6 6 0 0 1 6-6h24a6 6 0 0 1 6 6v16a6 6 0 0 1-6 6H30l-10 8v-8a6 6 0 0 1-6-6z" fill="#fff" />
+                    </svg>
+                </span>
+                <span class="logo-text">Agora</span>
+            </a>
+            <nav class="main-nav" aria-label="Sections">
+                <a href="/">Latest</a>
+                <a href="/categories">Categories</a>
+                <a href="/tags">Tags</a>
+                <a href="/leaderboard">Leaderboard</a>
+            </nav>
+            {search_box()}
+            <div class="header-actions">
+                {case Viewer of
+                    undefined ->
+                        <>
+                            <a class="btn btn-ghost btn-sm" href="/login">Sign in</a>
+                            <a class="btn btn-primary btn-sm" href="/signup">Join Agora</a>
+                        </>;
+                    _ ->
+                        <>
+                            <a class="btn btn-primary btn-sm new-thread-btn" href="/new">+ New thread</a>
+                            {inbox_link()}
+                            {notification_bell()}
+                            {user_menu(#{<<"viewer">> => Viewer})}
+                        </>
+                end}
+            </div>
+        </div>
+    </header>.
+
+-component.
+search_box() ->
+    Q = state(<<>>),
+    Sep = forum_format:sep(),
+    Open = state(false),
+    Res = state(#{<<"threads">> => [], <<"users">> => [], <<"tags">> => []}),
+    Active = state(-1),
+    Loading = state(false),
+    Threads = maps:get(<<"threads">>, Res, []),
+    Users = maps:get(<<"users">>, Res, []),
+    Tags = maps:get(<<"tags">>, Res, []),
+    NThreads = length(Threads),
+    NUsers = length(Users),
+    Links = [<<"/t/", (integer_to_binary(maps:get(<<"id">>, T)))/binary>> || T <- Threads]
+         ++ [<<"/u/", (string:lowercase(maps:get(<<"username">>, U)))/binary>> || U <- Users]
+         ++ [<<"/tag/", (maps:get(<<"name">>, G))/binary>> || G <- Tags],
+    <form class="search" role="search" action="/search" method="get" onSubmit={fun(E) ->
+        e_prevent(E),
+        Open := false,
+        Target = case Active >= 0 andalso Active < length(Links) of
+            true -> lists:nth(Active + 1, Links);
+            false -> <<"/search?q=", (rawurlencode(Q))/binary>>
+        end,
+        navigate(Target)
+    end}>
+        <label class="sr-only" for="site-search">Search the forum</label>
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input id="site-search" name="q" type="search" autocomplete="off"
+            placeholder="Search… try author:tomas is:solved"
+            role="combobox"
+            aria-expanded={case Open andalso length(Links) > 0 of true -> <<"true">>; false -> <<"false">> end}
+            aria-controls="search-typeahead"
+            aria-activedescendant={case Active >= 0 of true -> <<"ta-", (integer_to_binary(Active))/binary>>; false -> <<>> end}
+            value={Q}
+            onInput={fun(E) ->
+                Val = E.target.value,
+                Q := Val,
+                Open := true,
+                Active := -1,
+                Term = string:trim(Val),
+                case string:length(Term) < 2 of
+                    true ->
+                        Res := #{<<"threads">> => [], <<"users">> => [], <<"tags">> => []},
+                        Loading := false;
+                    false ->
+                        Loading := true,
+                        try
+                            Found = forum_actions:search_suggest(Term),
+                            case maps:get(<<"ok">>, Found, false) of
+                                true -> Res := Found;
+                                false -> ok
+                            end
+                        catch _:_ -> ok end,
+                        Loading := false
+                end
+            end}
+            onKeyDown={fun(E) ->
+                Key = e_key(E),
+                case Key of
+                    <<"ArrowDown">> ->
+                        e_prevent(E),
+                        Open := true,
+                        Active := min(length(Links) - 1, Active + 1);
+                    <<"ArrowUp">> ->
+                        e_prevent(E),
+                        Active := max(-1, Active - 1);
+                    <<"Escape">> ->
+                        Open := false,
+                        Active := -1;
+                    _ -> ok
+                end
+            end}
+            onFocus={fun() -> Open := true end}
+            onBlur={fun() -> setTimeout(fun() -> Open := false end, 160) end} />
+        {case Open andalso string:length(string:trim(Q)) >= 2 of
+            true ->
+                <div class="typeahead" id="search-typeahead" role="listbox">
+                    {case Loading andalso length(Links) =:= 0 of true -> <div class="ta-empty">Searching…</div>; false -> undefined end}
+                    {case (not Loading) andalso length(Links) =:= 0 of true -> <div class="ta-empty">No quick matches. Press Enter for a full search.</div>; false -> undefined end}
+                    {case NThreads > 0 of true -> <div class="ta-group">Threads</div>; false -> undefined end}
+                    {[
+                        <a id={<<"ta-", (integer_to_binary(I))/binary>>} role="option"
+                           aria-selected={case Active =:= I of true -> <<"true">>; false -> <<"false">> end}
+                           class={case Active =:= I of true -> <<"ta-item active">>; false -> <<"ta-item">> end}
+                           href={<<"/t/", (integer_to_binary(maps:get(<<"id">>, T)))/binary>>}>
+                            <span class="ta-title">
+                                {[<span class={case maps:get(<<"m">>, P, false) of true -> <<"hl">>; false -> <<>> end}>{maps:get(<<"t">>, P, <<>>)}</span> || P <- maps:get(<<"parts">>, T, [])]}
+                            </span>
+                            <span class="ta-meta">
+                                {case maps:get(<<"solved">>, T, false) of true -> <<"✓ solved", Sep/binary>>; false -> <<>> end}{maps:get(<<"replies">>, T, 0)} replies
+                            </span>
+                        </a>
+                        || {I, T} <- lists:enumerate(0, Threads)
+                    ]}
+                    {case NUsers > 0 of true -> <div class="ta-group">People</div>; false -> undefined end}
+                    {[
+                        <a id={<<"ta-", (integer_to_binary(NThreads + I))/binary>>} role="option"
+                           aria-selected={case Active =:= NThreads + I of true -> <<"true">>; false -> <<"false">> end}
+                           class={case Active =:= NThreads + I of true -> <<"ta-item active">>; false -> <<"ta-item">> end}
+                           href={<<"/u/", (string:lowercase(maps:get(<<"username">>, U)))/binary>>}>
+                            <span class="avatar avatar-xs" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, U, 200)))/binary>>}>{maps:get(<<"initials">>, U, <<"?">>)}</span>
+                            <span class="ta-title">{maps:get(<<"name">>, U, <<>>)}</span>
+                            <span class="ta-meta">@{maps:get(<<"username">>, U, <<>>)}</span>
+                        </a>
+                        || {I, U} <- lists:enumerate(0, Users)
+                    ]}
+                    {case length(Tags) > 0 of true -> <div class="ta-group">Tags</div>; false -> undefined end}
+                    {[
+                        <a id={<<"ta-", (integer_to_binary(NThreads + NUsers + I))/binary>>} role="option"
+                           aria-selected={case Active =:= NThreads + NUsers + I of true -> <<"true">>; false -> <<"false">> end}
+                           class={case Active =:= NThreads + NUsers + I of true -> <<"ta-item active">>; false -> <<"ta-item">> end}
+                           href={<<"/tag/", (maps:get(<<"name">>, G))/binary>>}>
+                            <span class="tag">#{maps:get(<<"name">>, G)}</span>
+                            <span class="ta-meta">{maps:get(<<"count">>, G, 0)} threads</span>
+                        </a>
+                        || {I, G} <- lists:enumerate(0, Tags)
+                    ]}
+                    <a class="ta-all"
+                        href={<<"/search?q=", (string:replace(string:replace(string:replace(Q, <<"%">>, <<"%25">>, all), <<"&">>, <<"%26">>, all), <<"#">>, <<"%23">>, all))/binary>>}
+                        onClick={fun(E) -> e_prevent(E), Open := false, navigate(<<"/search?q=", (rawurlencode(Q))/binary>>) end}>All results for “{Q}” →</a>
+                </div>;
+            false -> undefined
+        end}
+    </form>.
+
+-component.
+notification_bell() ->
+    Unread = context(<<"unread">>, #{<<"notifications">> => 0, <<"messages">> => 0}),
+    Open = state(false),
+    Items = state([]),
+    Loading = state(false),
+    NCount = maps:get(<<"notifications">>, Unread, 0),
+    <div class="menu-wrap">
+        <button type="button" class="icon-btn" aria-haspopup="true"
+            aria-expanded={case Open of true -> <<"true">>; false -> <<"false">> end}
+            aria-label={case NCount > 0 of true -> <<(integer_to_binary(NCount))/binary, " unread notifications">>; false -> <<"Notifications">> end}
+            onClick={fun() ->
+                NextOpen = not Open,
+                Open := NextOpen,
+                case NextOpen of
+                    true ->
+                        Loading := true,
+                        R = forum_actions:load_notifications(<<"all">>, 8),
+                        case maps:get(<<"ok">>, R, false) of
+                            true ->
+                                Items := maps:get(<<"items">>, R, []),
+                                Unread := maps:get(<<"unread">>, R, Unread);
+                            false -> ok
+                        end,
+                        Loading := false;
+                    false -> ok
+                end
+            end}>
+            <span aria-hidden="true">🔔</span>
+            {case NCount > 0 of
+                true -> <span class="count-pill">{case NCount > 99 of true -> <<"99+">>; false -> NCount end}</span>;
+                false -> undefined
+            end}
+        </button>
+        {case Open of true -> <div class="menu-backdrop" onClick={fun() -> Open := false end}></div>; false -> undefined end}
+        {case Open of
+            true ->
+                <div class="menu notif-menu" role="menu">
+                    <div class="menu-head">
+                        <strong>Notifications</strong>
+                        <button type="button" class="link-btn" disabled={NCount =:= 0} onClick={fun() ->
+                            R = forum_actions:read_notifications([]),
+                            case maps:get(<<"ok">>, R, false) of
+                                true ->
+                                    Unread := maps:get(<<"unread">>, R, Unread),
+                                    Items := [maps:put(<<"read">>, true, N) || N <- Items];
+                                false -> ok
+                            end
+                        end}>Mark all read</button>
+                    </div>
+                    {case Loading andalso length(Items) =:= 0 of true -> <div class="menu-empty">Loading…</div>; false -> undefined end}
+                    {case (not Loading) andalso length(Items) =:= 0 of true -> <div class="menu-empty">Nothing yet. Replies, mentions and badges show up here.</div>; false -> undefined end}
+                    {[
+                        <a class={case maps:get(<<"read">>, N, false) of true -> <<"notif">>; false -> <<"notif unread">> end}
+                           href={maps:get(<<"href">>, N, <<"/notifications">>)} role="menuitem"
+                           onClick={fun(E) ->
+                               e_prevent(E),
+                               Open := false,
+                               case maps:get(<<"read">>, N, false) of
+                                   false ->
+                                       R = forum_actions:read_notifications([maps:get(<<"id">>, N)]),
+                                       case maps:get(<<"ok">>, R, false) of
+                                           true -> Unread := maps:get(<<"unread">>, R, Unread);
+                                           false -> ok
+                                       end;
+                                   true -> ok
+                               end,
+                               navigate(maps:get(<<"href">>, N, <<"/notifications">>))
+                           end}>
+                            <span class={<<"notif-icon notif-", (maps:get(<<"type">>, N, <<"mod">>))/binary>>} aria-hidden="true">{maps:get(<<"icon">>, N, <<"•">>)}</span>
+                            <span class="notif-body">
+                                <span class="notif-text">{maps:get(<<"text">>, N, <<>>)}</span>
+                                {case maps:get(<<"title">>, N, <<>>) of <<>> -> undefined; T -> <span class="notif-title">{T}</span> end}
+                                <span class="notif-time">{maps:get(<<"ago">>, N, <<>>)}</span>
+                            </span>
+                        </a>
+                        || N <- Items
+                    ]}
+                    <a class="menu-foot" href="/notifications" onClick={fun() -> Open := false end}>See all notifications →</a>
+                </div>;
+            false -> undefined
+        end}
+    </div>.
+
+-component.
+inbox_link() ->
+    Unread = context(<<"unread">>, #{<<"notifications">> => 0, <<"messages">> => 0}),
+    MCount = maps:get(<<"messages">>, Unread, 0),
+    <a class="icon-btn" href="/messages" aria-label={case MCount > 0 of true -> <<(integer_to_binary(MCount))/binary, " unread messages">>; false -> <<"Messages">> end}>
+        <span aria-hidden="true">✉️</span>
+        {case MCount > 0 of true -> <span class="count-pill">{MCount}</span>; false -> undefined end}
+    </a>.
+
+-component.
+user_menu(Props) ->
+    Viewer = maps:get(<<"viewer">>, Props),
+    VName = maps:get(<<"name">>, Viewer),
+    VUser = maps:get(<<"username">>, Viewer),
+    VInit = maps:get(<<"initials">>, Viewer),
+    VHue = maps:get(<<"hue">>, Viewer),
+    VRep = maps:get(<<"reputation">>, Viewer),
+    VRole = maps:get(<<"role">>, Viewer),
+    Staff = (VRole =:= <<"admin">>) orelse (VRole =:= <<"moderator">>),
+    ProfileHref = <<"/u/", (string:lowercase(VUser))/binary>>,
+    Sep = forum_format:sep(),
+    Open = state(false),
+    Busy = state(false),
+    <div class="menu-wrap">
+        <button type="button" class="avatar-btn" aria-haspopup="true"
+            aria-expanded={case Open of true -> <<"true">>; false -> <<"false">> end}
+            aria-label="Your account"
+            onClick={fun() -> Open := not Open end}>
+            <span class="avatar avatar-sm" style={<<"--h: ", (integer_to_binary(VHue))/binary>>}>{VInit}</span>
+        </button>
+        {case Open of true -> <div class="menu-backdrop" onClick={fun() -> Open := false end}></div>; false -> undefined end}
+        {case Open of
+            true ->
+                <div class="menu user-menu" role="menu">
+                    <div class="menu-head menu-user">
+                        <strong>{VName}</strong>
+                        <span class="muted">@{VUser}{Sep}{VRep} rep</span>
+                    </div>
+                    <a role="menuitem" href={ProfileHref} onClick={fun() -> Open := false end}>Profile</a>
+                    <a role="menuitem" href="/bookmarks" onClick={fun() -> Open := false end}>Bookmarks</a>
+                    <a role="menuitem" href="/messages" onClick={fun() -> Open := false end}>Messages</a>
+                    <a role="menuitem" href="/?filter=following" onClick={fun() -> Open := false end}>Following</a>
+                    <a role="menuitem" href="/settings" onClick={fun() -> Open := false end}>Settings</a>
+                    {case Staff of true -> <a role="menuitem" class="menu-mod" href="/mod" onClick={fun() -> Open := false end}>Moderation</a>; false -> undefined end}
+                    <button type="button" role="menuitem" class="menu-signout" disabled={Busy} onClick={fun() ->
+                        Busy := true,
+                        Open := false,
+                        R = forum_actions:sign_out(),
+                        location:assign(maps:get(<<"url">>, R, <<"/">>))
+                    end}>Sign out</button>
+                </div>;
+            false -> undefined
+        end}
+    </div>.

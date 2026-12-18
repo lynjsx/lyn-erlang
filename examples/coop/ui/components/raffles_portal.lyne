@@ -1,0 +1,365 @@
+-module(coop_raffles_portal).
+
+%% Raffle campaigns: entries and prize draws for everyone; ticket issuance,
+%% campaign creation, and draws for staff and directors.
+
+raffles_result(M, Res) ->
+    case maps:get(<<"ok">>, Res, false) of
+        true -> Res#{<<"data">> => coop_store:get_raffles_data(maps:get(<<"id">>, M))};
+        false -> Res
+    end.
+
+-rpc.
+submit_new_raffle_campaign(Title, Description, DrawDate, PrizesText) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            raffles_result(M, coop_store:create_raffle_campaign(maps:get(<<"id">>, M), #{
+                <<"title">> => Title,
+                <<"description">> => Description,
+                <<"drawDate">> => DrawDate,
+                <<"prizesText">> => PrizesText
+            }))
+    end.
+
+-rpc.
+submit_raffle_tickets(CampaignId, TargetMemberId, Count, Reason) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> raffles_result(M, coop_store:issue_raffle_tickets(maps:get(<<"id">>, M), CampaignId, TargetMemberId, Count, Reason))
+    end.
+
+-rpc.
+submit_raffle_bulk_tickets(CampaignId, AmountPerTicket) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> raffles_result(M, coop_store:bulk_issue_savings_tickets(maps:get(<<"id">>, M), CampaignId, AmountPerTicket))
+    end.
+
+-rpc.
+submit_raffle_draw(CampaignId, PrizeIndex) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> raffles_result(M, coop_store:draw_raffle_prize(maps:get(<<"id">>, M), CampaignId, PrizeIndex))
+    end.
+
+-component.
+raffles_portal(Initial) ->
+    InitRaffles = maps:get(<<"raffles">>, Initial, []),
+    FirstCampId = case InitRaffles of [R0 | _] -> maps:get(<<"id">>, R0, 1); [] -> 1 end,
+    InitMembers = maps:get(<<"activeMembers">>, Initial, []),
+    FirstMemId = case InitMembers of [M0 | _] -> maps:get(<<"id">>, M0, 1); [] -> 1 end,
+    InitActor = maps:get(<<"actor">>, Initial, #{}),
+
+    Data = state(Initial),
+    SelectedCampaignId = state(FirstCampId),
+    TargetMemberId = state(FirstMemId),
+    TicketCount = state(<<"2">>),
+    TicketReason = state(<<"Store Promo Bonus">>),
+    NewTitle = state(<<>>),
+    NewDate = state(<<"2026-12-30">>),
+    NewDesc = state(<<>>),
+    NewPrizes = state(<<"Grand Prize: Smart Inverter TV\n2nd Prize: ₱10,000 Savings Credit\n3rd Prize: Rice Cooker & Grocery Pack"/utf8>>),
+    DrawingLabel = state(<<>>),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+
+    BulkThreshold = 10000,
+    ActorId = maps:get(<<"id">>, InitActor, 0),
+    CanManage = (maps:get(<<"isEmployee">>, InitActor, false) =:= true) orelse
+                (maps:get(<<"isDirector">>, InitActor, false) =:= true),
+
+    Raffles = maps:get(<<"raffles">>, Data, []),
+    MatchedRaffles = lists:filter(fun(R) -> maps:get(<<"id">>, R) =:= SelectedCampaignId end, Raffles),
+    Campaign = case MatchedRaffles of
+        [CR | _] -> CR;
+        [] ->
+            case Raffles of
+                [FR | _] -> FR;
+                [] -> undefined
+            end
+    end,
+    CampTickets = case Campaign of
+        undefined -> [];
+        _ -> maps:get(<<"tickets">>, Campaign, [])
+    end,
+    MyTickets = lists:filter(fun(T) -> maps:get(<<"memberId">>, T) =:= ActorId end, CampTickets),
+    ActiveMembers = maps:get(<<"activeMembers">>, Data, []),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case DrawingLabel =/= <<>> of
+            true -> <div class="alert alert-info"><strong>{DrawingLabel}</strong></div>;
+            false -> undefined
+        end}
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="tabs">
+            {[
+                <button
+                    key={maps:get(<<"id">>, R)}
+                    type="button"
+                    class={case Campaign =/= undefined andalso maps:get(<<"id">>, Campaign) =:= maps:get(<<"id">>, R) of true -> <<"tab-btn active">>; false -> <<"tab-btn">> end}
+                    onClick={fun() -> SelectedCampaignId := maps:get(<<"id">>, R) end}
+                >
+                    {maps:get(<<"title">>, R)} ({maps:get(<<"status">>, R)})
+                </button>
+                || R <- Raffles
+            ]}
+        </div>
+
+        {case Campaign =/= undefined andalso Campaign =/= null of
+            true ->
+                <div style="display:flex; flex-direction:column; gap:20px;">
+                    <div class="grid grid-3">
+                        <div class="stat-card">
+                            <span class="stat-label">Draw Date</span>
+                            <span class="stat-value" style="font-size:1.25rem;">{maps:get(<<"drawDate">>, Campaign)}</span>
+                            <span class="stat-note">{maps:get(<<"description">>, Campaign)}</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Total Drum Entries</span>
+                            <span class="stat-value">{length(CampTickets)}</span>
+                            <span class="stat-note">Unique verified raffle stubs</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Your Active Stubs</span>
+                            <span class="stat-value">{length(MyTickets)}</span>
+                            <span class="stat-note">
+                                {case length(MyTickets) > 0 of
+                                    true -> iolist_to_binary(lists:join(<<", ">>, [maps:get(<<"ticketNo">>, T) || T <- MyTickets]));
+                                    false -> <<"No stubs yet">>
+                                end}
+                            </span>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Prize Tiers & Live Raffle Draw</h2>
+                                <div class="card-sub">Cryptographically random selection using server-side Erlang crypto:strong_rand_bytes</div>
+                            </div>
+                            <span class={case maps:get(<<"status">>, Campaign) =:= <<"completed">> of true -> <<"badge badge-success">>; false -> <<"badge badge-info">> end}>
+                                {maps:get(<<"status">>, Campaign)}
+                            </span>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Tier</th>
+                                        <th>Prize</th>
+                                        <th>Winning Ticket</th>
+                                        <th>Winner</th>
+                                        <th>Draw</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={Idx}>
+                                            <td><strong>{maps:get(<<"tier">>, Prize)}</strong></td>
+                                            <td>{maps:get(<<"prizeName">>, Prize)}</td>
+                                            <td class="mono">
+                                                {case maps:get(<<"winnerTicketNo">>, Prize, null) of
+                                                    null -> <<"—"/utf8>>;
+                                                    undefined -> <<"—"/utf8>>;
+                                                    <<>> -> <<"—"/utf8>>;
+                                                    WT -> WT
+                                                end}
+                                            </td>
+                                            <td>
+                                                {case maps:get(<<"winnerName">>, Prize, null) of
+                                                    null -> <span class="muted">Awaiting draw</span>;
+                                                    undefined -> <span class="muted">Awaiting draw</span>;
+                                                    <<>> -> <span class="muted">Awaiting draw</span>;
+                                                    WN -> <strong>{WN}</strong>
+                                                end}
+                                            </td>
+                                            <td>
+                                                {case maps:get(<<"winnerTicketNo">>, Prize, null) of
+                                                    WT2 ->
+                                                        case WT2 =/= null andalso WT2 =/= undefined andalso WT2 =/= <<>> of
+                                                            true ->
+                                                                <span class="badge badge-success">Awarded</span>;
+                                                            false ->
+                                                                case CanManage of
+                                                                    true ->
+                                                                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                                            Busy := true,
+                                                                            Tier = maps:get(<<"tier">>, Prize, <<>>),
+                                                                            DrawingLabel := (<<"Spinning the raffle drum for ", Tier/binary, "...">>),
+                                                                            Res = coop_raffles_portal:submit_raffle_draw(maps:get(<<"id">>, Campaign), Idx - 1),
+                                                                            Busy := false,
+                                                                            DrawingLabel := <<>>,
+                                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                                false ->
+                                                                                    FeedbackTone := <<"danger">>,
+                                                                                    Feedback := maps:get(<<"error">>, Res, <<"Draw failed.">>);
+                                                                                true ->
+                                                                                    W = maps:get(<<"winner">>, Res, #{}),
+                                                                                    WNo = maps:get(<<"winnerTicketNo">>, W, <<>>),
+                                                                                    WName = maps:get(<<"winnerName">>, W, <<>>),
+                                                                                    WPrize = maps:get(<<"prizeName">>, W, <<>>),
+                                                                                    FeedbackTone := <<"success">>,
+                                                                                    Feedback := (<<"Winner Drawn! Ticket ", WNo/binary, " — "/utf8, WName/binary, " won ", WPrize/binary, "!">>),
+                                                                                    Data := maps:get(<<"data">>, Res)
+                                                                            end
+                                                                        end}>Draw Winner</button>;
+                                                                    false -> undefined
+                                                                end
+                                                        end
+                                                end}
+                                            </td>
+                                        </tr>
+                                        || {Idx, Prize} <- lists:enumerate(1, maps:get(<<"prizes">>, Campaign, []))
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    {case CanManage andalso maps:get(<<"status">>, Campaign) =:= <<"open">> of
+                        true ->
+                            <div class="grid grid-2">
+                                <div class="card">
+                                    <div class="card-header">
+                                        <h2 class="card-title">Issue Raffle Tickets</h2>
+                                        <button type="button" class="btn btn-sm" disabled={Busy} onClick={fun() ->
+                                            Busy := true,
+                                            Res = coop_raffles_portal:submit_raffle_bulk_tickets(maps:get(<<"id">>, Campaign), BulkThreshold),
+                                            Busy := false,
+                                            case maps:get(<<"ok">>, Res, false) of
+                                                false ->
+                                                    FeedbackTone := <<"danger">>,
+                                                    Feedback := maps:get(<<"error">>, Res, <<"Bulk issue failed.">>);
+                                                true ->
+                                                    Cnt = integer_to_binary(maps:get(<<"totalIssued">>, Res, 0)),
+                                                    FeedbackTone := <<"success">>,
+                                                    Feedback := (<<"Bulk-issued ", Cnt/binary, " tickets based on member savings!">>),
+                                                    Data := maps:get(<<"data">>, Res)
+                                            end
+                                        end}>Bulk Issue (1 per ₱10,000)</button>
+                                    </div>
+                                    <form class="form-grid" onSubmit={fun(E) ->
+                                        e_prevent(E),
+                                        Busy := true,
+                                        Res = coop_raffles_portal:submit_raffle_tickets(maps:get(<<"id">>, Campaign), TargetMemberId, TicketCount, TicketReason),
+                                        Busy := false,
+                                        case maps:get(<<"ok">>, Res, false) of
+                                            false ->
+                                                FeedbackTone := <<"danger">>,
+                                                Feedback := maps:get(<<"error">>, Res, <<"Could not issue tickets.">>);
+                                            true ->
+                                                Cnt = integer_to_binary(maps:get(<<"issued">>, Res, 0)),
+                                                FeedbackTone := <<"success">>,
+                                                Feedback := (<<"Issued ", Cnt/binary, " ticket(s)!">>),
+                                                Data := maps:get(<<"data">>, Res)
+                                        end
+                                    end}>
+                                        <div class="field">
+                                            <label for="rf-mem">Member</label>
+                                            <select id="rf-mem" value={integer_to_binary(TargetMemberId)} onChange={fun(E) -> TargetMemberId := binary_to_integer(e_value(E)) end}>
+                                                {[
+                                                    <option key={maps:get(<<"id">>, Am)} value={integer_to_binary(maps:get(<<"id">>, Am))}>
+                                                        {maps:get(<<"name">>, Am)} ({maps:get(<<"memberCode">>, Am)})
+                                                    </option>
+                                                    || Am <- ActiveMembers
+                                                ]}
+                                            </select>
+                                        </div>
+                                        <div class="field">
+                                            <label for="rf-qty">Ticket Count</label>
+                                            <input id="rf-qty" type="number" min="1" max="25" value={TicketCount} onInput={fun(E) -> TicketCount := e_value(E) end} />
+                                        </div>
+                                        <div class="field full">
+                                            <label for="rf-rsn">Reason</label>
+                                            <input id="rf-rsn" value={TicketReason} onInput={fun(E) -> TicketReason := e_value(E) end} />
+                                        </div>
+                                        <div class="field full">
+                                            <button class="btn btn-primary" type="submit" disabled={Busy}>Issue Tickets</button>
+                                        </div>
+                                    </form>
+                                </div>
+
+                                <div class="card">
+                                    <div class="card-header">
+                                        <h2 class="card-title">Create New Raffle Campaign</h2>
+                                    </div>
+                                    <form class="form-grid" onSubmit={fun(E) ->
+                                        e_prevent(E),
+                                        Busy := true,
+                                        Res = coop_raffles_portal:submit_new_raffle_campaign(NewTitle, NewDesc, NewDate, NewPrizes),
+                                        Busy := false,
+                                        case maps:get(<<"ok">>, Res, false) of
+                                            false ->
+                                                FeedbackTone := <<"danger">>,
+                                                Feedback := maps:get(<<"error">>, Res, <<"Could not create campaign.">>);
+                                            true ->
+                                                NewTitle := <<>>,
+                                                NewDesc := <<>>,
+                                                FeedbackTone := <<"success">>,
+                                                Feedback := <<"New raffle campaign created!">>,
+                                                Data := maps:get(<<"data">>, Res)
+                                        end
+                                    end}>
+                                        <div class="field">
+                                            <label for="nc-title">Campaign Title</label>
+                                            <input id="nc-title" value={NewTitle} onInput={fun(E) -> NewTitle := e_value(E) end} required placeholder="Q1 Coop Bonanza" />
+                                        </div>
+                                        <div class="field">
+                                            <label for="nc-date">Draw Date</label>
+                                            <input id="nc-date" type="date" value={NewDate} onInput={fun(E) -> NewDate := e_value(E) end} required />
+                                        </div>
+                                        <div class="field full">
+                                            <label for="nc-desc">Eligibility Rule</label>
+                                            <input id="nc-desc" value={NewDesc} onInput={fun(E) -> NewDesc := e_value(E) end} placeholder="1 ticket per ₱5,000 savings deposit" />
+                                        </div>
+                                        <div class="field full">
+                                            <label for="nc-pr">Prizes (One per line)</label>
+                                            <textarea id="nc-pr" rows="3" value={NewPrizes} onInput={fun(E) -> NewPrizes := e_value(E) end}></textarea>
+                                        </div>
+                                        <div class="field full">
+                                            <button class="btn btn-primary" type="submit" disabled={Busy}>Launch Campaign</button>
+                                        </div>
+                                    </form>
+                                </div>
+                            </div>;
+                        false -> undefined
+                    end}
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h2 class="card-title">Issued Ticket Drum ({length(CampTickets)})</h2>
+                        </div>
+                        <div class="table-wrap" style="max-height:260px; overflow-y:auto;">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Ticket #</th>
+                                        <th>Member</th>
+                                        <th>Qualification</th>
+                                        <th>Issued</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={maps:get(<<"id">>, T)}>
+                                            <td class="mono"><strong>{maps:get(<<"ticketNo">>, T)}</strong></td>
+                                            <td>{maps:get(<<"memberName">>, T)}</td>
+                                            <td>{maps:get(<<"reason">>, T)}</td>
+                                            <td class="mono">{string:slice(maps:get(<<"issuedAt">>, T, <<>>), 0, 10)}</td>
+                                        </tr>
+                                        || T <- CampTickets
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>;
+            false -> undefined
+        end}
+    </div>.

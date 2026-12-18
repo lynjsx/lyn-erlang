@@ -1,0 +1,416 @@
+-module(coop_board).
+
+%% Board of Directors page (`/board`): directors roster, resolution filing & quorum voting,
+%% high-value loan voting, and cooperative treasury KPIs.
+
+board_result(M, Res) ->
+    case maps:get(<<"ok">>, Res, false) of
+        true -> #{<<"ok">> => true, <<"data">> => coop_store:get_board_data(maps:get(<<"id">>, M))};
+        false -> Res
+    end.
+
+-rpc.
+submit_resolution(Title, Category, Summary) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            board_result(M, coop_store:create_board_resolution(maps:get(<<"id">>, M), #{
+                <<"title">> => Title,
+                <<"category">> => Category,
+                <<"summary">> => Summary
+            }))
+    end.
+
+-rpc.
+submit_resolution_vote(ResolutionId, Vote, Remark) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> board_result(M, coop_store:vote_board_resolution(maps:get(<<"id">>, M), ResolutionId, Vote, Remark))
+    end.
+
+-rpc.
+submit_board_loan_vote(LoanId, Vote, Note) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> board_result(M, coop_store:review_loan_board(maps:get(<<"id">>, M), LoanId, Vote, Note))
+    end.
+
+-component.
+board_portal(Initial) ->
+    InitActor = maps:get(<<"actor">>, Initial, #{}),
+    Data = state(Initial),
+    ResTitle = state(<<>>),
+    ResCategory = state(<<"Loan Policy">>),
+    ResSummary = state(<<>>),
+    VoteRemark = state(<<>>),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+
+    IsDirector = maps:get(<<"isDirector">>, InitActor, false) =:= true,
+    Dot = <<194, 183>>,
+    DotSep = <<32, 194, 183, 32>>,
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    Directors = maps:get(<<"directors">>, Data, []),
+    Quorum = max(2, ceil(length(Directors) / 2)),
+    Sheet = maps:get(<<"balanceSheet">>, Data, #{}),
+    BoardLoans = maps:get(<<"boardLoans">>, Data, []),
+    Resolutions = maps:get(<<"resolutions">>, Data, []),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case IsDirector of
+            false ->
+                <div class="alert alert-warning">
+                    Only elected Board of Directors members (Elena, David, Ramon) can file resolutions or cast votes.
+                </div>;
+            true -> undefined
+        end}
+
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="grid grid-4">
+            <div class="stat-card">
+                <span class="stat-label">Directors Seated</span>
+                <span class="stat-value">{length(Directors)}</span>
+                <span class="stat-note">Quorum: {Quorum} votes</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Total Coop Assets</span>
+                <span class="stat-value">₱{Fmt(maps:get(<<"totalAssets">>, Sheet, 0))}</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Loans Receivable</span>
+                <span class="stat-value">₱{Fmt(maps:get(<<"loansReceivable">>, Sheet, 0))}</span>
+            </div>
+            <div class="stat-card">
+                <span class="stat-label">Net Surplus</span>
+                <span class="stat-value">₱{Fmt(maps:get(<<"netSurplus">>, Sheet, 0))}</span>
+            </div>
+        </div>
+
+        <div class="grid grid-2">
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Board of Directors Roster</h2>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Director</th>
+                                <th>Seat</th>
+                                <th class="num">Share Capital</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {[
+                                <tr key={maps:get(<<"id">>, D)}>
+                                    <td><strong>{maps:get(<<"name">>, D)}</strong><div class="card-sub">{maps:get(<<"department">>, D)}</div></td>
+                                    <td><span class="badge badge-primary">{maps:get(<<"boardRole">>, D)}</span></td>
+                                    <td class="num">₱{Fmt(maps:get(<<"shareCapital">>, D, 0))}</td>
+                                </tr>
+                                || D <- Directors
+                            ]}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">File New Board Resolution</h2>
+                </div>
+                {case IsDirector of
+                    false ->
+                        <div class="empty-state">Switch to a Director account to propose a resolution.</div>;
+                    true ->
+                        <form class="form-grid" onSubmit={fun(E) ->
+                            e_prevent(E),
+                            Busy := true,
+                            Res = coop_board:submit_resolution(ResTitle, ResCategory, ResSummary),
+                            Busy := false,
+                            case maps:get(<<"ok">>, Res, false) of
+                                true ->
+                                    ResTitle := <<>>,
+                                    ResSummary := <<>>,
+                                    FeedbackTone := <<"success">>,
+                                    Feedback := <<"Board resolution filed and open for Director votes!">>,
+                                    Data := maps:get(<<"data">>, Res);
+                                false ->
+                                    FeedbackTone := <<"danger">>,
+                                    Feedback := maps:get(<<"error">>, Res, <<"Could not file resolution.">>)
+                            end
+                        end}>
+                            <div class="field full">
+                                <label for="br-title">Resolution Title</label>
+                                <input id="br-title" value={ResTitle} onInput={fun(E) -> ResTitle := e_value(E) end} required placeholder="e.g., Lower Appliance Loan Rate to 8%" />
+                            </div>
+                            <div class="field full">
+                                <label for="br-cat">Category</label>
+                                <select id="br-cat" value={ResCategory} onChange={fun(E) -> ResCategory := e_value(E) end}>
+                                    <option value="Loan Policy">Loan Policy</option>
+                                    <option value="Dividends & Savings">Dividends & Savings</option>
+                                    <option value="Treasury & Petty Cash">Treasury & Petty Cash</option>
+                                    <option value="Member Engagement">Member Engagement</option>
+                                </select>
+                            </div>
+                            <div class="field full">
+                                <label for="br-sum">Summary / Motion</label>
+                                <textarea id="br-sum" rows="3" value={ResSummary} onInput={fun(E) -> ResSummary := e_value(E) end} required placeholder="Detail the policy change or budget authorization..."></textarea>
+                            </div>
+                            <div class="field full">
+                                <button class="btn btn-primary" type="submit" disabled={Busy}>Submit Resolution for Vote</button>
+                            </div>
+                        </form>
+                end}
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">High-Value Loans Requiring Board Vote</h2>
+                    <div class="card-sub">Loans exceeding each product's board approval threshold</div>
+                </div>
+            </div>
+            {case length(BoardLoans) =:= 0 of
+                true ->
+                    <div class="empty-state">No board-level loans recorded.</div>;
+                false ->
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Loan #</th>
+                                    <th>Borrower</th>
+                                    <th>Product</th>
+                                    <th class="num">Amount</th>
+                                    <th>Status</th>
+                                    <th>Votes</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"id">>, L)}>
+                                        <td class="mono">{maps:get(<<"loanNumber">>, L)}</td>
+                                        <td>{maps:get(<<"memberName">>, L)}</td>
+                                        <td>{maps:get(<<"configName">>, L)}</td>
+                                        <td class="num">₱{Fmt(maps:get(<<"principal">>, L, 0))}</td>
+                                        <td>
+                                            <span class={case maps:get(<<"status">>, L) of
+                                                <<"approved">> -> <<"badge badge-success">>;
+                                                <<"active">> -> <<"badge badge-success">>;
+                                                <<"rejected">> -> <<"badge badge-danger">>;
+                                                _ -> <<"badge badge-warning">>
+                                            end}>
+                                                {maps:get(<<"status">>, L)}
+                                            </span>
+                                        </td>
+                                        <td>
+                                            {case maps:get(<<"boardVotes">>, L, []) of
+                                                [] -> <<"None">>;
+                                                Vs ->
+                                                    iolist_to_binary(lists:join(<<", ">>, [
+                                                        <<(maps:get(<<"memberName">>, V))/binary, " (", (maps:get(<<"vote">>, V))/binary, ")">>
+                                                        || V <- Vs
+                                                    ]))
+                                            end}
+                                        </td>
+                                        <td>
+                                            {case IsDirector andalso maps:get(<<"status">>, L) =:= <<"pending_board">> of
+                                                true ->
+                                                    <div class="row-actions">
+                                                        <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_board:submit_board_loan_vote(maps:get(<<"id">>, L), <<"approve">>, VoteRemark),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                true ->
+                                                                    VoteRemark := <<>>,
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Board loan vote recorded.">>,
+                                                                    Data := maps:get(<<"data">>, Res);
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Vote failed.">>)
+                                                            end
+                                                        end}>Approve</button>
+                                                        <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                                            Busy := true,
+                                                            Res = coop_board:submit_board_loan_vote(maps:get(<<"id">>, L), <<"reject">>, VoteRemark),
+                                                            Busy := false,
+                                                            case maps:get(<<"ok">>, Res, false) of
+                                                                true ->
+                                                                    VoteRemark := <<>>,
+                                                                    FeedbackTone := <<"success">>,
+                                                                    Feedback := <<"Board loan vote recorded.">>,
+                                                                    Data := maps:get(<<"data">>, Res);
+                                                                false ->
+                                                                    FeedbackTone := <<"danger">>,
+                                                                    Feedback := maps:get(<<"error">>, Res, <<"Vote failed.">>)
+                                                            end
+                                                        end}>Reject</button>
+                                                    </div>;
+                                                false -> undefined
+                                            end}
+                                        </td>
+                                    </tr>
+                                    || L <- BoardLoans
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+            end}
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">Board Resolutions & Voting Ledger</h2>
+                    <div class="card-sub">Majority quorum automatically passes or rejects open motions</div>
+                </div>
+            </div>
+            <div class="field" style="max-width:420px; margin-bottom:14px;">
+                <label for="bd-remark">Vote Remark (Optional)</label>
+                <input id="bd-remark" value={VoteRemark} onInput={fun(E) -> VoteRemark := e_value(E) end} placeholder="Optional comment recorded with your vote" />
+            </div>
+            <div style="display:flex; flex-direction:column; gap:12px;">
+                {[
+                    <div key={maps:get(<<"id">>, R)} class="card" style="background:var(--surface-alt);">
+                        <div class="card-header">
+                            <div>
+                                <span class="mono">{maps:get(<<"code">>, R)}</span> {Dot} <strong>{maps:get(<<"title">>, R)}</strong>
+                                <div class="card-sub">{maps:get(<<"category">>, R)} {Dot} Proposed by {maps:get(<<"proposedBy">>, R)}</div>
+                            </div>
+                            <span class={case maps:get(<<"status">>, R) of
+                                <<"passed">> -> <<"badge badge-success">>;
+                                <<"rejected">> -> <<"badge badge-danger">>;
+                                _ -> <<"badge badge-warning">>
+                            end}>
+                                {maps:get(<<"status">>, R)}
+                            </span>
+                        </div>
+                        <p style="margin:0 0 10px; font-size:0.9rem;">{maps:get(<<"summary">>, R)}</p>
+                        <div class="card-sub" style="margin-bottom:10px;">
+                            Votes: {iolist_to_binary(lists:join(DotSep, [
+                                <<(maps:get(<<"memberName">>, V))/binary, " [", (maps:get(<<"vote">>, V))/binary, "]">>
+                                || V <- maps:get(<<"votes">>, R, [])
+                            ]))}
+                        </div>
+                        {case IsDirector andalso maps:get(<<"status">>, R) =:= <<"open">> of
+                            true ->
+                                <div class="row-actions">
+                                    <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                        Busy := true,
+                                        Res = coop_board:submit_resolution_vote(maps:get(<<"id">>, R), <<"approve">>, VoteRemark),
+                                        Busy := false,
+                                        case maps:get(<<"ok">>, Res, false) of
+                                            true ->
+                                                VoteRemark := <<>>,
+                                                FeedbackTone := <<"success">>,
+                                                Feedback := <<"Director vote recorded on resolution.">>,
+                                                Data := maps:get(<<"data">>, Res);
+                                            false ->
+                                                FeedbackTone := <<"danger">>,
+                                                Feedback := maps:get(<<"error">>, Res, <<"Vote failed.">>)
+                                        end
+                                    end}>Vote Approve</button>
+                                    <button type="button" class="btn btn-sm" disabled={Busy} onClick={fun() ->
+                                        Busy := true,
+                                        Res = coop_board:submit_resolution_vote(maps:get(<<"id">>, R), <<"abstain">>, VoteRemark),
+                                        Busy := false,
+                                        case maps:get(<<"ok">>, Res, false) of
+                                            true ->
+                                                VoteRemark := <<>>,
+                                                FeedbackTone := <<"success">>,
+                                                Feedback := <<"Director vote recorded on resolution.">>,
+                                                Data := maps:get(<<"data">>, Res);
+                                            false ->
+                                                FeedbackTone := <<"danger">>,
+                                                Feedback := maps:get(<<"error">>, Res, <<"Vote failed.">>)
+                                        end
+                                    end}>Abstain</button>
+                                    <button type="button" class="btn btn-danger btn-sm" disabled={Busy} onClick={fun() ->
+                                        Busy := true,
+                                        Res = coop_board:submit_resolution_vote(maps:get(<<"id">>, R), <<"reject">>, VoteRemark),
+                                        Busy := false,
+                                        case maps:get(<<"ok">>, Res, false) of
+                                            true ->
+                                                VoteRemark := <<>>,
+                                                FeedbackTone := <<"success">>,
+                                                Feedback := <<"Director vote recorded on resolution.">>,
+                                                Data := maps:get(<<"data">>, Res);
+                                            false ->
+                                                FeedbackTone := <<"danger">>,
+                                                Feedback := maps:get(<<"error">>, Res, <<"Vote failed.">>)
+                                        end
+                                    end}>Vote Reject</button>
+                                </div>;
+                            false -> undefined
+                        end}
+                    </div>
+                    || R <- Resolutions
+                ]}
+            </div>
+        </div>
+    </div>.
+
+-page("/board").
+board() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_board_data(maps:get(<<"id">>, M)),
+            <Shell
+                title="Board of Directors"
+                subtitle="Cooperative governance, resolutions, quorum voting & high-value loan approvals"
+                activePath="/board"
+                member={maps:get(<<"actor">>, Data)}
+                badges={coop_auth:member_badges(maps:get(<<"id">>, M))}
+            >
+                <BoardPortal initial={Data} />
+            </Shell>
+    end.

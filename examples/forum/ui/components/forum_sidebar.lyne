@@ -1,0 +1,109 @@
+-module(forum_sidebar).
+
+-component.
+sidebar(Props) ->
+    Viewer = maps:get(<<"viewer">>, Props, undefined),
+    Trending0 = maps:get(<<"trending">>, Props, []),
+    Stats = forum_store:forum_stats(),
+    Tags = case Trending0 of [] -> forum_store:trending_tags(Viewer, 12); T -> T end,
+    Top = forum_store:leaderboard(<<"week">>, 5),
+    Online = forum_store:online_users(),
+    Newest = maps:get(<<"newest">>, Stats, undefined),
+    <aside class="sidebar" aria-label="Forum overview">
+        {case Viewer of
+            undefined ->
+                <section class="side-card side-cta">
+                    <h2>New here?</h2>
+                    <p>Agora is a community for people who build for the web. Ask questions, share projects, earn reputation.</p>
+                    <a class="btn btn-primary" href="/signup">Create an account</a>
+                </section>;
+            _ -> undefined
+        end}
+        <section class="side-card">
+            <h2>Forum</h2>
+            <div class="stat-grid">
+                {forum_ui:stat(#{<<"label">> => <<"threads">>, <<"value">> => forum_format:short_num(maps:get(<<"threads">>, Stats))})}
+                {forum_ui:stat(#{<<"label">> => <<"posts">>, <<"value">> => forum_format:short_num(maps:get(<<"posts">>, Stats))})}
+                {forum_ui:stat(#{<<"label">> => <<"members">>, <<"value">> => forum_format:short_num(maps:get(<<"users">>, Stats))})}
+                {forum_ui:stat(#{<<"label">> => <<"solved">>, <<"value">> => forum_format:short_num(maps:get(<<"solved">>, Stats))})}
+            </div>
+            <p class="muted small">
+                {maps:get(<<"postsToday">>, Stats)} posts in the last 24 hours.
+                {case Newest of
+                    undefined -> undefined;
+                    N ->
+                        <> Newest member: <a href={<<"/u/", (string:lowercase(maps:get(<<"username">>, N)))/binary>>}>{maps:get(<<"name">>, N)}</a></>
+                end}
+            </p>
+        </section>
+        <section class="side-card">
+            <h2>Trending tags</h2>
+            <div class="tag-cloud">
+                {[
+                    <a class="tag" href={<<"/tag/", (forum_format:urlencode(maps:get(<<"name">>, T)))/binary>>}
+                       title={<<(integer_to_binary(maps:get(<<"count">>, T)))/binary, " threads, ", (integer_to_binary(maps:get(<<"recent">>, T)))/binary, " in the last two weeks">>}>
+                        #{maps:get(<<"name">>, T)} <span class="tag-count">{maps:get(<<"count">>, T)}</span>
+                    </a>
+                    || T <- Tags
+                ]}
+            </div>
+        </section>
+        <section class="side-card">
+            <h2>Top this week <a class="side-more" href="/leaderboard">all →</a></h2>
+            <ol class="mini-board">
+                {[
+                    <li>
+                        {forum_ui:user_link(#{<<"user">> => U, <<"size">> => <<"xs">>})}
+                        <span class="gain">+{maps:get(<<"gained">>, U)}</span>
+                    </li>
+                    || U <- Top
+                ]}
+            </ol>
+        </section>
+        <section class="side-card">
+            <h2>Online now <span class="muted">({length(Online)})</span></h2>
+            <div class="online">
+                {[
+                    forum_ui:avatar(#{<<"name">> => maps:get(<<"name">>, U), <<"hue">> => maps:get(<<"hue">>, U), <<"size">> => <<"sm">>, <<"username">> => maps:get(<<"username">>, U)})
+                    || U <- Online
+                ]}
+            </div>
+        </section>
+    </aside>.
+
+-component.
+category_grid(Props) ->
+    Tree = maps:get(<<"tree">>, Props, []),
+    <div class="category-grid">
+        {[
+            <section class="category-card" style={<<"--c: ", (maps:get(<<"color">>, C))/binary>>}>
+                <h2>
+                    <a href={<<"/c/", (maps:get(<<"slug">>, C))/binary>>}>{maps:get(<<"name">>, C)}</a>
+                    {case maps:get(<<"staffOnly">>, C) of true -> <span class="role role-mod">staff</span>; false -> undefined end}
+                </h2>
+                <p>{maps:get(<<"description">>, C)}</p>
+                {case maps:get(<<"children">>, C) of
+                    [] -> undefined;
+                    Kids ->
+                        <ul class="subcats">
+                            {[
+                                <li>
+                                    <a href={<<"/c/", (maps:get(<<"slug">>, S))/binary>>} style={<<"--c: ", (maps:get(<<"color">>, S))/binary>>}>
+                                        <span class="cat-dot"></span>{maps:get(<<"name">>, S)}
+                                    </a> <span class="muted">{maps:get(<<"threadCount">>, S)}</span>
+                                </li>
+                                || S <- Kids
+                            ]}
+                        </ul>
+                end}
+                <div class="category-foot">
+                    <span>{forum_format:short_num(maps:get(<<"threadCount">>, C))} threads{forum_format:sep()}{forum_format:short_num(maps:get(<<"postCount">>, C))} posts</span>
+                    {case maps:get(<<"latest">>, C) of
+                        undefined -> undefined;
+                        L -> <a class="latest" href={<<"/t/", (integer_to_binary(maps:get(<<"id">>, L)))/binary>>}>Latest: {maps:get(<<"title">>, L)}</a>
+                    end}
+                </div>
+            </section>
+            || C <- Tree
+        ]}
+    </div>.

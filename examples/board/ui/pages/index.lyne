@@ -1,0 +1,192 @@
+-module(board_index).
+-page("/").
+
+index() ->
+    Initial = [
+        #{<<"id">> => 1, <<"title">> => <<"Sign-up form">>, <<"points">> => 3, <<"owner">> => 1, <<"owner_name">> => <<"Ada Lovelace">>, <<"done">> => false,
+          <<"notes">> => <<"Email and password; send the welcome mail.">>, <<"steps">> => [<<"Markup">>, <<"Validation">>, <<"Welcome mail">>], <<"ticked">> => [], <<"open">> => false},
+        #{<<"id">> => 2, <<"title">> => <<"Invoice export">>, <<"points">> => 8, <<"owner">> => 2, <<"owner_name">> => <<"Grace Hopper">>, <<"done">> => false,
+          <<"notes">> => <<"CSV first; PDF can wait.">>, <<"steps">> => [<<"Query">>, <<"CSV writer">>, <<"Download button">>, <<"Tests">>], <<"ticked">> => [], <<"open">> => false},
+        #{<<"id">> => 3, <<"title">> => <<"Fix the date picker">>, <<"points">> => 1, <<"owner">> => 3, <<"owner_name">> => <<"Alan Turing">>, <<"done">> => true,
+          <<"notes">> => <<"It opened on the wrong month in January.">>, <<"steps">> => [], <<"ticked">> => [], <<"open">> => false},
+        #{<<"id">> => 4, <<"title">> => <<"Dark mode">>, <<"points">> => 5, <<"owner">> => 4, <<"owner_name">> => <<"Katherine Johnson">>, <<"done">> => false,
+          <<"notes">> => <<"Follow the system setting.">>, <<"steps">> => [<<"Colors">>, <<"Toggle">>], <<"ticked">> => [], <<"open">> => false}
+    ],
+    Tasks = state(Initial),
+    Sort = state(<<"added">>),
+    HideDone = state(false),
+    Draft = state(<<>>),
+    NextId = state(5),
+    Filtered = case HideDone of
+        true -> lists:filter(fun(T) -> not maps:get(<<"done">>, T) end, Tasks);
+        false -> Tasks
+    end,
+    Shown = case Sort of
+        <<"points">> -> lists:sort(fun(A, B) -> maps:get(<<"points">>, A) >= maps:get(<<"points">>, B) end, Filtered);
+        <<"title">> -> lists:sort(fun(A, B) -> string:lowercase(maps:get(<<"title">>, A)) =< string:lowercase(maps:get(<<"title">>, B)) end, Filtered);
+        _ -> Filtered
+    end,
+    OpenTasks = lists:filter(fun(T) -> not maps:get(<<"done">>, T) end, Tasks),
+    Left = length(OpenTasks),
+    Points = lists:sum([maps:get(<<"points">>, T) || T <- OpenTasks]),
+    <section class="board">
+        <header>
+            <h1>Sprint board</h1>
+            <Pill text={<<(lyn:to_bin(Left))/binary, " open">>} />
+            <Pill text={<<(lyn:to_bin(Points))/binary, " pts left">>} tone="big" />
+        </header>
+
+        <div class="toolbar">
+            <span>Sort:</span>
+            <button class={case Sort =:= <<"added">> of true -> <<"on">>; false -> <<>> end} onClick={fun() -> Sort := <<"added">> end}>Added</button>
+            <button class={case Sort =:= <<"points">> of true -> <<"on">>; false -> <<>> end} onClick={fun() -> Sort := <<"points">> end}>Points</button>
+            <button class={case Sort =:= <<"title">> of true -> <<"on">>; false -> <<>> end} onClick={fun() -> Sort := <<"title">> end}>Title</button>
+            <label><input type="checkbox" checked={HideDone} onChange={fun() -> HideDone := not HideDone end} /> Hide done</label>
+        </div>
+
+        <ul class="tasks">
+            {[
+                <li key={maps:get(<<"id">>, T)} class={case maps:get(<<"done">>, T) of true -> <<"card done">>; false -> <<"card">> end}>
+                    <div class="row">
+                        <input
+                            type="checkbox"
+                            checked={maps:get(<<"done">>, T)}
+                            onChange={fun() ->
+                                Tasks := lists:map(
+                                    fun(X) ->
+                                        case maps:get(<<"id">>, X) =:= maps:get(<<"id">>, T) of
+                                            true -> maps:put(<<"done">>, not maps:get(<<"done">>, X), X);
+                                            false -> X
+                                        end
+                                    end,
+                                    Tasks
+                                )
+                            end}
+                        />
+                        <button
+                            class="title"
+                            onClick={fun() ->
+                                Tasks := lists:map(
+                                    fun(X) ->
+                                        case maps:get(<<"id">>, X) =:= maps:get(<<"id">>, T) of
+                                            true -> maps:put(<<"open">>, not maps:get(<<"open">>, X), X);
+                                            false -> X
+                                        end
+                                    end,
+                                    Tasks
+                                )
+                            end}
+                        >
+                            {case maps:get(<<"open">>, T) of true -> <<"▾ ">>; false -> <<"▸ ">> end}{maps:get(<<"title">>, T)}
+                        </button>
+                        <Pill
+                            text={<<(lyn:to_bin(maps:get(<<"points">>, T)))/binary, " pts">>}
+                            tone={case maps:get(<<"points">>, T) >= 5 of true -> <<"big">>; false -> <<"plain">> end}
+                        />
+                        <button
+                            class="avatar-button"
+                            title="Reassign"
+                            onClick={fun() ->
+                                NextOwner = (maps:get(<<"owner">>, T) rem 4) + 1,
+                                OwnerName = board_team:owner_name(NextOwner),
+                                Tasks := lists:map(
+                                    fun(X) ->
+                                        case maps:get(<<"id">>, X) =:= maps:get(<<"id">>, T) of
+                                            true -> maps:merge(X, #{<<"owner">> => NextOwner, <<"owner_name">> => OwnerName});
+                                            false -> X
+                                        end
+                                    end,
+                                    Tasks
+                                )
+                            end}
+                        >
+                            <Avatar name={maps:get(<<"owner_name">>, T)} />
+                        </button>
+                        <button
+                            class="remove"
+                            title="Remove"
+                            onClick={fun() -> Tasks := lists:filter(fun(X) -> maps:get(<<"id">>, X) =/= maps:get(<<"id">>, T) end, Tasks) end}
+                        >
+                            ×
+                        </button>
+                    </div>
+                    {case length(maps:get(<<"steps">>, T)) > 0 of
+                        true ->
+                            <div class="checklist">
+                                <span class={case length(maps:get(<<"ticked">>, T)) =:= length(maps:get(<<"steps">>, T)) of true -> <<"progress all">>; false -> <<"progress">> end}>
+                                    {length(maps:get(<<"ticked">>, T))}/{length(maps:get(<<"steps">>, T))}
+                                </span>
+                                {[
+                                    <label key={Step} class={case lists:member(Step, maps:get(<<"ticked">>, T)) of true -> <<"ticked">>; false -> <<>> end}>
+                                        <input
+                                            type="checkbox"
+                                            checked={lists:member(Step, maps:get(<<"ticked">>, T))}
+                                            onChange={fun() ->
+                                                Tasks := lists:map(
+                                                    fun(X) ->
+                                                        case maps:get(<<"id">>, X) =:= maps:get(<<"id">>, T) of
+                                                            true ->
+                                                                Cur = maps:get(<<"ticked">>, X),
+                                                                NextTick = case lists:member(Step, Cur) of
+                                                                    true -> lists:filter(fun(S) -> S =/= Step end, Cur);
+                                                                    false -> Cur ++ [Step]
+                                                                end,
+                                                                maps:put(<<"ticked">>, NextTick, X);
+                                                            false -> X
+                                                        end
+                                                    end,
+                                                    Tasks
+                                                )
+                                            end}
+                                        />
+                                        {Step}
+                                    </label>
+                                    || Step <- maps:get(<<"steps">>, T)
+                                ]}
+                            </div>;
+                        false -> undefined
+                    end}
+                    {case maps:get(<<"open">>, T) of
+                        true ->
+                            <div class="details">
+                                <p>{case maps:get(<<"notes">>, T) of <<>> -> <<"No notes.">>; N -> N end}</p>
+                                <p class="owner">Owner: {maps:get(<<"owner_name">>, T)} (click the initials to reassign)</p>
+                            </div>;
+                        false -> undefined
+                    end}
+                </li>
+                || T <- Shown
+            ]}
+        </ul>
+        {case length(Shown) =:= 0 of
+            true -> <p class="empty">{case HideDone of true -> <<"Everything is done.">>; false -> <<"No tasks yet.">> end}</p>;
+            false -> undefined
+        end}
+
+        <div class="add">
+            <input placeholder="New task" value={Draft} onInput={fun(E) -> Draft := E.target.value end} />
+            <button
+                disabled={string:trim(Draft) =:= <<>>}
+                onClick={fun() ->
+                    Clean = string:trim(Draft),
+                    case Clean =/= <<>> of
+                        true ->
+                            OwnerId = (NextId rem 4) + 1,
+                            OwnerName = board_team:owner_name(OwnerId),
+                            NewTask = #{
+                                <<"id">> => NextId, <<"title">> => Clean, <<"points">> => 2,
+                                <<"owner">> => OwnerId, <<"owner_name">> => OwnerName, <<"done">> => false,
+                                <<"notes">> => <<>>, <<"steps">> => [<<"Plan">>, <<"Build">>, <<"Review">>],
+                                <<"ticked">> => [], <<"open">> => false
+                            },
+                            Tasks := Tasks ++ [NewTask],
+                            NextId := NextId + 1,
+                            Draft := <<>>;
+                        false -> ok
+                    end
+                end}
+            >
+                Add
+            </button>
+        </div>
+    </section>.

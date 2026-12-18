@@ -1,0 +1,43 @@
+-module(site_products_index).
+-page("/products").
+
+index(Props) ->
+    Sort = maps:get(<<"sort">>, Props, <<"name">>),
+    Q = maps:get(<<"q">>, Props, <<>>),
+    lyn_page:title(case Q of <<>> -> <<"Products">>; _ -> <<"Products matching ", Q/binary>> end),
+    All = maps:values(site_catalog:catalog()),
+    QLow = string:lowercase(Q),
+    Filtered = lists:filter(
+        fun(P) ->
+            Q =:= <<>> orelse string:find(string:lowercase(maps:get(<<"name">>, P)), QLow) =/= nomatch
+        end,
+        All
+    ),
+    Items = lists:sort(
+        fun(A, B) ->
+            case Sort of
+                <<"price">> -> maps:get(<<"price">>, A) =< maps:get(<<"price">>, B);
+                _ -> maps:get(<<"name">>, A) =< maps:get(<<"name">>, B)
+            end
+        end,
+        Filtered
+    ),
+    QParam = case Q of <<>> -> <<>>; _ -> <<"&q=", Q/binary>> end,
+    <section>
+        <h1>Products</h1>
+        <div class="tabs">
+            <a href={<<"/products?sort=name", QParam/binary>>}>By name</a>
+            <a href={<<"/products?sort=price", QParam/binary>>}>By price</a>
+        </div>
+        <ul class="products">
+            {[
+                <li key={maps:get(<<"sku">>, P)}>
+                    <a href={<<"/products/", (maps:get(<<"sku">>, P))/binary>>}>{maps:get(<<"name">>, P)}</a>
+                    <span>{site_catalog:money(maps:get(<<"price">>, P))}</span>
+                </li>
+                || P <- Items
+            ]}
+        </ul>
+        {case length(Items) =:= 0 of true -> <p>No products match &ldquo;{Q}&rdquo;.</p>; false -> undefined end}
+        <DeliveryQuote />
+    </section>.

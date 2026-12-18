@@ -1,0 +1,19 @@
+-module(coop_employees).
+-page("/employees").
+
+employees() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_employees_portal_data(maps:get(<<"id">>, M)),
+            Badges = coop_auth:member_badges(maps:get(<<"id">>, M)),
+            <Shell
+                title="Employees & Loan Configuration"
+                subtitle="Staff directory, role management, configurable loan parameters & store inventory"
+                activePath="/employees"
+                member={maps:get(<<"actor">>, Data)}
+                badges={Badges}
+            >
+                <EmployeesPortal initial={Data} />
+            </Shell>
+    end.

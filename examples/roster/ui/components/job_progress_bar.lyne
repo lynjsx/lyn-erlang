@@ -1,0 +1,46 @@
+-module(roster_job_progress_bar).
+
+-component.
+job_progress_bar(Props) ->
+    JobId = bootstrap:to_int(maps:get(<<"jobId">>, Props, 0)),
+    Label = maps:get(<<"label">>, Props, <<"Background Job">>),
+    Snap = live(<<"job:", (integer_to_binary(JobId))/binary>>, roster_actions:job_progress(JobId)),
+    Pct = maps:get(<<"progress">>, Snap, 0),
+    State = maps:get(<<"status">>, Snap, <<"pending">>),
+    Msg = maps:get(<<"message">>, Snap, <<"Queued...">>),
+    Err = maps:get(<<"error">>, Snap, undefined),
+    Result = maps:get(<<"result">>, Snap, #{}),
+    DownloadUrl = case is_map(Result) of
+        true -> maps:get(<<"downloadUrl">>, Result, undefined);
+        false -> undefined
+    end,
+    Details = case is_map(Result) of
+        true -> maps:get(<<"details">>, Result, []);
+        false -> []
+    end,
+    MidDot = bootstrap:dot(),
+    <div class={classes([<<"job-card">>, <<"job-", State/binary>>])}>
+        <div class="job-head">
+            <strong>{Label} #{JobId}</strong>
+            <span class={classes([<<"pill">>, <<"pill-", State/binary>>])}>{string:uppercase(State)}{MidDot}{Pct}%</span>
+        </div>
+        <div class="progress-track">
+            <div class="progress-fill" style={#{<<"width">> => <<(integer_to_binary(Pct))/binary, "%">>}}></div>
+        </div>
+        <p class="job-msg">{Msg}</p>
+        {case State =:= <<"failed">> andalso Err =/= undefined andalso Err =/= <<>> of
+            true -> <p class="err-text">{Err}</p>;
+            false -> undefined
+        end}
+        {case DownloadUrl =/= undefined andalso DownloadUrl =/= <<>> of
+            true -> <a class="btn btn-primary btn-sm" href={DownloadUrl} data-reload>Download Payroll CSV</a>;
+            false -> undefined
+        end}
+        {case length(Details) > 0 of
+            true ->
+                <ul class="job-details">
+                    {[<li>{Line}</li> || Line <- Details]}
+                </ul>;
+            false -> undefined
+        end}
+    </div>.

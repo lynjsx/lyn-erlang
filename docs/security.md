@@ -1,0 +1,82 @@
+# Security
+
+What Lyn does by itself, and what it leaves to you.
+
+## Production settings
+
+```bash
+export LYN_ENV=prod
+export LYN_SECRET="$(openssl rand -hex 32)"     # needed; keep it, or everybody is signed out
+export LYN_SERVICE_SECRET="$(openssl rand -hex 32)"   # only with services
+```
+
+Production doesn't start without a `LYN_SECRET` of 32 characters or more. Debug pages, hot reloading and Studio are off there whatever `lyn.json` says, and the admin console is off until `LYN_ADMIN=1`. Sessions, access tokens, file links, live grants, services and the console each sign with a key of their own, made from the secret: a token for one is worth nothing for another.
+
+| Variable | For |
+|----------|-----|
+| `LYN_ENV=prod` | production; `lyne serve --prod` and `dist/server` set it |
+| `LYN_SECRET` | everything that is signed |
+| `LYN_SERVICE_SECRET` | calls between services |
+| `LYN_ADMIN`, `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_EMAIL` | [the admin console](admin.md) |
+| `LYN_SESSION_SECURE=0` | production without HTTPS |
+| `HOST`, `PORT`, `LYN_DB_PATH`, `REDIS_URL`, `MERCURE_URL`, `MERCURE_JWT` | addresses |
+
+They may stand in `.env` beside `lyn.json`. Keep that file out of git.
+
+## What a browser can call
+
+- `/_lyn/rpc` runs a function only if it is marked `-rpc.` and browser code of the app calls it. Every other name gets the same 404. The number of arguments must be right.
+- It takes JSON only, from this site only (`Sec-Fetch-Site`, `Origin` with the same scheme, host and port) or with the session's CSRF token.
+- Forms and routes that change something need the same, see [endpoints](endpoints.md).
+- Guards are checked again on every request. One that Lyn can't read stops the app from starting.
+
+## What a page gives away
+
+- Data of a branch that the server ruled out isn't in the page.
+- `{Value}` is escaped; `javascript:` and similar addresses, `srcdoc`, and event attributes with values from data are dropped, on the server and in the browser.
+- The data of a page is in a `<script>` as JSON from which no text can break out.
+- A mistake in production shows "500 Internal Server Error". The details go to the log.
+
+## Files and addresses
+
+- `public/`: no `..`, dotfiles (except `.well-known`) or backslashes, and no symlink that leads out of the folder.
+- Uploads come back as a download, unless their bytes are a picture, and no script in them runs. See [uploads](uploads-and-storage.md).
+- `lyn_page:redirect/1` and `lyn_response:redirect/1` stay on this site; `redirect_external/1` leaves it on purpose.
+- `lyn_outbound` fetches addresses that a visitor gave, and refuses those inside your network:
+
+```erlang
+case lyn_outbound:get(<<"https://example.com/feed.xml">>) of
+    {ok, #{status := 200, body := Body}} -> Body;
+    {ok, #{status := _}} -> undefined;
+    {error, _Why} -> undefined
+end.
+```
+
+## Limits
+
+`lyn.json`, with what holds if you leave them out:
+
+```json
+{"limits": {"maxBodyBytes": 16777216, "maxRpcBytes": 1048576, "maxConnections": 4096,
+            "maxConnectionsPerIp": 256, "headerTimeout": 10000, "bodyTimeout": 60000}}
+```
+
+A request whose end is unclear (a length and chunks, two lengths, a bad chunk size) is a 400.
+
+## Behind a proxy
+
+```json
+{"trustedProxies": ["10.0.0.0/8"], "csp": "default-src 'self'"}
+```
+
+`X-Forwarded-For` and `X-Forwarded-Proto` count only from an address in `trustedProxies`; without it every visitor has the proxy's address, also for rate limits.
+
+## Left to you
+
+- **A content security policy.** None is sent until you set `csp`. Pages hold their data in an inline JSON script and their component code in an inline module, so a policy without `'unsafe-inline'` for scripts stops interactive components.
+- **The host name.** Lyn answers under any `Host`, except for Studio. Let the proxy accept your names only.
+- **HTTPS** is the proxy's work.
+- **Rate limits** count in the memory of one server.
+- Whether this user may see this very row: guards know users and roles, not your data.
+
+Report a problem as [SECURITY.md](../SECURITY.md) says.

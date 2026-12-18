@@ -1,0 +1,44 @@
+-module(kanban_job_progress_bar).
+
+-component.
+job_progress_bar(Props) ->
+    JobId = maps:get(<<"jobId">>, Props, 0),
+    Label = maps:get(<<"label">>, Props, <<"Background Job">>),
+    Job0 = maps:get(<<"job">>, Props, undefined),
+    Job = case Job0 of
+        M when is_map(M) -> M;
+        _ ->
+            case kanban_actions:load_job(JobId) of
+                Loaded when is_map(Loaded) -> Loaded;
+                _ -> #{<<"status">> => <<"queued">>, <<"progress">> => 0, <<"message">> => <<"Waiting for worker...">>, <<"error">> => <<>>, <<"summary">> => <<>>, <<"downloadUrl">> => <<>>}
+            end
+    end,
+    Status = maps:get(<<"status">>, Job, <<"queued">>),
+    Pct = maps:get(<<"progress">>, Job, 0),
+    Step = maps:get(<<"message">>, Job, <<"Waiting for worker...">>),
+    Err = maps:get(<<"error">>, Job, <<>>),
+    Summary = maps:get(<<"summary">>, Job, <<>>),
+    DownloadUrl = maps:get(<<"downloadUrl">>, Job, <<>>),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+    <div class={classes([<<"job-box">>, <<"job-", Status/binary>>])}>
+        <div class="row-between">
+            <strong>{Label}{DotSep}#{JobId}</strong>
+            <span class={classes([<<"pill">>, <<"pill-", Status/binary>>])}>{string:uppercase(Status)}{DotSep}{Pct}%</span>
+        </div>
+        <div class="progress-track">
+            <div class="progress-fill" style={#{<<"width">> => <<(integer_to_binary(Pct))/binary, "%">>}}></div>
+        </div>
+        <div class="small muted">{Step}</div>
+        {case Summary =/= <<>> of
+            true -> <div class="small ok-text">{Summary}</div>;
+            false -> undefined
+        end}
+        {case Err =/= <<>> of
+            true -> <div class="alert alert-danger">{Err}</div>;
+            false -> undefined
+        end}
+        {case DownloadUrl =/= <<>> andalso Status =:= <<"completed">> of
+            true -> <a class="btn btn-primary btn-sm" href={DownloadUrl} data-reload>⤓ Download Export CSV</a>;
+            false -> undefined
+        end}
+    </div>.

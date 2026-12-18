@@ -1,0 +1,195 @@
+-module(kanban_endpoints).
+
+%% SprintFlow JSON & Multipart HTTP Routes:
+%%   GET  /api/health
+%%   GET  /api/board
+%%   GET  /api/projects/metrics
+%%   POST /api/tasks/:taskId::int/attachments
+%%   GET  /api/attachments/:id::int/download
+%%   GET  /api/exports/:jobId::int/download
+%%   GET  /api/admin/users
+%%   GET  /api/admin/tasks
+%%   GET  /api/admin/audit
+%%   POST /api/admin/ops/overdue-audit
+
+-route({get, "/api/health"}).
+health() ->
+    lyn_queue:ensure_table(),
+    lyn_response:json(#{
+        <<"ok">> => true,
+        <<"app">> => <<"SprintFlow">>,
+        <<"projects">> => lyn_query:count(lyn_query:from(<<"projects">>)),
+        <<"tasks">> => lyn_query:count(lyn_query:from(<<"tasks">>)),
+        <<"users">> => lyn_query:count(lyn_query:from(<<"users">>)),
+        <<"queuePending">> => lyn_query:count(lyn_query:from(<<"lyn_jobs">>))
+    }).
+
+-route({get, "/api/board"}).
+board(_Params, Req) ->
+    Query = element(6, Req),
+    Project = maps:get(<<"project">>, Query, <<"SFL">>),
+    lyn_response:json(kanban_actions:load_board(Project)).
+
+-route({get, "/api/projects/metrics"}).
+project_metrics(_Params, Req) ->
+    Query = element(6, Req),
+    Project = maps:get(<<"project">>, Query, <<"SFL">>),
+    lyn_response:json(kanban_actions:project_metrics(Project)).
+
+-route({post, "/api/tasks/:taskId::int/attachments"}).
+upload_task_attachment(Params, Req) ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined ->
+            lyn_response:json(#{<<"error">> => <<"Sign in to upload attachments.">>}, 401);
+        _ ->
+            TaskId = maps:get(<<"taskId">>, Params, 0),
+            case lyn_query:find(lyn_query:from(<<"tasks">>), TaskId) of
+                undefined ->
+                    lyn_response:json(#{<<"error">> => <<"Task not found.">>}, 404);
+                Task ->
+                    Files0 = element(13, Req),
+                    Body = element(10, Req),
+                    Files = case maps:size(Files0) > 0 of
+                        true -> Files0;
+                        false ->
+                            RawCt = lyn_request:header(Req, <<"content-type">>, <<>>),
+                            case re:run(RawCt, <<"multipart/form-data;.*boundary=\"?([^;\"]+)\"?">>, [caseless, {capture, [1], binary}]) of
+                                {match, [Bnd]} ->
+                                    {_, ParsedFiles} = lyn_request:parse_multipart(Body, Bnd),
+                                    ParsedFiles;
+                                nomatch ->
+                                    #{}
+                            end
+                    end,
+                    Upload = case maps:get(<<"file">>, Files, undefined) of
+                        undefined ->
+                            case byte_size(Body) > 0 of
+                                true ->
+                                    RawName = lyn_request:header(Req, <<"x-file-name">>, <<"attachment.txt">>),
+                                    Mime = lyn_request:header(Req, <<"content-type">>, <<"application/octet-stream">>),
+                                    lyn_uploaded_file:new(<<"file">>, RawName, Mime, Body);
+                                false ->
+                                    undefined
+                            end;
+                        U ->
+                            U
+                    end,
+                    case Upload of
+                        undefined ->
+                            lyn_response:json(#{<<"error">> => <<"No file uploaded.">>}, 400);
+                        _ ->
+                            AllowedExts = [<<"png">>, <<"jpg">>, <<"jpeg">>, <<"gif">>, <<"webp">>, <<"pdf">>, <<"txt">>, <<"md">>, <<"csv">>, <<"json">>, <<"zip">>],
+                            case lyn_uploaded_file:validate(Upload, #{max_bytes => 5242880, extensions => AllowedExts}) of
+                                {error, ErrMsg} ->
+                                    lyn_response:json(#{<<"error">> => ErrMsg}, 422);
+                                ok ->
+                                    Prefix = <<"tasks/", (integer_to_binary(TaskId))/binary>>,
+                                    {ok, StoredPath} = lyn_storage:put_upload(Prefix, Upload),
+                                    FileName = element(3, Upload),
+                                    MimeType = element(4, Upload),
+                                    SizeBytes = element(5, Upload),
+                                    AttId = lyn_query:insert_get_id(lyn_query:from(<<"task_attachments">>), #{
+                                        <<"task_id">> => TaskId,
+                                        <<"user_id">> => maps:get(<<"id">>, User, 1),
+                                        <<"file_name">> => FileName,
+                                        <<"storage_path">> => StoredPath,
+                                        <<"mime_type">> => MimeType,
+                                        <<"size_bytes">> => SizeBytes,
+                                        <<"created_at">> => erlang:system_time(second)
+                                    }),
+                                    Pid = maps:get(<<"project_id">>, Task, 1),
+                                    TCode = maps:get(<<"code">>, Task, <<>>),
+                                    lyn_query:insert(lyn_query:from(<<"activities">>), #{
+                                        <<"project_id">> => Pid,
+                                        <<"task_id">> => TaskId,
+                                        <<"actor_name">> => maps:get(<<"name">>, User, <<"Member">>),
+                                        <<"action">> => <<"uploaded_file">>,
+                                        <<"summary">> => <<"Attached ", FileName/binary, " to ", TCode/binary>>,
+                                        <<"created_at">> => erlang:system_time(second)
+                                    }),
+                                    lyn_response:json(#{
+                                        <<"id">> => AttId,
+                                        <<"task_id">> => TaskId,
+                                        <<"file_name">> => FileName,
+                                        <<"mime_type">> => MimeType,
+                                        <<"size_bytes">> => SizeBytes,
+                                        <<"download_url">> => <<"/api/attachments/", (integer_to_binary(AttId))/binary, "/download">>
+                                    }, 201)
+                            end
+                    end
+            end
+    end.
+
+-route({get, "/api/attachments/:id::int/download"}).
+download_attachment(Params, _Req) ->
+    Id = maps:get(<<"id">>, Params, 0),
+    case kanban_actions:current_user() =/= undefined andalso
+         lyn_query:find(lyn_query:from(<<"task_attachments">>), Id) of
+        Missing when Missing =:= false; Missing =:= undefined ->
+            lyn_response:json(#{<<"error">> => <<"Attachment not found.">>}, 404);
+        Att ->
+            case lyn_storage:get(maps:get(<<"storage_path">>, Att, <<>>)) of
+                {error, _} ->
+                    lyn_response:json(#{<<"error">> => <<"Attachment file missing on disk.">>}, 404);
+                {ok, Bytes} ->
+                    SafeName = lyn_uploaded_file:safe_filename(maps:get(<<"file_name">>, Att, <<"file.bin">>)),
+                    lyn_response:new(Bytes, 200, #{
+                        <<"content-type">> => maps:get(<<"mime_type">>, Att, <<"application/octet-stream">>),
+                        <<"content-disposition">> => <<"attachment; filename=\"", SafeName/binary, "\"">>,
+                        <<"cache-control">> => <<"no-store">>
+                    })
+            end
+    end.
+
+%% Only the user who ran the export gets it: for anyone else `load_job/1` finds nothing, the same 404 as a job
+%% that isn't ready.
+-route({get, "/api/exports/:jobId::int/download"}).
+download_export(Params, _Req) ->
+    JobId = maps:get(<<"jobId">>, Params, 0),
+    Job = kanban_actions:load_job(JobId),
+    case Job of
+        #{<<"status">> := <<"completed">>, <<"result">> := Res} when is_map(Res) ->
+            Path = maps:get(<<"storagePath">>, Res, <<>>),
+            case Path =/= <<>> of
+                false ->
+                    lyn_response:json(#{<<"error">> => <<"Export file not found.">>}, 404);
+                true ->
+                    case lyn_storage:get(Path) of
+                        {error, _} ->
+                            lyn_response:json(#{<<"error">> => <<"Export file not found.">>}, 404);
+                        {ok, Csv} ->
+                            Code = string:lowercase(lyn:to_bin(maps:get(<<"projectCode">>, Res, <<"project">>))),
+                            lyn_response:new(Csv, 200, #{
+                                <<"content-type">> => <<"text/csv; charset=utf-8">>,
+                                <<"content-disposition">> => <<"attachment; filename=\"sprintflow_", Code/binary, "_export.csv\"">>,
+                                <<"cache-control">> => <<"no-store">>
+                            })
+                    end
+            end;
+        _ ->
+            lyn_response:json(#{<<"error">> => <<"Export job is not ready yet.">>}, 404)
+    end.
+
+%% The same data as the admin console's, for somebody signed in with the admin role. The demo's default visitor
+%% (see `kanban_actions:current_user/0`) isn't signed in, so these answer 401.
+
+-route({get, "/api/admin/users"}).
+-auth(#{role => <<"admin">>}).
+admin_users(_Params, _Req) ->
+    lyn_response:json(kanban_actions:admin_list_users()).
+
+-route({get, "/api/admin/tasks"}).
+-auth(#{role => <<"admin">>}).
+admin_tasks(_Params, _Req) ->
+    lyn_response:json(kanban_actions:admin_list_tasks()).
+
+-route({get, "/api/admin/audit"}).
+-auth(#{role => <<"admin">>}).
+admin_audit(_Params, _Req) ->
+    lyn_response:json(kanban_actions:admin_activity_log()).
+
+-route({post, "/api/admin/ops/overdue-audit"}).
+-auth(#{role => <<"admin">>}).
+admin_overdue_audit(_Params, _Req) ->
+    lyn_response:json(kanban_actions:admin_run_overdue_audit()).

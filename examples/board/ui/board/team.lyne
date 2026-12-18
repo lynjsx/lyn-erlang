@@ -1,0 +1,22 @@
+-module(board_team).
+
+-rpc.
+owner_name(Id) ->
+    Key = lyn:to_bin(Id),
+    Team = #{
+        <<"1">> => <<"Ada Lovelace">>,
+        <<"2">> => <<"Grace Hopper">>,
+        <<"3">> => <<"Alan Turing">>,
+        <<"4">> => <<"Katherine Johnson">>
+    },
+    maps:get(Key, Team, <<"Nobody">>).
+
+points_label(1) -> <<"1 pt">>;
+points_label(Points) -> <<(integer_to_binary(Points))/binary, " pts">>.
+
+sort_tasks(Tasks, <<"points">>) ->
+    lists:sort(fun(A, B) -> maps:get(<<"points">>, A) >= maps:get(<<"points">>, B) end, Tasks);
+sort_tasks(Tasks, <<"title">>) ->
+    lists:sort(fun(A, B) -> string:lowercase(maps:get(<<"title">>, A)) =< string:lowercase(maps:get(<<"title">>, B)) end, Tasks);
+sort_tasks(Tasks, _) ->
+    Tasks.

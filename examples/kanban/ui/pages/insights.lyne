@@ -1,0 +1,208 @@
+-module(kanban_insights).
+-page("/insights").
+
+insights(Props) ->
+    User = kanban_actions:current_user(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    CanExportCsv = lyn_permissions:allowed(User, <<"insights.export_csv">>),
+    CanRunCron = lyn_permissions:allowed(User, <<"insights.run_cron">>),
+
+    ProjectParam = lyn:to_bin(maps:get(<<"project">>, Props, <<"SFL">>)),
+    Data = state(kanban_actions:load_insights(ProjectParam)),
+    Toast = context(<<"toast">>, <<>>),
+
+    ExpLoading = state(false),
+    ExpJobId = state(0),
+    ExpErr = state(<<>>),
+
+    Proj = maps:get(<<"project">>, Data, #{}),
+    ProjId = maps:get(<<"id">>, Proj, 1),
+    ProjCode = maps:get(<<"code">>, Proj, <<"SFL">>),
+    Total = max(1, maps:get(<<"totalTasks">>, Data, 0)),
+    Priorities = maps:get(<<"priorities">>, Data, #{}),
+    RecentJobs = maps:get(<<"recentJobs">>, Data, []),
+    DotSep = unicode:characters_to_binary([32, 183, 32]),
+
+    lyn_page:title(<<"Insights & Cron", DotSep/binary, ProjCode/binary, " — SprintFlow">>),
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <div class="row-gap">
+                    <span class="proj-key-badge" style={#{<<"background">> => maps:get(<<"color">>, Proj, <<"#6366f1">>)}}>{ProjCode}</span>
+                    <h1>Insights, Queue Exports & Cron</h1>
+                </div>
+                <p class="muted">Live task distribution, durable CSV exports, scheduled cron tasks & audit stream</p>
+            </div>
+            <div class="head-actions">
+                {[
+                    <a
+                        key={maps:get(<<"id">>, P)}
+                        href={<<"/insights?project=", (maps:get(<<"code">>, P))/binary>>}
+                        class={classes([<<"chip">>, {<<"active">>, maps:get(<<"code">>, P) =:= ProjCode}])}
+                    >
+                        {maps:get(<<"code">>, P)}
+                    </a>
+                    || P <- maps:get(<<"projects">>, Data, [])
+                ]}
+                {case CanExportCsv of
+                    true ->
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            disabled={ExpLoading}
+                            onClick={fun() ->
+                                ExpLoading := true,
+                                ExpErr := <<>>,
+                                Res = kanban_actions:dispatch_project_export(ProjId),
+                                ExpLoading := false,
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        ExpJobId := maps:get(<<"jobId">>, Res, 0),
+                                        Data := maps:get(<<"insights">>, Res, Data),
+                                        Toast := <<"CSV export job completed!">>;
+                                    false ->
+                                        ExpErr := maps:get(<<"error">>, Res, <<"Export failed.">>)
+                                end
+                            end}
+                        >
+                            {case ExpLoading of true -> <<"Exporting CSV...">>; false -> <<"⤓ Export Project CSV (Queue)">> end}
+                        </button>;
+                    false ->
+                        undefined
+                end}
+            </div>
+        </header>
+
+        {case ExpJobId > 0 of
+            true ->
+                <div class="alert alert-ok row-between">
+                    <span>CSV export job <strong>#{ExpJobId}</strong> completed!</span>
+                    <div class="row-gap">
+                        <a href={<<"/api/exports/", (integer_to_binary(ExpJobId))/binary, "/download">>} class="btn btn-sm btn-primary" data-reload>Download CSV</a>
+                        <a href={<<"/jobs/", (integer_to_binary(ExpJobId))/binary>>} class="btn btn-sm btn-ghost">Job Monitor →</a>
+                    </div>
+                </div>;
+            false ->
+                undefined
+        end}
+        {case ExpErr =/= <<>> of
+            true -> <div class="alert alert-danger">{ExpErr}</div>;
+            false -> undefined
+        end}
+
+        <div class="two-col">
+            <section class="panel">
+                <h2>Priority Breakdown</h2>
+                <div class="bar-list">
+                    {[
+                        begin
+                            Cnt = maps:get(Prio, Priorities, 0),
+                            Pct = round((Cnt / Total) * 100),
+                            <div key={Prio} class="bar-row">
+                                <div class="row-between small">
+                                    <strong>{string:titlecase(Prio)}</strong>
+                                    <span>{Cnt}</span>
+                                </div>
+                                <div class="progress-track">
+                                    <div
+                                        class={classes([<<"progress-fill">>, <<"prio-bg-", Prio/binary>>])}
+                                        style={#{<<"width">> => <<(integer_to_binary(Pct))/binary, "%">>}}
+                                    ></div>
+                                </div>
+                            </div>
+                        end
+                        || Prio <- [<<"urgent">>, <<"high">>, <<"medium">>, <<"low">>]
+                    ]}
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="row-between">
+                    <h2>Scheduled Cron Tasks</h2>
+                    {case CanRunCron of
+                        true ->
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-ghost"
+                                onClick={fun() ->
+                                    Res = kanban_actions:trigger_scheduled_tasks(),
+                                    case maps:get(<<"ok">>, Res, false) of
+                                        true ->
+                                            Data := kanban_actions:load_insights(ProjCode),
+                                            RanNames = lists:join(<<", ">>, maps:get(<<"ran">>, Res, [])),
+                                            Toast := (<<"Ran scheduled tasks: ", (iolist_to_binary(RanNames))/binary>>);
+                                        false ->
+                                            Toast := maps:get(<<"error">>, Res, <<"Cron execution failed.">>)
+                                    end
+                                end}
+                            >
+                                ▶ Run Now
+                            </button>;
+                        false ->
+                            undefined
+                    end}
+                </div>
+                <p class="small muted">Registered via <code>lyn_schedule</code> (<code>lyne schedule:list</code> / <code>lyne schedule:run</code>)</p>
+                <div class="cron-list">
+                    {[
+                        <div key={maps:get(<<"name">>, C)} class="cron-row">
+                            <div class="row-between">
+                                <strong>{maps:get(<<"name">>, C)}</strong>
+                                <code class="cron-expr">{maps:get(<<"expression">>, C)}</code>
+                            </div>
+                            <div class="small muted">{maps:get(<<"description">>, C)}{DotSep}Next: {maps:get(<<"nextRun">>, C)}</div>
+                        </div>
+                        || C <- maps:get(<<"scheduledTasks">>, Data, [])
+                    ]}
+                </div>
+            </section>
+        </div>
+
+        <div class="two-col">
+            <section class="panel">
+                <h2>Live Activity Stream</h2>
+                <div class="activity-list">
+                    {[
+                        <div key={maps:get(<<"id">>, A)} class="activity-row">
+                            <div>
+                                <strong>{maps:get(<<"actor">>, A)}</strong>{DotSep}{maps:get(<<"summary">>, A)}
+                            </div>
+                            <span class="small muted">{maps:get(<<"at">>, A)}</span>
+                        </div>
+                        || A <- maps:get(<<"activities">>, Data, [])
+                    ]}
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="row-between">
+                    <h2>Recent Background Jobs</h2>
+                    <a href="/jobs" class="btn btn-sm btn-ghost">All Jobs →</a>
+                </div>
+                {case length(RecentJobs) =:= 0 of
+                    true ->
+                        <p class="small muted">No background jobs dispatched yet. Click "Export Project CSV" above or "Auto-Balance" on Sprints.</p>;
+                    false ->
+                        <div class="activity-list">
+                            {[
+                                begin
+                                    Jid = maps:get(<<"jobId">>, J, 0),
+                                    <div key={Jid} class="activity-row">
+                                        <div>
+                                            <strong>#{Jid}</strong>{DotSep}{maps:get(<<"step">>, J, maps:get(<<"status">>, J, <<>>))} ({maps:get(<<"progress">>, J, 0)}%)
+                                        </div>
+                                        <a href={<<"/jobs/", (integer_to_binary(Jid))/binary>>} class="btn btn-sm btn-ghost">Inspect</a>
+                                    </div>
+                                end
+                                || J <- RecentJobs
+                            ]}
+                        </div>
+                end}
+            </section>
+        </div>
+        <SizeCheck />
+    </div>.

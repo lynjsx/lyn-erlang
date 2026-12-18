@@ -1,0 +1,14 @@
+-module(board_design).
+
+-component.
+pill(Props) ->
+    Text = maps:get(<<"text">>, Props, <<>>),
+    Tone = maps:get(<<"tone">>, Props, <<"plain">>),
+    <span class={<<"pill ", Tone/binary>>}>{Text}</span>.
+
+-component.
+avatar(Props) ->
+    Name = maps:get(<<"name">>, Props, <<>>),
+    Words = binary:split(Name, <<" ">>, [global, trim_all]),
+    Initials = iolist_to_binary([string:slice(W, 0, 1) || W <- Words]),
+    <span class="avatar" title={Name}>{Initials}</span>.

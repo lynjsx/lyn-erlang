@@ -1,0 +1,281 @@
+-module(coop_index).
+
+%% Cooperative Dashboard page (`/`), co-maker alerts, and demo quick role switcher.
+
+-rpc.
+respond_dash_co_maker(RequestId, Decision) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M -> coop_store:respond_co_maker(maps:get(<<"id">>, M), RequestId, Decision, <<"Responded from dashboard">>)
+    end.
+
+-component.
+dashboard_co_maker_alerts(Initial) ->
+    List = state(Initial),
+    Msg = state(<<>>),
+
+    Fmt = case List of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    <div class="card">
+        <div class="card-header">
+            <div>
+                <h2 class="card-title">Co-Maker Guarantee Requests</h2>
+                <div class="card-sub">Members asking you to co-guarantee their loan application</div>
+            </div>
+            <a class="btn btn-sm" href="/loans">Open Loans Portal</a>
+        </div>
+        {case Msg =/= <<>> of
+            true -> <div class="alert alert-info" style="margin-bottom:12px;">{Msg}</div>;
+            false -> undefined
+        end}
+        {case length(List) =:= 0 of
+            true ->
+                <div class="empty-state">No pending co-maker invitations right now.</div>;
+            false ->
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Loan #</th>
+                                <th>Borrower</th>
+                                <th class="num">Guaranteed Share</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {[
+                                <tr key={maps:get(<<"id">>, R)}>
+                                    <td class="mono">{maps:get(<<"loanNumber">>, R)}</td>
+                                    <td>{maps:get(<<"borrowerName">>, R)}</td>
+                                    <td class="num">₱{Fmt(maps:get(<<"guaranteedAmount">>, R, 0))}</td>
+                                    <td>
+                                        <div class="row-actions">
+                                            <button type="button" class="btn btn-primary btn-sm" onClick={fun() ->
+                                                Res = coop_index:respond_dash_co_maker(maps:get(<<"id">>, R), <<"accept">>),
+                                                case maps:get(<<"ok">>, Res, false) of
+                                                    true ->
+                                                        Rid = maps:get(<<"id">>, R),
+                                                        List := lists:filter(fun(X) -> maps:get(<<"id">>, X) =/= Rid end, List),
+                                                        Msg := <<"Co-maker guarantee accepted.">>;
+                                                    false ->
+                                                        Msg := maps:get(<<"error">>, Res, <<"Unable to respond.">>)
+                                                end
+                                            end}>Accept</button>
+                                            <button type="button" class="btn btn-danger btn-sm" onClick={fun() ->
+                                                Res = coop_index:respond_dash_co_maker(maps:get(<<"id">>, R), <<"decline">>),
+                                                case maps:get(<<"ok">>, Res, false) of
+                                                    true ->
+                                                        Rid = maps:get(<<"id">>, R),
+                                                        List := lists:filter(fun(X) -> maps:get(<<"id">>, X) =/= Rid end, List),
+                                                        Msg := <<"Co-maker request declined.">>;
+                                                    false ->
+                                                        Msg := maps:get(<<"error">>, Res, <<"Unable to respond.">>)
+                                                end
+                                            end}>Decline</button>
+                                        </div>
+                                    </td>
+                                </tr>
+                                || R <- List
+                            ]}
+                        </tbody>
+                    </table>
+                </div>
+        end}
+    </div>.
+
+-component.
+role_switcher() ->
+    Busy = state(false),
+    <div class="row-actions">
+        <button class="btn btn-sm" type="button" disabled={Busy} onClick={fun() -> Busy := true, Next = coop_auth:switch_demo(<<"elena@coop.local">>), navigate(Next) end}>Elena (Board Chair)</button>
+        <button class="btn btn-sm" type="button" disabled={Busy} onClick={fun() -> Busy := true, Next = coop_auth:switch_demo(<<"marco@coop.local">>), navigate(Next) end}>Marco (Loan Officer)</button>
+        <button class="btn btn-sm" type="button" disabled={Busy} onClick={fun() -> Busy := true, Next = coop_auth:switch_demo(<<"carla@coop.local">>), navigate(Next) end}>Carla (Member)</button>
+        <button class="btn btn-sm" type="button" disabled={Busy} onClick={fun() -> Busy := true, Next = coop_auth:switch_demo(<<"sofia@coop.local">>), navigate(Next) end}>Sofia (Store & Petty Cash)</button>
+        <button class="btn btn-sm" type="button" disabled={Busy} onClick={fun() -> Busy := true, Next = coop_auth:switch_demo(<<"david@coop.local">>), navigate(Next) end}>David (Treasurer)</button>
+        <button class="btn btn-sm" type="button" disabled={Busy} onClick={fun() -> Busy := true, Next = coop_auth:switch_demo(<<"ramon@coop.local">>), navigate(Next) end}>Ramon (Director)</button>
+    </div>.
+
+-page("/").
+index() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_dashboard_data(maps:get(<<"id">>, M)),
+            Member = maps:get(<<"member">>, Data),
+            TotalSavings = maps:get(<<"shareCapital">>, Member, 0) +
+                           maps:get(<<"regularSavings">>, Member, 0) +
+                           maps:get(<<"timeDeposit">>, Member, 0),
+            NetEquity = TotalSavings - maps:get(<<"loanBalance">>, Data, 0),
+            OpenResolutions = maps:get(<<"openResolutions">>, Data, []),
+            RecentTxns = maps:get(<<"recentTxns">>, Data, []),
+            RecentAudit = maps:get(<<"recentAudit">>, Data, []),
+            <Shell
+                title="Cooperative Dashboard"
+                subtitle="Welcome back to BayaniCoop Multi-Purpose Cooperative"
+                activePath="/"
+                member={Member}
+                badges={maps:get(<<"badges">>, Data)}
+            >
+                <div class="grid grid-4">
+                    <div class="stat-card">
+                        <span class="stat-label">Total Savings & CBU</span>
+                        <span class="stat-value">₱{coop_format:fmt(TotalSavings)}</span>
+                        <span class="stat-note">CBU ₱{coop_format:fmt(maps:get(<<"shareCapital">>, Member, 0))} {<<194, 183>>} Reg ₱{coop_format:fmt(maps:get(<<"regularSavings">>, Member, 0))}</span>
+                    </div>
+                    <div class="stat-card">
+                        <span class="stat-label">Active Loan Balance</span>
+                        <span class="stat-value">₱{coop_format:fmt(maps:get(<<"loanBalance">>, Data, 0))}</span>
+                        <span class="stat-note">Net Member Equity: ₱{coop_format:fmt(NetEquity)}</span>
+                    </div>
+                    <div class="stat-card">
+                        <span class="stat-label">Co-Maker Exposure</span>
+                        <span class="stat-value">₱{coop_format:fmt(maps:get(<<"coMakerExposure">>, Data, 0))}</span>
+                        <span class="stat-note">{maps:get(<<"pendingCoMakerCount">>, Data, 0)} pending invitation(s)</span>
+                    </div>
+                    <div class="stat-card">
+                        <span class="stat-label">Raffle & Rewards</span>
+                        <span class="stat-value">{maps:get(<<"myTicketCount">>, Data, 0)} Tickets</span>
+                        <span class="stat-note">{maps:get(<<"rewardPoints">>, Member, 0)} Coop Mart points</span>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">Quick Role Switcher (Demo)</h2>
+                            <div class="card-sub">Switch perspectives across Member, Loan Officer, Store Clerk, Treasurer, and Board Chair</div>
+                        </div>
+                    </div>
+                    <RoleSwitcher />
+                </div>
+
+                <div class="grid grid-2">
+                    <DashboardCoMakerAlerts initial={maps:get(<<"pendingCoMakerList">>, Data, [])} />
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Open Board Resolutions</h2>
+                                <div class="card-sub">Active cooperative governance items</div>
+                            </div>
+                            <a class="btn btn-sm" href="/board">Board Portal</a>
+                        </div>
+                        {case length(OpenResolutions) =:= 0 of
+                            true ->
+                                <div class="empty-state">No open board resolutions.</div>;
+                            false ->
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr><th>Code</th><th>Title</th><th>Votes</th></tr>
+                                        </thead>
+                                        <tbody>
+                                            {[
+                                                <tr key={maps:get(<<"id">>, Res)}>
+                                                    <td class="mono">{maps:get(<<"code">>, Res)}</td>
+                                                    <td>{maps:get(<<"title">>, Res)}</td>
+                                                    <td><span class="badge badge-info">{length(maps:get(<<"votes">>, Res, []))} cast</span></td>
+                                                </tr>
+                                                || Res <- OpenResolutions
+                                            ]}
+                                        </tbody>
+                                    </table>
+                                </div>
+                        end}
+                    </div>
+                </div>
+
+                <div class="grid grid-2">
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Recent Account Transactions</h2>
+                                <div class="card-sub">Latest movements in your cooperative ledger</div>
+                            </div>
+                            <a class="btn btn-sm" href="/balances">Full Balance View</a>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr><th>Ref</th><th>Account</th><th>Description</th><th class="num">Amount</th></tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={maps:get(<<"id">>, T)}>
+                                            <td class="mono">{maps:get(<<"reference">>, T)}</td>
+                                            <td>{maps:get(<<"accountType">>, T)}</td>
+                                            <td>{maps:get(<<"note">>, T)}</td>
+                                            <td class="num">₱{coop_format:fmt(maps:get(<<"amount">>, T, 0))}</td>
+                                        </tr>
+                                        || T <- RecentTxns
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Cooperative Activity Feed</h2>
+                                <div class="card-sub">Recent approvals, disbursements, and store orders</div>
+                            </div>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr><th>Actor</th><th>Action</th><th>Detail</th></tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={maps:get(<<"id">>, A)}>
+                                            <td><strong>{maps:get(<<"actorName">>, A)}</strong></td>
+                                            <td><span class="badge">{maps:get(<<"action">>, A)}</span></td>
+                                            <td>{maps:get(<<"detail">>, A)}</td>
+                                        </tr>
+                                        || A <- RecentAudit
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </Shell>
+    end.

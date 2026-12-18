@@ -1,0 +1,64 @@
+-module(forum_index).
+
+-page("/").
+index(ReqParams) ->
+    Viewer = forum_store:current_user(),
+    Sort0 = forum_format:to_bin(maps:get(<<"sort">>, ReqParams, <<"hot">>)),
+    Sort = case lists:member(Sort0, [<<"hot">>, <<"active">>, <<"new">>, <<"top">>, <<"views">>]) of
+        true -> Sort0;
+        false -> <<"hot">>
+    end,
+    Filter = forum_format:to_bin(maps:get(<<"filter">>, ReqParams, <<>>)),
+    Page = max(1, forum_format:to_int(maps:get(<<"page">>, ReqParams, 1), 1)),
+    Welcome = forum_format:to_bool(maps:get(<<"welcome">>, ReqParams, false)),
+    Feed = forum_store:thread_feed(Viewer, #{<<"sort">> => Sort, <<"filter">> => Filter, <<"page">> => Page}),
+    Title = case Filter of
+        <<"following">> -> forum_format:page_title(<<"Following">>);
+        _ -> <<"Agora: questions and conversations about building for the web">>
+    end,
+    lyn_page:title(Title),
+    lyn_page:head(<<"<meta name=\"description\" content=\"A community forum for web developers: questions, answers, projects and discussion.\">">>),
+    Heading = case Filter of
+        <<"following">> -> <<"Threads you follow">>;
+        <<"unread">> -> <<"Unread threads">>;
+        _ -> <<"Latest discussions">>
+    end,
+    EmptyMsg = case Filter of
+        <<"following">> -> <<"You aren’t following any threads yet. Reply to one or set it to Watching.">>;
+        _ -> <<"Nothing matches this filter.">>
+    end,
+    Base = case Filter of
+        <<>> -> <<"/?sort=", Sort/binary>>;
+        _ -> <<"/?sort=", Sort/binary, "&filter=", Filter/binary>>
+    end,
+    <div class="with-sidebar">
+        <div class="content">
+            {case Welcome andalso Viewer =/= undefined of
+                true ->
+                    <div class="flash flash-success welcome">
+                        <strong>Welcome to Agora, {maps:get(<<"display_name">>, Viewer)}!</strong> You start at trust level 0. Read <a href="/t/1">how the forum works</a>, then say hello or ask your first question.
+                    </div>;
+                false -> undefined
+            end}
+            <div class="page-head">
+                <h1>{Heading}</h1>
+                <span class="muted">{maps:get(<<"total">>, Feed)} threads</span>
+            </div>
+            {forum_thread:feed_tabs(#{
+                <<"base">> => <<"/">>,
+                <<"sort">> => Sort,
+                <<"filter">> => Filter,
+                <<"signedIn">> => Viewer =/= undefined
+            })}
+            {forum_thread:thread_list(#{
+                <<"threads">> => maps:get(<<"threads">>, Feed),
+                <<"empty">> => EmptyMsg
+            })}
+            {forum_ui:pagination(#{
+                <<"page">> => Page,
+                <<"pages">> => maps:get(<<"pages">>, Feed),
+                <<"base">> => Base
+            })}
+        </div>
+        {forum_sidebar:sidebar(#{<<"viewer">> => Viewer})}
+    </div>.

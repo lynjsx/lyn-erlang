@@ -1,0 +1,327 @@
+-module(roster_requests).
+-page("/requests").
+
+requests(Props) ->
+    User = roster_actions:current_persona(),
+    case User of
+        undefined -> lyn_page:redirect(<<"/login">>);
+        _ -> ok
+    end,
+    IsManager = case User of
+        undefined -> false;
+        _ -> lists:member(maps:get(<<"role">>, User, <<>>), [<<"manager">>, <<"lead">>])
+    end,
+
+    TabParam = maps:get(<<"tab">>, Props, <<"pending">>),
+    InitTab = case lists:member(TabParam, [<<"pending">>, <<"all">>, <<"swaps">>, <<"timeoff">>]) of
+        true -> TabParam;
+        false -> <<"pending">>
+    end,
+
+    Data = live(roster_actions:list_requests()),
+    Toast = context(<<"toast">>, <<>>),
+    ActiveTab = state(InitTab),
+
+    PendingCount = maps:get(<<"pendingCount">>, Data, 0),
+    TitlePrefix = case PendingCount > 0 of
+        true -> <<"(", (integer_to_binary(PendingCount))/binary, ") ">>;
+        false -> <<>>
+    end,
+    lyn_page:title(<<TitlePrefix/binary, "Swaps & Time Off — ShiftGrid">>),
+
+    MyShifts = maps:get(<<"myShifts">>, Data, []),
+    FirstShiftId = case MyShifts of
+        [FS | _] -> maps:get(<<"id">>, FS, 0);
+        [] -> 0
+    end,
+
+    %% Submit Swap Form
+    SwapShiftId = state(FirstShiftId),
+    SwapTargetId = state(0),
+    SwapReason = state(<<>>),
+    SwapErr = state(<<>>),
+
+    %% Submit Time-Off Form
+    OffStart = state(bootstrap:add_days(bootstrap:today_iso(), 3)),
+    OffEnd = state(bootstrap:add_days(bootstrap:today_iso(), 4)),
+    OffType = state(<<"pto">>),
+    OffReason = state(<<>>),
+    OffErr = state(<<>>),
+    MidDot = bootstrap:dot(),
+
+    VisibleSwaps = lists:filter(
+        fun(S) ->
+            ActiveTab =:= <<"all">> orelse ActiveTab =:= <<"swaps">> orelse
+            (ActiveTab =:= <<"pending">> andalso maps:get(<<"status">>, S, <<>>) =:= <<"pending">>)
+        end,
+        maps:get(<<"swaps">>, Data, [])
+    ),
+
+    VisibleOff = lists:filter(
+        fun(O) ->
+            ActiveTab =:= <<"all">> orelse ActiveTab =:= <<"timeoff">> orelse
+            (ActiveTab =:= <<"pending">> andalso maps:get(<<"status">>, O, <<>>) =:= <<"pending">>)
+        end,
+        maps:get(<<"timeOff">>, Data, [])
+    ),
+
+    SetTab = fun(T) ->
+        ActiveTab := T,
+        history:pushState(#{}, <<>>, <<"/requests?tab=", T/binary>>)
+    end,
+
+    DecideSwap = fun(Id, Decision) ->
+        Res = roster_actions:review_swap(Id, Decision),
+        case maps:get(<<"ok">>, Res, false) of
+            true ->
+                Data := roster_actions:list_requests(),
+                Toast := (<<"Swap request ", Decision/binary, ".">>);
+            false ->
+                Toast := maps:get(<<"error">>, Res, <<"Could not review swap.">>)
+        end
+    end,
+
+    DecideOff = fun(Id, Decision) ->
+        Res = roster_actions:review_time_off(Id, Decision),
+        case maps:get(<<"ok">>, Res, false) of
+            true ->
+                Data := roster_actions:list_requests(),
+                Toast := (<<"Time-off request ", Decision/binary, ".">>);
+            false ->
+                Toast := maps:get(<<"error">>, Res, <<"Could not review time-off.">>)
+        end
+    end,
+
+    <div class="page">
+        <header class="page-head">
+            <div>
+                <h1>Shift Swaps & Time Off</h1>
+                <p class="muted">
+                    {PendingCount} pending item(s){MidDot}Real-time approval queue powered by <code>live()</code>
+                </p>
+            </div>
+            <div class="seg">
+                <button type="button" class={classes([<<"seg-btn">>, {<<"active">>, ActiveTab =:= <<"pending">>}])} onClick={fun() -> SetTab(<<"pending">>) end}>
+                    Pending ({PendingCount})
+                </button>
+                <button type="button" class={classes([<<"seg-btn">>, {<<"active">>, ActiveTab =:= <<"swaps">>}])} onClick={fun() -> SetTab(<<"swaps">>) end}>
+                    Swaps
+                </button>
+                <button type="button" class={classes([<<"seg-btn">>, {<<"active">>, ActiveTab =:= <<"timeoff">>}])} onClick={fun() -> SetTab(<<"timeoff">>) end}>
+                    Time Off
+                </button>
+                <button type="button" class={classes([<<"seg-btn">>, {<<"active">>, ActiveTab =:= <<"all">>}])} onClick={fun() -> SetTab(<<"all">>) end}>
+                    All
+                </button>
+            </div>
+        </header>
+
+        <div class="two-col">
+            <section class="panel">
+                <h2>Shift Swap Requests ({length(VisibleSwaps)})</h2>
+                {case length(VisibleSwaps) =:= 0 of
+                    true ->
+                        <p class="muted">No swap requests match this filter.</p>;
+                    false ->
+                        <div class="req-list">
+                            {[
+                                <div key={maps:get(<<"id">>, S)} class="req-card">
+                                    <div class="row-between">
+                                        <div>
+                                            <span class="dot" style={#{<<"background">> => maps:get(<<"dept_color">>, S)}}></span>
+                                            <strong>{maps:get(<<"requester_name">>, S)}</strong> → <strong>{maps:get(<<"target_name">>, S)}</strong>
+                                        </div>
+                                        <span class={classes([<<"pill">>, <<"pill-", (maps:get(<<"status">>, S, <<"pending">>))/binary>>])}>
+                                            {string:uppercase(maps:get(<<"status">>, S, <<"pending">>))}
+                                        </span>
+                                    </div>
+                                    <div class="small muted">
+                                        {maps:get(<<"dept_code">>, S)}{MidDot}{maps:get(<<"shift_date">>, S)} ({maps:get(<<"shift_time">>, S)})
+                                    </div>
+                                    <p class="req-reason">{maps:get(<<"reason">>, S)}</p>
+                                    {case maps:get(<<"status">>, S) =:= <<"pending">> andalso IsManager of
+                                        true ->
+                                            <div class="row-gap">
+                                                <button type="button" class="btn btn-sm btn-primary" onClick={fun() -> DecideSwap(maps:get(<<"id">>, S), <<"approved">>) end}>
+                                                    Approve & Reassign
+                                                </button>
+                                                <button type="button" class="btn btn-sm btn-danger" onClick={fun() -> DecideSwap(maps:get(<<"id">>, S), <<"rejected">>) end}>
+                                                    Reject
+                                                </button>
+                                            </div>;
+                                        false ->
+                                            case maps:get(<<"reviewed_by">>, S, undefined) of
+                                                undefined -> undefined;
+                                                null -> undefined;
+                                                <<>> -> undefined;
+                                                Rev -> <div class="small muted">Reviewed by {Rev}</div>
+                                            end
+                                    end}
+                                </div>
+                                || S <- VisibleSwaps
+                            ]}
+                        </div>
+                end}
+            </section>
+
+            <section class="panel">
+                <h2>Time-Off Requests ({length(VisibleOff)})</h2>
+                {case length(VisibleOff) =:= 0 of
+                    true ->
+                        <p class="muted">No time-off requests match this filter.</p>;
+                    false ->
+                        <div class="req-list">
+                            {[
+                                <div key={maps:get(<<"id">>, O)} class="req-card">
+                                    <div class="row-between">
+                                        <strong>{maps:get(<<"employee_name">>, O)}{MidDot}{string:uppercase(maps:get(<<"type">>, O, <<"pto">>))}</strong>
+                                        <span class={classes([<<"pill">>, <<"pill-", (maps:get(<<"status">>, O, <<"pending">>))/binary>>])}>
+                                            {string:uppercase(maps:get(<<"status">>, O, <<"pending">>))}
+                                        </span>
+                                    </div>
+                                    <div class="small muted">{maps:get(<<"start_date">>, O)} → {maps:get(<<"end_date">>, O)}</div>
+                                    <p class="req-reason">{maps:get(<<"reason">>, O)}</p>
+                                    {case maps:get(<<"status">>, O) =:= <<"pending">> andalso IsManager of
+                                        true ->
+                                            <div class="row-gap">
+                                                <button type="button" class="btn btn-sm btn-primary" onClick={fun() -> DecideOff(maps:get(<<"id">>, O), <<"approved">>) end}>
+                                                    Approve
+                                                </button>
+                                                <button type="button" class="btn btn-sm btn-danger" onClick={fun() -> DecideOff(maps:get(<<"id">>, O), <<"rejected">>) end}>
+                                                    Reject
+                                                </button>
+                                            </div>;
+                                        false ->
+                                            case maps:get(<<"reviewed_by">>, O, undefined) of
+                                                undefined -> undefined;
+                                                null -> undefined;
+                                                <<>> -> undefined;
+                                                Rev -> <div class="small muted">Reviewed by {Rev}</div>
+                                            end
+                                    end}
+                                </div>
+                                || O <- VisibleOff
+                            ]}
+                        </div>
+                end}
+            </section>
+        </div>
+
+        <div class="two-col">
+            <section class="panel">
+                <h2>Request a Shift Swap</h2>
+                {case length(MyShifts) =:= 0 of
+                    true ->
+                        <p class="muted">You have no upcoming assigned shifts to swap.</p>;
+                    false ->
+                        <form
+                            class="stack"
+                            onSubmit={fun(E) ->
+                                E.preventDefault(),
+                                SwapErr := <<>>,
+                                Res = roster_actions:create_swap_request(SwapShiftId, SwapTargetId, SwapReason),
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        SwapReason := <<>>,
+                                        Data := roster_actions:list_requests(),
+                                        Toast := <<"Shift swap request submitted.">>;
+                                    false ->
+                                        SwapErr := maps:get(<<"error">>, Res, <<"Could not submit swap.">>)
+                                end
+                            end}
+                        >
+                            <label class="field">
+                                <span>Your Upcoming Shift</span>
+                                <select value={SwapShiftId} onChange={fun(E) -> SwapShiftId := binary_to_integer(E.target.value) end}>
+                                    {[
+                                        <option key={maps:get(<<"id">>, Sh)} value={maps:get(<<"id">>, Sh)}>{maps:get(<<"label">>, Sh)}</option>
+                                        || Sh <- MyShifts
+                                    ]}
+                                </select>
+                            </label>
+                            <label class="field">
+                                <span>Proposed Replacement</span>
+                                <select value={SwapTargetId} onChange={fun(E) -> SwapTargetId := binary_to_integer(E.target.value) end}>
+                                    <option value="0">— Open Swap (Release to Pool) —</option>
+                                    {[
+                                        <option key={maps:get(<<"id">>, Emp)} value={maps:get(<<"id">>, Emp)}>
+                                            {maps:get(<<"name">>, Emp)} ({maps:get(<<"title">>, Emp)})
+                                        </option>
+                                        || Emp <- maps:get(<<"employees">>, Data, [])
+                                    ]}
+                                </select>
+                            </label>
+                            <label class="field">
+                                <span>Reason</span>
+                                <input
+                                    type="text"
+                                    value={SwapReason}
+                                    onInput={fun(E) -> SwapReason := E.target.value end}
+                                    placeholder="e.g. Medical appointment"
+                                    required
+                                />
+                            </label>
+                            {case SwapErr =/= <<>> of
+                                true -> <div class="alert alert-danger">{SwapErr}</div>;
+                                false -> undefined
+                            end}
+                            <button type="submit" class="btn btn-primary">Submit Swap Request</button>
+                        </form>
+                end}
+            </section>
+
+            <section class="panel">
+                <h2>Request Time Off</h2>
+                <form
+                    class="stack"
+                    onSubmit={fun(E) ->
+                        E.preventDefault(),
+                        OffErr := <<>>,
+                        Res = roster_actions:create_time_off(OffStart, OffEnd, OffType, OffReason),
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                OffReason := <<>>,
+                                Data := roster_actions:list_requests(),
+                                Toast := <<"Time-off request submitted.">>;
+                            false ->
+                                OffErr := maps:get(<<"error">>, Res, <<"Could not submit time-off.">>)
+                        end
+                    end}
+                >
+                    <div class="form-grid">
+                        <label class="field">
+                            <span>Start Date</span>
+                            <input type="date" value={OffStart} onInput={fun(E) -> OffStart := E.target.value end} required />
+                        </label>
+                        <label class="field">
+                            <span>End Date</span>
+                            <input type="date" value={OffEnd} onInput={fun(E) -> OffEnd := E.target.value end} required />
+                        </label>
+                    </div>
+                    <label class="field">
+                        <span>Leave Type</span>
+                        <select value={OffType} onChange={fun(E) -> OffType := E.target.value end}>
+                            <option value="pto">Paid Time Off (PTO)</option>
+                            <option value="sick">Sick Leave</option>
+                            <option value="unpaid">Unpaid Leave</option>
+                        </select>
+                    </label>
+                    <label class="field">
+                        <span>Reason</span>
+                        <input
+                            type="text"
+                            value={OffReason}
+                            onInput={fun(E) -> OffReason := E.target.value end}
+                            placeholder="e.g. Family trip"
+                            required
+                        />
+                    </label>
+                    {case OffErr =/= <<>> of
+                        true -> <div class="alert alert-danger">{OffErr}</div>;
+                        false -> undefined
+                    end}
+                    <button type="submit" class="btn btn-primary">Submit Time-Off Request</button>
+                </form>
+            </section>
+        </div>
+    </div>.

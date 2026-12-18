@@ -1,0 +1,16 @@
+-module(coop_login).
+-page("/login").
+
+login() ->
+    case coop_auth:current_member() of
+        undefined ->
+            lyn_page:title(<<"Sign In — BayaniCoop"/utf8>>),
+            <div class="auth-page"><LoginCard /></div>;
+        M ->
+            Dest = case maps:get(<<"status">>, M, <<>>) of
+                <<"pending">> -> <<"/pending">>;
+                _ -> <<"/">>
+            end,
+            lyn_page:redirect(Dest),
+            <<>>
+    end.

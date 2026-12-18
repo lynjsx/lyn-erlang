@@ -1,0 +1,12 @@
+-module(forum_signup).
+
+-page("/signup").
+signup(_ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:title(forum_format:page_title(<<"Join">>)),
+            <div class="auth-page">{forum_auth:signup_form()}</div>;
+        _User ->
+            lyn_page:redirect(<<"/">>),
+            <div />
+    end.

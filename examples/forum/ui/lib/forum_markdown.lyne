@@ -1,0 +1,385 @@
+-module(forum_markdown).
+
+emoji_pairs() ->
+    [
+        {<<":+1:">>, <<"👍">>}, {<<":thumbsup:">>, <<"👍">>}, {<<":-1:">>, <<"👎">>},
+        {<<":heart:">>, <<"❤️">>}, {<<":smile:">>, <<"😄">>}, {<<":laughing:">>, <<"😆">>},
+        {<<":tada:">>, <<"🎉">>}, {<<":rocket:">>, <<"🚀">>}, {<<":eyes:">>, <<"👀">>},
+        {<<":thinking:">>, <<"🤔">>}, {<<":fire:">>, <<"🔥">>}, {<<":100:">>, <<"💯">>},
+        {<<":warning:">>, <<"⚠️">>}, {<<":bulb:">>, <<"💡">>}, {<<":check:">>, <<"✅">>},
+        {<<":x:">>, <<"❌">>}, {<<":wave:">>, <<"👋">>}, {<<":pray:">>, <<"🙏">>},
+        {<<":bug:">>, <<"🐛">>}, {<<":sparkles:">>, <<"✨">>}, {<<":coffee:">>, <<"☕">>},
+        {<<":shrug:">>, <<"🤷">>}, {<<":sweat_smile:">>, <<"😅">>}, {<<":clap:">>, <<"👏">>}
+    ].
+
+replace_emojis(Bin) ->
+    lists:foldl(fun({K, V}, Acc) -> binary:replace(Acc, K, V, [global]) end, Bin, emoji_pairs()).
+
+render_markdown(Text0) ->
+    Text1 = binary:replace(forum_format:to_bin(Text0), <<"\r\n">>, <<"\n">>, [global]),
+    Text2 = binary:replace(Text1, <<"\r">>, <<"\n">>, [global]),
+    Lines = binary:split(Text2, <<"\n">>, [global]),
+    render_blocks(Lines, 0).
+
+render_blocks(Lines, Depth) ->
+    iolist_to_binary(lists:join(<<"\n">>, render_blocks_loop(Lines, Depth, [], []))).
+
+render_blocks_loop([], _Depth, Para, Out) ->
+    lists:reverse(flush_para(Para, Out));
+render_blocks_loop([Line | Rest], Depth, Para, Out) ->
+    Trim = string:trim(Line),
+    %% 1. Fenced code block
+    case re:run(Trim, <<"^```\\s*([A-Za-z0-9_+#.-]*)\\s*$">>, [{capture, [1], binary}]) of
+        {match, [Lang]} ->
+            Out1 = flush_para(Para, Out),
+            {CodeLines, After} = take_until_fence(Rest, []),
+            CodeHtml = lyn_html:escape(iolist_to_binary(lists:join(<<"\n">>, CodeLines))),
+            LangAttr = case Lang of
+                <<>> -> <<>>;
+                _ ->
+                    EL = lyn_html:escape(Lang),
+                    <<" class=\"lang-", EL/binary, "\" data-lang=\"", EL/binary, "\"">>
+            end,
+            Block = <<"<pre><code", LangAttr/binary, ">", CodeHtml/binary, "</code></pre>">>,
+            render_blocks_loop(After, Depth, [], [Block | Out1]);
+        nomatch ->
+            %% 2. [quote=user#123] ... [/quote]
+            case Depth < 4 andalso re:run(Trim, <<"^\\[quote(?:=([A-Za-z0-9_]{1,30})(?:#(\\d+))?)?\\]$">>, [caseless, {capture, all, binary}]) of
+                {match, QMatch} ->
+                    Out1 = flush_para(Para, Out),
+                    {InnerLines, After} = take_until_quote_end(Rest, 1, []),
+                    Who = case length(QMatch) >= 2 of true -> lists:nth(2, QMatch); false -> <<>> end,
+                    PostId = case length(QMatch) >= 3 of true -> forum_format:to_int(lists:nth(3, QMatch), 0); false -> 0 end,
+                    Cite = case Who of
+                        <<>> -> <<>>;
+                        _ ->
+                            LowWho = lyn_html:escape(string:lowercase(Who)),
+                            EscWho = lyn_html:escape(Who),
+                            Jump = case PostId > 0 of
+                                true -> <<" <a class=\"quote-jump\" href=\"/p/", (integer_to_binary(PostId))/binary, "\" title=\"Jump to the quoted post\">said ↑</a>">>;
+                                false -> <<" said">>
+                            end,
+                            <<"<cite class=\"quote-cite\"><a href=\"/u/", LowWho/binary, "\">@", EscWho/binary, "</a>", Jump/binary, "</cite>">>
+                    end,
+                    DataPost = case PostId > 0 of
+                        true -> <<" data-post=\"", (integer_to_binary(PostId))/binary, "\"">>;
+                        false -> <<>>
+                    end,
+                    Block = <<"<blockquote class=\"post-quote\"", DataPost/binary, ">", Cite/binary, (render_blocks(InnerLines, Depth + 1))/binary, "</blockquote>">>,
+                    render_blocks_loop(After, Depth, [], [Block | Out1]);
+                _ ->
+                    render_block_other(Line, Trim, Rest, Depth, Para, Out)
+            end
+    end.
+
+render_block_other(_Line, <<>>, Rest, Depth, Para, Out) ->
+    render_blocks_loop(Rest, Depth, [], flush_para(Para, Out));
+render_block_other(Line, Trim, Rest, Depth, Para, Out) ->
+    %% 3. Heading (# .. ### -> h3 .. h5)
+    case re:run(Trim, <<"^(#{1,3})\\s+(.+)$">>, [{capture, [1, 2], binary}]) of
+        {match, [Hashes, Title]} ->
+            Out1 = flush_para(Para, Out),
+            Lvl = integer_to_binary(byte_size(Hashes) + 2),
+            Block = <<"<h", Lvl/binary, ">", (render_inline(Title))/binary, "</h", Lvl/binary, ">">>,
+            render_blocks_loop(Rest, Depth, [], [Block | Out1]);
+        nomatch ->
+            %% 4. Horizontal rule
+            case re:run(Trim, <<"^(-{3,}|\\*{3,})$">>) of
+                {match, _} ->
+                    Out1 = flush_para(Para, Out),
+                    render_blocks_loop(Rest, Depth, [], [<<"<hr>">> | Out1]);
+                nomatch ->
+                    %% 5. Blockquote (> ...)
+                    case Trim of
+                        <<">", _/binary>> ->
+                            Out1 = flush_para(Para, Out),
+                            {Inner, After} = take_blockquote([Line | Rest], []),
+                            InnerHtml = case Depth < 4 of
+                                true -> render_blocks(Inner, Depth + 1);
+                                false -> lyn_html:escape(iolist_to_binary(lists:join(<<" ">>, Inner)))
+                            end,
+                            render_blocks_loop(After, Depth, [], [<<"<blockquote>", InnerHtml/binary, "</blockquote>">> | Out1]);
+                        _ ->
+                            render_block_list_or_table(Line, Trim, Rest, Depth, Para, Out)
+                    end
+            end
+    end.
+
+render_block_list_or_table(Line, Trim, Rest, Depth, Para, Out) ->
+    %% 6. Table
+    case is_table_start(Trim, Rest) of
+        {true, SepLine, BodyRest} ->
+            Out1 = flush_para(Para, Out),
+            {TableHtml, AfterTable} = parse_table(Line, SepLine, BodyRest),
+            render_blocks_loop(AfterTable, Depth, [], [TableHtml | Out1]);
+        false ->
+            %% 7. Lists (- / * / + / 1.)
+            case re:run(Trim, <<"^([-*+]|\\d+[.)])\\s+">>, [{capture, [1], binary}]) of
+                {match, [Marker]} ->
+                    Out1 = flush_para(Para, Out),
+                    FirstC = binary:first(Marker),
+                    Ordered = (FirstC >= $0 andalso FirstC =< $9),
+                    {Items, AfterList} = take_list_items([Line | Rest], []),
+                    Tag = case Ordered of true -> <<"ol">>; false -> <<"ul">> end,
+                    StartAttr = case Ordered of
+                        true ->
+                            Num = forum_format:to_int(re:replace(Marker, <<"[^0-9]">>, <<>>, [global, {return, binary}]), 1),
+                            case Num > 1 of
+                                true -> <<" start=\"", (integer_to_binary(Num))/binary, "\"">>;
+                                false -> <<>>
+                            end;
+                        false -> <<>>
+                    end,
+                    Block = <<"<", Tag/binary, StartAttr/binary, ">", (iolist_to_binary(Items))/binary, "</", Tag/binary, ">">>,
+                    render_blocks_loop(AfterList, Depth, [], [Block | Out1]);
+                nomatch ->
+                    render_blocks_loop(Rest, Depth, [Trim | Para], Out)
+            end
+    end.
+
+flush_para([], Out) -> Out;
+flush_para(ParaRev, Out) ->
+    Lines = lists:reverse(ParaRev),
+    Html = <<"<p>", (iolist_to_binary(lists:join(<<"<br>">>, [render_inline(L) || L <- Lines])))/binary, "</p>">>,
+    [Html | Out].
+
+take_until_fence([], Acc) -> {lists:reverse(Acc), []};
+take_until_fence([L | Rest], Acc) ->
+    case string:trim(L) of
+        <<"```">> -> {lists:reverse(Acc), Rest};
+        _ -> take_until_fence(Rest, [L | Acc])
+    end.
+
+take_until_quote_end([], _Level, Acc) -> {lists:reverse(Acc), []};
+take_until_quote_end([L | Rest], Level, Acc) ->
+    T = string:trim(L),
+    case re:run(T, <<"^\\[quote(=[^\\]]*)?\\]$">>, [caseless]) of
+        {match, _} ->
+            take_until_quote_end(Rest, Level + 1, [L | Acc]);
+        nomatch ->
+            case string:lowercase(T) =:= <<"[/quote]">> of
+                true when Level =:= 1 ->
+                    {lists:reverse(Acc), Rest};
+                true ->
+                    take_until_quote_end(Rest, Level - 1, [L | Acc]);
+                false ->
+                    take_until_quote_end(Rest, Level, [L | Acc])
+            end
+    end.
+
+take_blockquote([], Acc) -> {lists:reverse(Acc), []};
+take_blockquote([L | Rest], Acc) ->
+    case string:trim(L) of
+        <<">", _/binary>> ->
+            Stripped = re:replace(L, <<"^\\s*>\\s?">>, <<>>, [{return, binary}]),
+            take_blockquote(Rest, [Stripped | Acc]);
+        _ ->
+            {lists:reverse(Acc), [L | Rest]}
+    end.
+
+is_table_start(<<"|", _/binary>>, [Sep | Rest]) ->
+    case re:run(string:trim(Sep), <<"^\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?$">>) of
+        {match, _} -> {true, Sep, Rest};
+        nomatch -> false
+    end;
+is_table_start(_, _) -> false.
+
+parse_table(HeadLine, SepLine, Rest) ->
+    Aligns = [parse_align(C) || C <- table_cells(SepLine)],
+    HeadCells = table_cells(HeadLine),
+    {Rows, After} = take_table_rows(Rest, []),
+    Ths = iolist_to_binary([
+        <<"<th", (align_attr(Idx, Aligns))/binary, ">", (render_inline(C))/binary, "</th>">>
+        || {Idx, C} <- lists:enumerate(1, HeadCells)
+    ]),
+    Trs = iolist_to_binary([
+        <<"<tr>", (iolist_to_binary([
+            <<"<td", (align_attr(Idx, Aligns))/binary, ">", (render_inline(C))/binary, "</td>">>
+            || {Idx, C} <- lists:enumerate(1, R)
+        ]))/binary, "</tr>">>
+        || R <- Rows
+    ]),
+    {<<"<div class=\"md-table\"><table><thead><tr>", Ths/binary, "</tr></thead><tbody>", Trs/binary, "</tbody></table></div>">>, After}.
+
+parse_align(Cell) ->
+    T = string:trim(Cell),
+    HasL = case T of <<":", _/binary>> -> true; _ -> false end,
+    HasR = byte_size(T) > 0 andalso binary:last(T) =:= $:,
+    case {HasL, HasR} of
+        {true, true} -> <<"center">>;
+        {false, true} -> <<"right">>;
+        _ -> <<>>
+    end.
+
+align_attr(Idx, Aligns) ->
+    case Idx =< length(Aligns) of
+        true ->
+            case lists:nth(Idx, Aligns) of
+                <<>> -> <<>>;
+                A -> <<" style=\"text-align:", A/binary, "\"">>
+            end;
+        false -> <<>>
+    end.
+
+table_cells(Line) ->
+    T = string:trim(Line),
+    T1 = re:replace(T, <<"^\\||\\|$">>, <<>>, [global, {return, binary}]),
+    [string:trim(C) || C <- binary:split(T1, <<"|">>, [global])].
+
+take_table_rows([], Acc) -> {lists:reverse(Acc), []};
+take_table_rows([L | Rest], Acc) ->
+    case string:trim(L) of
+        <<"|", _/binary>> -> take_table_rows(Rest, [table_cells(L) | Acc]);
+        _ -> {lists:reverse(Acc), [L | Rest]}
+    end.
+
+take_list_items([], Acc) -> {lists:reverse(Acc), []};
+take_list_items([L | Rest], Acc) ->
+    case re:run(L, <<"^\\s*(?:[-*+]|\\d+[.)])\\s+(.*)$">>, [{capture, [1], binary}]) of
+        {match, [Item0]} ->
+            {Cb, Item} = case re:run(Item0, <<"^\\[( |x|X)\\]\\s+(.*)$">>, [{capture, [1, 2], binary}]) of
+                {match, [<<" ">>, RestItem]} ->
+                    {<<"<input type=\"checkbox\" disabled> ">>, RestItem};
+                {match, [_, RestItem]} ->
+                    {<<"<input type=\"checkbox\" disabled checked> ">>, RestItem};
+                nomatch ->
+                    {<<>>, Item0}
+            end,
+            take_list_items(Rest, [<<"<li>", Cb/binary, (render_inline(Item))/binary, "</li>">> | Acc]);
+        nomatch ->
+            {lists:reverse(Acc), [L | Rest]}
+    end.
+
+render_inline(Text0) ->
+    {T1, Slots1, Idx1} = extract_code_spans(Text0, [], 0),
+    {T2, Slots2, Idx2} = extract_md_links(T1, Slots1, Idx1),
+    {T3, Slots3, _Idx3} = extract_bare_urls(T2, Slots2, Idx2),
+    Esc = lyn_html:escape(T3),
+    S1 = re:replace(Esc, <<"\\*\\*(.+?)\\*\\*">>, <<"<strong>\\1</strong>">>, [global, dotall, {return, binary}]),
+    S2 = re:replace(S1, <<"(?<![A-Za-z0-9_*])\\*(?!\\s)(.+?)(?<!\\s)\\*(?![A-Za-z0-9_*])">>, <<"<em>\\1</em>">>, [global, dotall, {return, binary}]),
+    S3 = re:replace(S2, <<"(?<![A-Za-z0-9_])_(?!\\s)(.+?)(?<!\\s)_(?![A-Za-z0-9_])">>, <<"<em>\\1</em>">>, [global, dotall, {return, binary}]),
+    S4 = re:replace(S3, <<"~~(.+?)~~">>, <<"<del>\\1</del>">>, [global, dotall, {return, binary}]),
+    S5 = re:replace(S4, <<"\\|\\|(.+?)\\|\\|">>, <<"<span class=\"spoiler\" tabindex=\"0\" title=\"Spoiler: click to reveal\">\\1</span>">>, [global, dotall, {return, binary}]),
+    S6 = re:replace(S5, <<"(^|[^A-Za-z0-9_@/])@([A-Za-z0-9_]{2,30})\\b">>, <<"\\1<a class=\"mention\" href=\"/u/\\2\">@\\2</a>">>, [global, {return, binary}]),
+    S7 = replace_emojis(S6),
+    restore_slots(S7, Slots3).
+
+extract_code_spans(Bin, Slots, Idx) ->
+    case re:run(Bin, <<"`([^`\n]+)`">>, [{capture, [0, 1], index}]) of
+        {match, [{S, L}, {CS, CL}]} ->
+            Before = binary:part(Bin, 0, S),
+            Code = binary:part(Bin, CS, CL),
+            After = binary:part(Bin, S + L, byte_size(Bin) - S - L),
+            Token = <<1, (integer_to_binary(Idx))/binary, 2>>,
+            Html = <<"<code>", (lyn_html:escape(Code))/binary, "</code>">>,
+            {RestOut, SlotsOut, IdxOut} = extract_code_spans(After, [{Token, Html} | Slots], Idx + 1),
+            {<<Before/binary, Token/binary, RestOut/binary>>, SlotsOut, IdxOut};
+        nomatch ->
+            {Bin, Slots, Idx}
+    end.
+
+extract_md_links(Bin, Slots, Idx) ->
+    case re:run(Bin, <<"\\[([^\\]\\n]{1,200})\\]\\(([^)\\s]{1,500})\\)">>, [{capture, [0, 1, 2], index}]) of
+        {match, [{S, L}, {LS, LL}, {US, UL}]} ->
+            Before = binary:part(Bin, 0, S),
+            Label = binary:part(Bin, LS, LL),
+            RawUrl = binary:part(Bin, US, UL),
+            After = binary:part(Bin, S + L, byte_size(Bin) - S - L),
+            case safe_url(RawUrl) of
+                undefined ->
+                    {RestOut, SlotsOut, IdxOut} = extract_md_links(After, Slots, Idx),
+                    Whole = binary:part(Bin, S, L),
+                    {<<Before/binary, Whole/binary, RestOut/binary>>, SlotsOut, IdxOut};
+                Url ->
+                    Token = <<1, (integer_to_binary(Idx))/binary, 2>>,
+                    ExtAttr = case Url of
+                        <<"/", _/binary>> -> <<>>;
+                        _ -> <<" rel=\"nofollow ugc noopener\" target=\"_blank\"">>
+                    end,
+                    Html = <<"<a href=\"", (lyn_html:escape(Url))/binary, "\"", ExtAttr/binary, ">", (render_inline(Label))/binary, "</a>">>,
+                    {RestOut, SlotsOut, IdxOut} = extract_md_links(After, [{Token, Html} | Slots], Idx + 1),
+                    {<<Before/binary, Token/binary, RestOut/binary>>, SlotsOut, IdxOut}
+            end;
+        nomatch ->
+            {Bin, Slots, Idx}
+    end.
+
+extract_bare_urls(Bin, Slots, Idx) ->
+    case re:run(Bin, <<"\\bhttps?://[^\\s<>\"\\x01\\x02]+[^\\s<>\"\\x01\\x02.,;:!?)\\]]">>, [caseless, {capture, [0], index}]) of
+        {match, [{S, L}]} ->
+            Before = binary:part(Bin, 0, S),
+            Url = binary:part(Bin, S, L),
+            After = binary:part(Bin, S + L, byte_size(Bin) - S - L),
+            Label = case byte_size(Url) > 60 of
+                true -> <<(binary:part(Url, 0, 57))/binary, "…">>;
+                false -> Url
+            end,
+            Token = <<1, (integer_to_binary(Idx))/binary, 2>>,
+            Html = <<"<a href=\"", (lyn_html:escape(Url))/binary, "\" rel=\"nofollow ugc noopener\" target=\"_blank\">", (lyn_html:escape(Label))/binary, "</a>">>,
+            {RestOut, SlotsOut, IdxOut} = extract_bare_urls(After, [{Token, Html} | Slots], Idx + 1),
+            {<<Before/binary, Token/binary, RestOut/binary>>, SlotsOut, IdxOut};
+        nomatch ->
+            {Bin, Slots, Idx}
+    end.
+
+safe_url(Url0) ->
+    Url = string:trim(Url0),
+    case re:run(Url, <<"^(https?://|mailto:)">>, [caseless]) of
+        {match, _} -> Url;
+        nomatch ->
+            case Url of
+                <<"//", _/binary>> -> undefined;
+                <<"/", _/binary>> -> Url;
+                _ -> undefined
+            end
+    end.
+
+restore_slots(Bin, []) -> Bin;
+restore_slots(Bin, [{Tok, Html} | Rest]) ->
+    restore_slots(binary:replace(Bin, Tok, Html, [global]), Rest).
+
+analyze_markdown(Text0) ->
+    Text = forum_format:to_bin(Text0),
+    NoCode1 = re:replace(Text, <<"```[\\s\\S]*?```">>, <<>>, [global, {return, binary}]),
+    NoCode2 = re:replace(NoCode1, <<"`[^`\n]+`">>, <<>>, [global, {return, binary}]),
+    Mentions = case re:run(NoCode2, <<"(?:^|[^A-Za-z0-9_@/])@([A-Za-z0-9_]{2,30})\\b">>, [global, {capture, [1], binary}]) of
+        {match, Ms} -> lists:usort([string:lowercase(M) || [M] <- Ms]);
+        nomatch -> []
+    end,
+    Quotes = case re:run(Text, <<"\\[quote=[A-Za-z0-9_]+#(\\d+)\\]">>, [global, caseless, {capture, [1], binary}]) of
+        {match, Qs} -> lists:usort([forum_format:to_int(Q, 0) || [Q] <- Qs, forum_format:to_int(Q, 0) > 0]);
+        nomatch -> []
+    end,
+    Links = case re:run(NoCode2, <<"https?://">>, [global, caseless]) of
+        {match, Ls} -> length(Ls);
+        nomatch -> 0
+    end,
+    #{<<"mentions">> => Mentions, <<"quotes">> => Quotes, <<"links">> => Links}.
+
+plain_text(Md0) ->
+    Md = forum_format:to_bin(Md0),
+    T1 = re:replace(Md, <<"\\[quote[^\\]]*\\][\\s\\S]*?\\[/quote\\]">>, <<" ">>, [global, caseless, {return, binary}]),
+    T2 = re:replace(T1, <<"```[A-Za-z0-9_+#.-]*\\n?">>, <<" ">>, [global, {return, binary}]),
+    T3 = re:replace(T2, <<"\\[([^\\]]+)\\]\\([^)]+\\)">>, <<"\\1">>, [global, {return, binary}]),
+    T4 = re:replace(T3, <<"[*~`#>|]+">>, <<" ">>, [global, {return, binary}]),
+    string:trim(re:replace(T4, <<"\\s+">>, <<" ">>, [global, {return, binary}])).
+
+strip_tags(Html0) ->
+    Html = forum_format:to_bin(Html0),
+    NoTags = re:replace(Html, <<"<[^>]+>">>, <<" ">>, [global, {return, binary}]),
+    Un1 = binary:replace(NoTags, <<"&amp;">>, <<"&">>, [global]),
+    Un2 = binary:replace(Un1, <<"&lt;">>, <<"<">>, [global]),
+    Un3 = binary:replace(Un2, <<"&gt;">>, <<">">>, [global]),
+    Un4 = binary:replace(Un3, <<"&quot;">>, <<"\"">>, [global]),
+    Un5 = binary:replace(Un4, <<"&#039;">>, <<"'">>, [global]),
+    string:trim(re:replace(Un5, <<"\\s+">>, <<" ">>, [global, {return, binary}])).
+
+excerpt(Md, Len) ->
+    T = replace_emojis(plain_text(Md)),
+    case string:length(T) > Len of
+        true ->
+            Sub = string:trim(string:slice(T, 0, max(1, Len - 1)), trailing),
+            <<Sub/binary, "…">>;
+        false ->
+            T
+    end.

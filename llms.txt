@@ -1,0 +1,52 @@
+# Lyn Erlang (.lyne)
+
+> Server-first reactive JSX for Erlang/OTP 27 and newer. No Hex packages, no Node.js build step for apps.
+
+## Syntax
+- A file is an Erlang module: `-module(name).`, then functions. One that returns markup is a component; `size_check` is the tag `<SizeCheck />`. Props are a map with binary keys.
+- Annotations stand before a function: `-page("/path/:id::int").`, `-layout.`, `-not_found.`, `-component.`, `-route({post, "/api/items"}).`, `-rpc.`, `-admin(#{title => <<"Title">>}).`, `-service(<<"billing">>).`
+- Guards: `-auth(true).`, `-auth(#{role => <<"admin">>}).`, `-permission(<<"tasks.write">>).`, `-rate_limit({60, 60}).` (requests, seconds), `-middleware([my_mw]).` (`my_mw:call(Req, Next)`). An annotation that can't be read is a compile error.
+- Text is `<<"...">>` everywhere: props, keys, SQL values.
+- State: `Qty = state(2)`, changed in handlers with `Qty := Qty + 1`. Shared on the page: `Cart = context(<<"cart">>, #{})`, first value from `lyn:provide(<<"cart">>, #{})`.
+- Live: `Tasks = live(list_tasks())` with an `-rpc` function; `P = live(<<"job:7">>, job_percent(7))` for a channel, `lyn_live:publish(<<"job:7">>, 40)`.
+- HTTP state: `{Data, Loading, Err, Run} = call(<<"/api/data">>, #{initial => #{}})`.
+- Handlers: `onClick={fun() -> ... end}`, `onInput={fun(E) -> Draft := E.target.value end}`, `onSubmit={fun(E) -> E.preventDefault(), Rows := add_row(Draft) end}`.
+- Lists: `{[<li key={maps:get(<<"id">>, X)}>{maps:get(<<"name">>, X)}</li> || X <- Items]}`. `case` and `if` work anywhere in markup.
+
+## Rules
+- A browser can call a function only if it is marked `-rpc.` and browser code calls it. Check the user inside it or with a guard: anybody can send the request.
+- Forms that post need `{lyn_ui:csrf_input()}`.
+- `lyn_query` takes plain column names; `lyn_query:raw/1` is for SQL of your own. One statement per call, as many values as `?`. `lyn_model:define` needs `fillable` to write.
+- `lyn_page:redirect/1` ends the page and stays on the site; `redirect_external/1` leaves it.
+- Production needs `LYN_SECRET` (32 characters or more). The admin console is off there until `LYN_ADMIN=1`, with `LYN_ADMIN_PASSWORD` (12 or more).
+- Run `lyne check` after each change: it names the file and line of every mistake.
+
+## Commands (`bin/lyne`)
+`new <dir>`, `dev [--port=8080]`, `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
+
+## Guides
+- [Getting Started](docs/getting-started.md)
+- [Components & Reactivity](docs/components.md)
+- [Pages, Layouts & SPA Navigation](docs/pages.md)
+- [Context](docs/context.md)
+- [Live Updates & SSE](docs/live.md)
+- [Endpoints & Validation](docs/endpoints.md)
+- [Database, Query Builder, Migrations & Models](docs/database.md)
+- [Cache (ETS, File, Redis)](docs/cache.md)
+- [Queue & Scheduler](docs/queue-and-schedule.md)
+- [Mail](docs/mail.md)
+- [Uploads & Storage](docs/uploads-and-storage.md)
+- [Auth, Sessions, OAuth & Middleware](docs/auth-and-middleware.md)
+- [Security](docs/security.md)
+- [Microservices](docs/microservices.md)
+- [Cowboy & Elli Integration](docs/cowboy-and-elli.md)
+- [Lyn Studio](docs/studio.md)
+- [Admin Console](docs/admin.md)
+- [Hot Reloading](docs/hot-reloading.md)
+- [Browser Standard Library](docs/browser-stdlib.md)
+- [UI Helpers](docs/ui-components.md)
+- [Testing & Browser DOM Runner](docs/testing.md)
+- [CLI Reference](docs/cli.md)
+- [Editor & LSP Support](docs/editors.md)
+- [Snippets](docs/snippets.md)
+- [Known Limits](docs/limits.md)

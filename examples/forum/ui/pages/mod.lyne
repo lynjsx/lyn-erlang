@@ -1,0 +1,113 @@
+-module(forum_mod).
+
+-page("/mod").
+mod_page(ReqParams) ->
+    case forum_store:current_user() of
+        undefined ->
+            lyn_page:redirect(<<"/login?next=%2Fmod">>),
+            <div />;
+        User ->
+            case forum_store:is_staff(User) of
+                false ->
+                    forum_not_found:not_found_body();
+                true ->
+                    Counts = forum_store:mod_dashboard_counts(),
+                    Tab0 = forum_format:to_bin(maps:get(<<"tab">>, ReqParams, <<"queue">>)),
+                    Tab = case lists:member(Tab0, [<<"queue">>, <<"resolved">>, <<"users">>, <<"log">>]) of
+                        true -> Tab0;
+                        false -> <<"queue">>
+                    end,
+                    Q = forum_format:to_bin(maps:get(<<"q">>, ReqParams, <<>>)),
+                    lyn_page:title(forum_format:page_title(<<"Moderation">>)),
+                    OpenFlags = maps:get(<<"openFlags">>, Counts, 0),
+                    Tabs = [
+                        {<<"queue">>, <<"Flag queue (", (integer_to_binary(OpenFlags))/binary, ")">>},
+                        {<<"resolved">>, <<"Resolved">>},
+                        {<<"users">>, <<"Members">>},
+                        {<<"log">>, <<"Audit log">>}
+                    ],
+                    TabBody = case Tab of
+                        <<"users">> ->
+                            forum_moderation:member_admin(#{
+                                <<"initial">> => forum_store:admin_user_list(Q, <<"rep">>),
+                                <<"initialQuery">> => Q,
+                                <<"isAdmin">> => maps:get(<<"role">>, User) =:= <<"admin">>,
+                                <<"viewerId">> => maps:get(<<"id">>, User)
+                            });
+                        <<"log">> ->
+                            audit_log(forum_store:mod_log_list(100));
+                        <<"resolved">> ->
+                            resolved_list(forum_store:report_queue(<<"dismissed">>), forum_store:report_queue(<<"actioned">>));
+                        _ ->
+                            forum_moderation:flag_queue(#{<<"initial">> => forum_store:report_queue(<<"open">>)})
+                    end,
+                    <div class="content-wide">
+                        <div class="page-head">
+                            <h1>Moderation</h1>
+                            <span class="muted">Signed in as {maps:get(<<"role">>, User)}</span>
+                        </div>
+                        <div class="mod-overview">
+                            <div class="stat-row">
+                                {forum_ui:stat(#{<<"label">> => <<"open flags">>, <<"value">> => integer_to_binary(OpenFlags)})}
+                                {forum_ui:stat(#{<<"label">> => <<"hidden posts">>, <<"value">> => integer_to_binary(maps:get(<<"hiddenPosts">>, Counts, 0))})}
+                                {forum_ui:stat(#{<<"label">> => <<"suspended">>, <<"value">> => integer_to_binary(maps:get(<<"suspended">>, Counts, 0))})}
+                                {forum_ui:stat(#{<<"label">> => <<"new members, 7 days">>, <<"value">> => integer_to_binary(maps:get(<<"newUsers">>, Counts, 0))})}
+                                {forum_ui:stat(#{<<"label">> => <<"staff actions, 7 days">>, <<"value">> => integer_to_binary(maps:get(<<"actions7d">>, Counts, 0))})}
+                            </div>
+                            <section class="card">
+                                {forum_ui:bars(#{<<"values">> => forum_store:post_volume(30), <<"label">> => <<"Posts per day, last 30 days">>})}
+                            </section>
+                        </div>
+                        <nav class="tabs" aria-label="Moderation sections">
+                            {[
+                                <a class={case Tab =:= K of true -> <<"tab on">>; false -> <<"tab">> end} href={<<"/mod?tab=", K/binary>>}>{L}</a>
+                                || {K, L} <- Tabs
+                            ]}
+                        </nav>
+                        {TabBody}
+                    </div>
+            end
+    end.
+
+-component.
+audit_log(Entries) ->
+    <table class="table">
+        <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+        <tbody>
+            {[
+                <tr>
+                    <td>{forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, E)})}</td>
+                    <td>{maps:get(<<"actor">>, E)}</td>
+                    <td><span class="chip">{maps:get(<<"action">>, E)}</span></td>
+                    <td><a href={maps:get(<<"href">>, E)}>{maps:get(<<"targetLabel">>, E)}</a></td>
+                    <td class="muted">{maps:get(<<"detail">>, E)}</td>
+                </tr>
+                || E <- Entries
+            ]}
+        </tbody>
+    </table>.
+
+-component.
+resolved_list(Dismissed, Actioned) ->
+    All = lists:sort(
+        fun(A, B) -> maps:get(<<"resolvedAt">>, A, 0) >= maps:get(<<"resolvedAt">>, B, 0) end,
+        Actioned ++ Dismissed
+    ),
+    <table class="table">
+        <thead><tr><th>Post</th><th>Flags</th><th>Resolution</th><th>By</th><th>When</th></tr></thead>
+        <tbody>
+            {[
+                begin
+                    ResAt = maps:get(<<"resolvedAt">>, R, 0),
+                    <tr>
+                        <td><a href={<<"/p/", (integer_to_binary(maps:get(<<"postId">>, R)))/binary>>}>{maps:get(<<"title">>, R)}</a></td>
+                        <td>{maps:get(<<"count">>, R)}{forum_format:sep()}{maps:get(<<"reasonsText">>, R, <<>>)}</td>
+                        <td>{maps:get(<<"resolution">>, R)}</td>
+                        <td>{maps:get(<<"resolver">>, R)}</td>
+                        <td>{case ResAt > 0 of true -> forum_ui:when_time(#{<<"ts">> => ResAt}); false -> <<"—">> end}</td>
+                    </tr>
+                end
+                || R <- All
+            ]}
+        </tbody>
+    </table>.

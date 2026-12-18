@@ -1,0 +1,166 @@
+-module(lyn_runtime_and_tools_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+live_pubsub_and_polling_test() ->
+    application:ensure_all_started(lyn),
+    {ok, Evs} = lyn_test:assert_live_published(<<"tasks">>, fun() ->
+        lyn_live:publish(<<"tasks">>, #{<<"action">> => <<"created">>})
+    end),
+    ?assertEqual(1, length(Evs)),
+    Client = lyn_test:new(<<"examples/board">>),
+    %% A visitor who has no grant for the channel doesn't hear what happens there
+    ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/live?channels=tasks&since=0">>), 403),
+    lyn_live:allow_channel(<<"tasks">>, fun(_User, _Channel) -> true end),
+    R = lyn_test:get(Client, <<"/_lyn/live?channels=tasks&since=0">>),
+    ok = lyn_test:assert_status(R, 200),
+    ?assertEqual(true, maps:get(<<"ok">>, maps:get(json, R))).
+
+studio_and_admin_endpoints_test() ->
+    application:ensure_all_started(lyn),
+    Client = lyn_test:new(<<"examples/board">>),
+    %% Studio accessible on localhost in dev
+    S1 = lyn_test:get(Client, <<"/_lyn/studio">>),
+    ok = lyn_test:assert_status(S1, 200),
+    ok = lyn_test:assert_see(S1, <<"Lyn Studio">>),
+    %% Studio blocked from non-localhost IP
+    S2 = lyn_test:get(Client, <<"/_lyn/studio">>, #{remote_ip => <<"203.0.113.5">>}),
+    ok = lyn_test:assert_status(S2, 403),
+    %% Studio overview API
+    S3 = lyn_test:get(Client, <<"/_lyn/studio/api/overview">>),
+    ok = lyn_test:assert_status(S3, 200),
+    ?assertEqual(true, maps:get(<<"ok">>, maps:get(json, S3))),
+    %% Admin redirects unauthenticated user to login
+    A1 = lyn_test:get(Client, <<"/_lyn/admin">>),
+    ok = lyn_test:assert_status(A1, 302),
+    %% Admin login page loads
+    A2 = lyn_test:get(Client, <<"/_lyn/admin/login">>),
+    ok = lyn_test:assert_status(A2, 200),
+    %% There is no default password
+    SignIn = fun(C, Pass) ->
+        lyn_test:post(C, <<"/_lyn/admin/login">>, #{<<"email">> => <<"admin@test.com">>, <<"password">> => Pass, <<"_csrf">> => maps:get(csrf, C)})
+    end,
+    os:unsetenv("LYN_ADMIN_PASSWORD"),
+    ok = lyn_test:assert_status(SignIn(maps:get(client, A2), <<"admin">>), 403),
+    %% Sign in via POST -> access admin
+    os:putenv("LYN_ADMIN_PASSWORD", "a-long-admin-password"),
+    try
+        ok = lyn_test:assert_status(SignIn(maps:get(client, A2), <<"admin">>), 401),
+        A3 = SignIn(maps:get(client, A2), <<"a-long-admin-password">>),
+        ok = lyn_test:assert_status(A3, 302),
+        A4 = lyn_test:get(maps:get(client, A3), <<"/_lyn/admin">>),
+        ok = lyn_test:assert_status(A4, 200),
+        ok = lyn_test:assert_see(A4, <<"Lyn Admin">>)
+    after
+        os:unsetenv("LYN_ADMIN_PASSWORD")
+    end.
+
+lsp_protocol_handlers_test() ->
+    {reply, InitResp, St1} = lyn_lsp:handle_message(#{<<"method">> => <<"initialize">>, <<"id">> => 1}, #{docs => #{}}),
+    ?assertEqual(1, maps:get(<<"id">>, InitResp)),
+    {notify, GoodDiag, St2} = lyn_lsp:handle_message(#{
+        <<"method">> => <<"textDocument/didOpen">>,
+        <<"params">> => #{<<"textDocument">> => #{<<"uri">> => <<"file:///t.lyne">>, <<"text">> => <<"ok_view() -> <p>Hi</p>.\n">>}}
+    }, St1),
+    ?assertEqual([], maps:get(<<"diagnostics">>, maps:get(<<"params">>, GoodDiag))),
+    {notify, BadDiag, _} = lyn_lsp:handle_message(#{
+        <<"method">> => <<"textDocument/didOpen">>,
+        <<"params">> => #{<<"textDocument">> => #{<<"uri">> => <<"file:///bad.lyne">>, <<"text">> => <<"broken() -> <div><p></div>.\n">>}}
+    }, St2),
+    ?assert(length(maps:get(<<"diagnostics">>, maps:get(<<"params">>, BadDiag))) >= 1),
+    {reply, CompResp, _} = lyn_lsp:handle_message(#{<<"method">> => <<"textDocument/completion">>, <<"id">> => 2}, St2),
+    ?assert(length(maps:get(<<"result">>, CompResp)) >= 10),
+    ?assertNotEqual(undefined, lyn_lsp:hover_doc(<<"state">>)).
+
+cli_new_check_and_build_test() ->
+    TmpDir = lyn_test:tmp_dir("cli"),
+    try
+        lyn_cli:main(["new", TmpDir]),
+        Res = lyn_project:check_all(TmpDir),
+        ?assertEqual([], maps:get(errors, Res)),
+        ?assertEqual(2, maps:get(total, Res)),
+        lyn_cli:main(["build", TmpDir]),
+        ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "server"]))),
+        ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "assets", "lyn.js"]))),
+        ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "manifest.json"])))
+    after
+        _ = file:del_dir_r(TmpDir)
+    end.
+
+board_and_site_demos_end_to_end_test() ->
+    application:ensure_all_started(lyn),
+    %% Board demo
+    BC = lyn_test:new(<<"examples/board">>),
+    BRes = lyn_test:get(BC, <<"/">>),
+    ok = lyn_test:assert_status(BRes, 200),
+    ok = lyn_test:assert_see(BRes, <<"Sprint board">>),
+    {ok, #{<<"result">> := DomRes}} = lyn_test:browser_eval(maps:get(body, BRes), <<"
+        const btns = document.querySelectorAll('.toolbar button');
+        btns[1].click();
+        await flush();
+        return document.querySelector('.card .title').textContent.trim();
+    ">>),
+    ?assertNotEqual(nomatch, binary:match(DomRes, <<"Invoice export">>)),
+    %% Site demo
+    SC = lyn_test:new(<<"examples/site">>),
+    ok = lyn_test:assert_status(lyn_test:get(SC, <<"/">>), 200),
+    ok = lyn_test:assert_status(lyn_test:get(SC, <<"/about">>), 200),
+    ok = lyn_test:assert_status(lyn_test:get(SC, <<"/products?sort=price">>), 200),
+    ok = lyn_test:assert_status(lyn_test:get(SC, <<"/products/green-tea">>), 200),
+    ok = lyn_test:assert_status(lyn_test:get(SC, <<"/products/tea">>), 302),
+    ok = lyn_test:assert_status(lyn_test:get(SC, <<"/missing">>), 404).
+
+%% Lyn's own files are found next to its code, from whatever folder an app starts
+package_files_from_another_folder_test() ->
+    {ok, Here} = file:get_cwd(),
+    Dir = lyn_test:tmp_dir("elsewhere"),
+    ok = filelib:ensure_path(Dir),
+    Root = os:getenv("LYN_PACKAGE_ROOT"),
+    true = os:unsetenv("LYN_PACKAGE_ROOT"),
+    ok = file:set_cwd(Dir),
+    try
+        [?assertMatch({F, {ok, _}}, {F, lyn_package:file(F)}) || F <- [["runtime", "dist", "lyn.js"], ["runtime", "dist", "erlang.json"], ["priv", "lyn_sqlite_port"]]],
+        %% Not from the folder itself: that is the app's, and one of these files is a program that gets started
+        ok = filelib:ensure_dir("priv/planted"),
+        ok = file:write_file("priv/planted", <<"x">>),
+        ?assertEqual(error, lyn_package:file(["priv", "planted"]))
+    after
+        ok = file:set_cwd(Here),
+        case Root of false -> ok; _ -> os:putenv("LYN_PACKAGE_ROOT", Root) end,
+        file:del_dir_r(Dir)
+    end.
+
+%% `bin/lyne` through a link, from another folder, with its options
+launcher_test_() ->
+    {timeout, 120, fun() ->
+        {ok, Here} = file:get_cwd(),
+        Dir = lyn_test:tmp_dir("launcher"),
+        ok = filelib:ensure_path(Dir),
+        Link = filename:join(Dir, "lyne"),
+        ok = file:make_symlink(filename:join(Here, "bin/lyne"), Link),
+        ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
+        Run = fun(Args) -> os:cmd("cd '" ++ Dir ++ "' && env -u LYN_SECRET -u LYN_PACKAGE_ROOT ./lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
+        Has = fun(Text, Out) -> ?assertMatch({_, [_ | _]}, {Out, string:find(Out, Text)}) end,
+        try
+            Has("Lyn Erlang v", Run("version")),
+            %% --prod arrives: production without a secret is refused
+            Prod = Run("serve --prod --port=4949"),
+            Has("Production needs LYN_SECRET", Prod),
+            Has("exit 1", Prod),
+            %% and a misspelled one starts nothing
+            Has("there is no option --prdo", Run("serve --prdo --port=4949")),
+            %% What the scaffolds write passes check, and they never write over a file
+            Has("Created", Run("new shop")),
+            In = fun(Args) -> os:cmd("cd '" ++ filename:join(Dir, "shop") ++ "' && env -u LYN_SECRET -u LYN_PACKAGE_ROOT ../lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
+            Has("exit 0", In("make:migration create_items")),
+            Has("Migrated", In("migrate")),
+            [Has("exit 0", In(C)) || C <- ["make:page reports", "make:component badge", "make:model item", "make:crud items"]],
+            Has(" 0 problems", In("check")),
+            {ok, Model} = file:read_file(filename:join(Dir, "shop/lib/item_model.erl")),
+            ?assertMatch({_, _}, binary:match(Model, <<"fillable => [<<\"name\">>]">>)),
+            [begin Out = In(C), Has("is there already", Out), Has("exit 1", Out) end || C <- ["make:page reports", "make:model item", "make:crud items"]],
+            Has("is there already", Run("new shop")),
+            Has("letters, digits and _", In("make:page ../../x"))
+        after
+            file:del_dir_r(Dir)
+        end
+    end}.

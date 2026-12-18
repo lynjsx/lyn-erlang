@@ -1,0 +1,19 @@
+-module(coop_raffles).
+-page("/raffles").
+
+raffles() ->
+    case coop_auth:page_member() of
+        undefined -> <<>>;
+        M ->
+            Data = coop_store:get_raffles_data(maps:get(<<"id">>, M)),
+            Badges = coop_auth:member_badges(maps:get(<<"id">>, M)),
+            <Shell
+                title="Cooperative Raffle Draws"
+                subtitle="Member appreciation campaigns, ticket issuance & live prize draws"
+                activePath="/raffles"
+                member={maps:get(<<"actor">>, Data)}
+                badges={Badges}
+            >
+                <RafflesPortal initial={Data} />
+            </Shell>
+    end.

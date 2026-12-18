@@ -1,0 +1,18 @@
+{application, lyn, [
+    {description, "Lyn Erlang (.lyne) — Server-first reactive JSX web framework for Erlang/OTP"},
+    {vsn, "0.1.0"},
+    {registered, [lyn_sup, lyn_sqlite_pool, lyn_live, lyn_cache, lyn_rate_limit, lyn_hmr, lyn_schedule, lyn_queue]},
+    {mod, {lyn_app, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        crypto,
+        ssl,
+        inets,
+        public_key
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, [{"Homepage", "https://lynjsx.com/erlang"}, {"GitHub", "https://github.com/lynjsx/lyn-erlang"}]}
+]}.

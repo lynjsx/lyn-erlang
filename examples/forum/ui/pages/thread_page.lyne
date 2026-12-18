@@ -1,0 +1,257 @@
+-module(forum_thread_page).
+
+-page("/t/:slug").
+thread_page(ReqParams) ->
+    Viewer = forum_store:current_user(),
+    Slug = forum_format:to_bin(maps:get(<<"slug">>, ReqParams, <<>>)),
+    Page0 = forum_format:to_int(maps:get(<<"page">>, ReqParams, 0), 0),
+    case forum_store:resolve_thread_id(Slug) of
+        undefined ->
+            forum_not_found:not_found_body();
+        Id ->
+            case forum_store:thread_view(Id, Viewer) of
+                undefined ->
+                    forum_not_found:not_found_body();
+                Thread ->
+                    forum_store:record_view(Id, forum_store:viewer_key()),
+                    LastRead = maps:get(<<"lastRead">>, Thread, 0),
+                    MaxNum = maps:get(<<"maxNumber">>, Thread, 1),
+                    Pages = maps:get(<<"pages">>, Thread, 1),
+                    FirstUnread = case Viewer =/= undefined andalso LastRead > 0 andalso LastRead < MaxNum of
+                        true -> LastRead + 1;
+                        false -> 0
+                    end,
+                    Page1 = case Page0 =< 0 of
+                        true ->
+                            case FirstUnread > 0 of
+                                true -> (FirstUnread + 14) div 15;
+                                false -> 1
+                            end;
+                        false -> Page0
+                    end,
+                    Page = min(max(1, Page1), Pages),
+                    Posts = forum_store:thread_posts(Thread, Page, Viewer),
+                    case Viewer =/= undefined andalso Posts =/= [] of
+                        true ->
+                            LastPost = lists:last(Posts),
+                            forum_store:mark_read(maps:get(<<"id">>, Viewer), Id, maps:get(<<"number">>, LastPost));
+                        false -> ok
+                    end,
+                    Staff = maps:get(<<"canModerate">>, Thread, false),
+                    SolvedPostId = maps:get(<<"solvedPostId">>, Thread, undefined),
+                    Solution = case SolvedPostId =/= undefined andalso Page =:= 1 of
+                        true -> forum_store:thread_solution_summary(SolvedPostId);
+                        false -> undefined
+                    end,
+                    Participants = forum_store:thread_participants(Id),
+                    Title = maps:get(<<"title">>, Thread),
+                    Related = [T || T <- forum_store:similar_threads(Title, forum_store:visible_category_ids(Viewer), 6), maps:get(<<"id">>, T) =/= Id],
+                    Categories = case Staff of
+                        true -> forum_store:postable_categories(Viewer);
+                        false -> []
+                    end,
+                    FirstPost = case Posts of [FP | _] -> FP; [] -> undefined end,
+                    Cat = maps:get(<<"category">>, Thread),
+                    CatName = maps:get(<<"name">>, Cat),
+                    IdBin = integer_to_binary(Id),
+                    lyn_page:title(forum_format:page_title(<<Title/binary, (forum_format:sep())/binary, CatName/binary>>)),
+                    CanonHref = case Page > 1 of
+                        true -> <<"/t/", IdBin/binary, "?page=", (integer_to_binary(Page))/binary>>;
+                        false -> <<"/t/", IdBin/binary>>
+                    end,
+                    lyn_page:link_tag(<<"canonical">>, CanonHref),
+                    case FirstPost =/= undefined andalso Page =:= 1 of
+                        true ->
+                            Desc = forum_markdown:excerpt(forum_markdown:strip_tags(maps:get(<<"html">>, FirstPost, <<>>)), 155),
+                            lyn_page:meta(<<"description">>, Desc),
+                            lyn_page:meta(<<"og:title">>, Title);
+                        false -> ok
+                    end,
+                    Author = maps:get(<<"author">>, Thread),
+                    ParentCat = maps:get(<<"parentCategory">>, Thread, undefined),
+                    PollId = maps:get(<<"pollId">>, Thread, undefined),
+                    ViewerId = case Viewer of undefined -> undefined; V -> maps:get(<<"id">>, V) end,
+                    IsAuthor = maps:get(<<"isAuthor">>, Thread, false),
+                    Replies = maps:get(<<"replies">>, Thread, 0),
+                    <div class="with-sidebar thread-page">
+                        <div class="content">
+                            <header class="thread-header">
+                                <nav class="crumbs" aria-label="Breadcrumb">
+                                    <a href="/">Agora</a> ›
+                                    {case ParentCat of
+                                        undefined -> undefined;
+                                        PC -> <><a href={<<"/c/", (maps:get(<<"slug">>, PC))/binary>>}>{maps:get(<<"name">>, PC)}</a> ›</>
+                                    end}
+                                    {forum_ui:category_chip(#{<<"category">> => Cat})}
+                                </nav>
+                                <h1 class="thread-h1">
+                                    {case maps:get(<<"pinned">>, Thread, false) of true -> <span title="Pinned">📌 </span>; false -> undefined end}
+                                    {case maps:get(<<"locked">>, Thread, false) of true -> <span title="Locked">🔒 </span>; false -> undefined end}
+                                    {Title}
+                                    {case SolvedPostId =/= undefined of true -> <span class="solved-badge">✓ Solved</span>; false -> undefined end}
+                                </h1>
+                                <div class="thread-header-meta">
+                                    {[forum_ui:tag_chip(#{<<"name">> => T}) || T <- maps:get(<<"tags">>, Thread, [])]}
+                                    <span class="muted">
+                                        Started by <a href={<<"/u/", (string:lowercase(maps:get(<<"username">>, Author)))/binary>>}>{maps:get(<<"name">>, Author)}</a>
+                                        {<<" ">>}{forum_ui:when_time(#{<<"ts">> => maps:get(<<"createdAt">>, Thread)})}{forum_format:sep()}{forum_format:plural(Replies, <<"reply">>, <<"replies">>)}{forum_format:sep()}{forum_format:short_num(maps:get(<<"views">>, Thread))} views
+                                    </span>
+                                </div>
+                                {case maps:get(<<"deleted">>, Thread, false) of
+                                    true -> <div class="notice notice-danger">This thread is deleted. Only staff can see it.</div>;
+                                    false -> undefined
+                                end}
+                                {forum_thread:thread_tools(#{
+                                    <<"threadId">> => Id,
+                                    <<"title">> => Title,
+                                    <<"tags">> => maps:get(<<"tags">>, Thread, []),
+                                    <<"subscription">> => maps:get(<<"subscription">>, Thread, <<"normal">>),
+                                    <<"signedIn">> => Viewer =/= undefined,
+                                    <<"staff">> => Staff,
+                                    <<"isAuthor">> => IsAuthor,
+                                    <<"pinned">> => maps:get(<<"pinned">>, Thread, false),
+                                    <<"locked">> => maps:get(<<"locked">>, Thread, false),
+                                    <<"categoryId">> => maps:get(<<"id">>, Cat),
+                                    <<"categories">> => Categories,
+                                    <<"canDelete">> => Staff orelse (IsAuthor andalso Replies =:= 0)
+                                })}
+                            </header>
+
+                            {case Pages > 1 of
+                                true -> forum_ui:pagination(#{<<"page">> => Page, <<"pages">> => Pages, <<"base">> => <<"/t/", IdBin/binary>>});
+                                false -> undefined
+                            end}
+
+                            <div class="posts">
+                                {[
+                                    <>
+                                        {forum_post:post_card(#{
+                                            <<"post">> => P,
+                                            <<"thread">> => Thread,
+                                            <<"viewer">> => Viewer,
+                                            <<"firstUnread">> => maps:get(<<"number">>, P) =:= FirstUnread
+                                        })}
+                                        {case maps:get(<<"isFirst">>, P, false) andalso PollId =/= undefined of
+                                            true ->
+                                                case forum_store:poll_view(PollId, ViewerId) of
+                                                    undefined -> undefined;
+                                                    PollData ->
+                                                        forum_thread:poll_widget(#{
+                                                            <<"initial">> => PollData,
+                                                            <<"signedIn">> => Viewer =/= undefined,
+                                                            <<"canClose">> => Staff orelse IsAuthor
+                                                        })
+                                                end;
+                                            false -> undefined
+                                        end}
+                                        {case maps:get(<<"isFirst">>, P, false) andalso Solution =/= undefined of
+                                            true ->
+                                                <a class="solution-summary" href={<<"/p/", (integer_to_binary(maps:get(<<"id">>, Solution)))/binary>>}>
+                                                    <span class="solution-summary-head">
+                                                        ✓ Solution by {forum_ui:avatar(#{<<"name">> => maps:get(<<"display_name">>, Solution), <<"hue">> => maps:get(<<"hue">>, Solution), <<"size">> => <<"xs">>})} {maps:get(<<"display_name">>, Solution)}{forum_format:sep()}post #{maps:get(<<"number">>, Solution)}
+                                                    </span>
+                                                    <span class="solution-summary-text">{forum_markdown:excerpt(maps:get(<<"body">>, Solution), 260)}</span>
+                                                    <span class="solution-summary-jump">Jump to the answer ↓</span>
+                                                </a>;
+                                            false -> undefined
+                                        end}
+                                    </>
+                                    || P <- Posts
+                                ]}
+                            </div>
+
+                            {case Pages > 1 of
+                                true -> forum_ui:pagination(#{<<"page">> => Page, <<"pages">> => Pages, <<"base">> => <<"/t/", IdBin/binary>>});
+                                false -> undefined
+                            end}
+
+                            {forum_thread:live_banner(#{
+                                <<"threadId">> => Id,
+                                <<"lastNumber">> => MaxNum,
+                                <<"lastPage">> => Pages,
+                                <<"currentPage">> => Page
+                            })}
+
+                            {forum_composer:composer(#{
+                                <<"threadId">> => Id,
+                                <<"signedIn">> => Viewer =/= undefined,
+                                <<"locked">> => maps:get(<<"locked">>, Thread, false),
+                                <<"staff">> => Staff,
+                                <<"suspended">> => Viewer =/= undefined andalso forum_store:is_suspended(Viewer),
+                                <<"trust">> => case Viewer of undefined -> 0; V2 -> maps:get(<<"trust_level">>, V2, 0) end,
+                                <<"title">> => Title
+                            })}
+                        </div>
+
+                        <aside class="sidebar">
+                            <section class="side-card">
+                                <h2>In this thread</h2>
+                                <div class="timeline">
+                                    <div><strong>{MaxNum}</strong> posts</div>
+                                    <div><strong>{length(Participants)}</strong> people</div>
+                                    <div><strong>{forum_format:short_num(maps:get(<<"views">>, Thread))}</strong> views</div>
+                                </div>
+                                <ul class="participant-list">
+                                    {[
+                                        <li>
+                                            {forum_ui:avatar(#{
+                                                <<"name">> => maps:get(<<"name">>, U),
+                                                <<"hue">> => maps:get(<<"hue">>, U),
+                                                <<"size">> => <<"xs">>,
+                                                <<"username">> => maps:get(<<"username">>, U)
+                                            })}
+                                            {<<" ">>}<a href={<<"/u/", (string:lowercase(maps:get(<<"username">>, U)))/binary>>}>{maps:get(<<"name">>, U)}</a>
+                                            {<<" ">>}<span class="muted">{maps:get(<<"n">>, U)}</span>
+                                        </li>
+                                        || U <- Participants
+                                    ]}
+                                </ul>
+                                <p class="muted small">Last post {forum_ui:when_time(#{<<"ts">> => maps:get(<<"lastPostAt">>, Thread)})}</p>
+                            </section>
+                            {case length(Related) > 0 of
+                                true ->
+                                    <section class="side-card">
+                                        <h2>Related</h2>
+                                        <ul class="related">
+                                            {[
+                                                <li>
+                                                    <a href={<<"/t/", (integer_to_binary(maps:get(<<"id">>, RT)))/binary>>}>{maps:get(<<"title">>, RT)}</a>
+                                                    {<<" ">>}<span class="muted">{case maps:get(<<"solved">>, RT, false) of true -> <<"✓", (forum_format:sep())/binary>>; false -> <<>> end}{maps:get(<<"replies">>, RT)}</span>
+                                                </li>
+                                                || RT <- lists:sublist(Related, 5)
+                                            ]}
+                                        </ul>
+                                    </section>;
+                                false -> undefined
+                            end}
+                            <section class="side-card shortcuts">
+                                <h2>Formatting</h2>
+                                <p class="small muted">
+                                    <code>**bold**</code>{<<" ">>}
+                                    <code>*italic*</code>{<<" ">>}
+                                    <code>`code`</code>{<<" ">>}
+                                    <code>```lang</code>{<<" ">>}
+                                    <code>{<<"> quote">>}</code>{<<" ">>}
+                                    <code>||spoiler||</code>{<<" ">>}
+                                    <code>@name</code>{<<" ">>}
+                                    <code>:tada:</code>
+                                </p>
+                            </section>
+                        </aside>
+                    </div>
+            end
+    end.
+
+-page("/p/:id").
+post_link(ReqParams) ->
+    Pid = forum_format:to_int(maps:get(<<"id">>, ReqParams, 0), 0),
+    case forum_store:post_location(Pid) of
+        undefined ->
+            forum_not_found:not_found_body();
+        Loc ->
+            TidBin = integer_to_binary(maps:get(<<"threadId">>, Loc)),
+            PageBin = integer_to_binary(maps:get(<<"page">>, Loc)),
+            NumBin = integer_to_binary(maps:get(<<"number">>, Loc)),
+            lyn_page:redirect(<<"/t/", TidBin/binary, "?page=", PageBin/binary, "#p", NumBin/binary>>),
+            <div />
+    end.

@@ -1,0 +1,146 @@
+-module(forum_auth).
+
+-component.
+login_form(Props) ->
+    Next = maps:get(<<"next">>, Props, <<"/">>),
+    TomasName = <<"Tom", 195, 161, "s">>,
+    Login = state(<<>>),
+    Password = state(<<>>),
+    Error = state(<<>>),
+    Busy = state(false),
+    <div class="auth-card">
+        <h1>Sign in to Agora</h1>
+        {case Error =/= <<>> of true -> <div class="flash flash-danger" role="alert">{Error}</div>; false -> undefined end}
+        <form class="stack" onSubmit={fun(E) ->
+            e_prevent(E),
+            Busy := true,
+            Error := <<>>,
+            R = forum_actions:sign_in(Login, Password, Next),
+            case maps:get(<<"ok">>, R, false) of
+                true -> location:assign(maps:get(<<"url">>, R, <<"/">>));
+                false ->
+                    Error := maps:get(<<"error">>, R, <<"Could not sign in.">>),
+                    Busy := false
+            end
+        end}>
+            <label class="field">Username or email
+                <input class="input" name="login" autocomplete="username" required value={Login} onInput={fun(E) -> Login := E.target.value end} />
+            </label>
+            <label class="field">Password
+                <input class="input" type="password" name="password" autocomplete="current-password" required value={Password} onInput={fun(E) -> Password := E.target.value end} />
+            </label>
+            <button class="btn btn-primary btn-block" type="submit" disabled={Busy}>{case Busy of true -> <<"Signing in…">>; false -> <<"Sign in">> end}</button>
+        </form>
+        <p class="muted center">New here? <a href="/signup">Create an account</a></p>
+        <div class="demo-accounts">
+            <div class="demo-title">Demo accounts (password <code>agora-demo</code>)</div>
+            <div class="demo-grid">
+                <button type="button" class="demo" disabled={Busy} onClick={fun() ->
+                    Busy := true,
+                    R = forum_actions:demo_sign_in(<<"ada">>, Next),
+                    case maps:get(<<"ok">>, R, false) of true -> location:assign(maps:get(<<"url">>, R, <<"/">>)); false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false end
+                end}><strong>Ada</strong><span>Admin</span></button>
+                <button type="button" class="demo" disabled={Busy} onClick={fun() ->
+                    Busy := true,
+                    R = forum_actions:demo_sign_in(<<"mira">>, Next),
+                    case maps:get(<<"ok">>, R, false) of true -> location:assign(maps:get(<<"url">>, R, <<"/">>)); false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false end
+                end}><strong>Mira</strong><span>Moderator</span></button>
+                <button type="button" class="demo" disabled={Busy} onClick={fun() ->
+                    Busy := true,
+                    R = forum_actions:demo_sign_in(<<"tomas">>, Next),
+                    case maps:get(<<"ok">>, R, false) of true -> location:assign(maps:get(<<"url">>, R, <<"/">>)); false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false end
+                end}><strong>{TomasName}</strong><span>Top helper</span></button>
+                <button type="button" class="demo" disabled={Busy} onClick={fun() ->
+                    Busy := true,
+                    R = forum_actions:demo_sign_in(<<"sam">>, Next),
+                    case maps:get(<<"ok">>, R, false) of true -> location:assign(maps:get(<<"url">>, R, <<"/">>)); false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false end
+                end}><strong>Sam</strong><span>Asks questions</span></button>
+                <button type="button" class="demo" disabled={Busy} onClick={fun() ->
+                    Busy := true,
+                    R = forum_actions:demo_sign_in(<<"felix">>, Next),
+                    case maps:get(<<"ok">>, R, false) of true -> location:assign(maps:get(<<"url">>, R, <<"/">>)); false -> Error := maps:get(<<"error">>, R, <<"Error">>), Busy := false end
+                end}><strong>Felix</strong><span>New member</span></button>
+            </div>
+        </div>
+    </div>.
+
+-component.
+signup_form() ->
+    Username = state(<<>>),
+    Name = state(<<>>),
+    Email = state(<<>>),
+    Password = state(<<>>),
+    Error = state(<<>>),
+    Busy = state(false),
+    PwLen = string:length(Password),
+    HasLower = string:uppercase(Password) =/= Password,
+    HasUpper = string:lowercase(Password) =/= Password,
+    HasDigit = lists:any(fun(D) -> binary:match(Password, D) =/= nomatch end, [<<"0">>, <<"1">>, <<"2">>, <<"3">>, <<"4">>, <<"5">>, <<"6">>, <<"7">>, <<"8">>, <<"9">>]),
+    HasSym = lists:any(fun(C) -> binary:match(Password, C) =/= nomatch end, [<<"!">>, <<"@">>, <<"#">>, <<"$">>, <<"%">>, <<"^">>, <<"&">>, <<"*">>, <<"(">>, <<")">>, <<"-">>, <<"_">>, <<"=">>, <<"+">>, <<".">>, <<",">>, <<"?">>, <<"/">>]),
+    Classes = (case HasLower of true -> 1; false -> 0 end)
+            + (case HasUpper of true -> 1; false -> 0 end)
+            + (case HasDigit of true -> 1; false -> 0 end)
+            + (case HasSym of true -> 1; false -> 0 end),
+    Score = case PwLen < 8 of
+        true -> 0;
+        false ->
+            min(4,
+                (case PwLen >= 12 of true -> 2; false -> 1 end) +
+                (case Classes >= 3 of true -> 2; false -> case Classes >= 2 of true -> 1; false -> 0 end end)
+            )
+    end,
+    ValidName = string:length(Username) >= 3 andalso string:length(Username) =< 20 andalso
+                (binary:match(Username, <<" ">>) =:= nomatch) andalso (binary:match(Username, <<"@">>) =:= nomatch),
+    ScoreLabel = case Password =:= <<>> of
+        true -> <<"At least 8 characters">>;
+        false ->
+            case Score of
+                0 -> <<"Too short">>;
+                1 -> <<"Weak">>;
+                2 -> <<"Okay">>;
+                3 -> <<"Good">>;
+                _ -> <<"Strong">>
+            end
+    end,
+    <div class="auth-card">
+        <h1>Join Agora</h1>
+        <p class="muted">Ask questions, help others, earn reputation and badges.</p>
+        {case Error =/= <<>> of true -> <div class="flash flash-danger" role="alert">{Error}</div>; false -> undefined end}
+        <form class="stack" onSubmit={fun(E) ->
+            e_prevent(E),
+            Busy := true,
+            Error := <<>>,
+            R = forum_actions:sign_up(Username, Name, Email, Password),
+            case maps:get(<<"ok">>, R, false) of
+                true -> location:assign(maps:get(<<"url">>, R, <<"/">>));
+                false ->
+                    Error := maps:get(<<"error">>, R, <<"Could not create account.">>),
+                    Busy := false
+            end
+        end}>
+            <label class="field">Username
+                <input class="input" autocomplete="username" required maxlength="20" value={Username} onInput={fun(E) -> Username := E.target.value end} />
+                <span class={case Username =/= <<>> andalso (not ValidName) of true -> <<"hint warn">>; false -> <<"hint">> end}>
+                    {case Username =/= <<>> andalso (not ValidName) of
+                        true -> <<"3 to 20 letters, digits or _">>;
+                        false -> <<"People will mention you as @", (case Username of <<>> -> <<"username">>; _ -> Username end)/binary>>
+                    end}
+                </span>
+            </label>
+            <label class="field">Display name
+                <input class="input" autocomplete="name" maxlength="40" value={Name} onInput={fun(E) -> Name := E.target.value end} />
+            </label>
+            <label class="field">Email
+                <input class="input" type="email" autocomplete="email" required value={Email} onInput={fun(E) -> Email := E.target.value end} />
+            </label>
+            <label class="field">Password
+                <input class="input" type="password" autocomplete="new-password" required minlength="8" value={Password} onInput={fun(E) -> Password := E.target.value end} />
+                <span class="strength" aria-hidden="true"><span class={<<"strength-bar s", (integer_to_binary(Score))/binary>>}></span></span>
+                <span class="hint">{ScoreLabel}</span>
+            </label>
+            <button class="btn btn-primary btn-block" type="submit" disabled={Busy orelse (not ValidName) orelse Score =:= 0}>
+                {case Busy of true -> <<"Creating account…">>; false -> <<"Create account">> end}
+            </button>
+        </form>
+        <p class="muted center">Already a member? <a href="/login">Sign in</a></p>
+    </div>.

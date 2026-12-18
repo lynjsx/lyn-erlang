@@ -1,0 +1,227 @@
+-module(forum_moderation).
+
+-component.
+flag_queue(Props) ->
+    Initial = maps:get(<<"initial">>, Props, []),
+    Sep = forum_format:sep(),
+    Queue = state(Initial),
+    Notes = state(#{}),
+    Busy = state(0),
+    Msg = state(<<>>),
+    <div class="report-queue">
+        {case Msg =/= <<>> of true -> <div class="flash flash-success" role="status">{Msg}</div>; false -> undefined end}
+        {case length(Queue) =:= 0 of
+            true -> <div class="empty"><div class="empty-title">🎉 The queue is empty.</div><p>Nothing flagged right now.</p></div>;
+            false -> undefined
+        end}
+        {[
+            <article key={maps:get(<<"postId">>, R)} class={case maps:get(<<"hidden">>, R, false) of true -> <<"report is-hidden">>; false -> <<"report">> end}>
+                <header class="report-head">
+                    <span class="report-count" title="Flags">{maps:get(<<"count">>, R)} ⚑</span>
+                    <a class="report-title" href={<<"/p/", (integer_to_binary(maps:get(<<"postId">>, R)))/binary>>}>
+                        {maps:get(<<"title">>, R)}{case maps:get(<<"number">>, R, 1) > 1 of true -> <<Sep/binary, "#", (integer_to_binary(maps:get(<<"number">>, R)))/binary>>; false -> <<>> end}
+                    </a>
+                    {case maps:get(<<"hidden">>, R, false) of true -> <span class="chip warn">hidden</span>; false -> undefined end}
+                    <span class="muted">first flagged {maps:get(<<"firstAgo">>, R, <<>>)}</span>
+                </header>
+                <div class="report-body">
+                    <blockquote class="report-excerpt">{maps:get(<<"excerpt">>, R)}</blockquote>
+                    <div class="report-facts">
+                        <div>
+                            <span class="avatar avatar-xs" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, maps:get(<<"author">>, R), 200)))/binary>>}>{maps:get(<<"initials">>, maps:get(<<"author">>, R), <<"?">>)}</span>
+                            <a href={<<"/u/", (string:lowercase(maps:get(<<"username">>, maps:get(<<"author">>, R), <<>>)))/binary>>}> {maps:get(<<"name">>, maps:get(<<"author">>, R), <<>>)}</a>
+                            {Sep}TL{maps:get(<<"trust">>, maps:get(<<"author">>, R), 0)}{Sep}{maps:get(<<"strikes">>, maps:get(<<"author">>, R), 0)} past actioned flags{case maps:get(<<"suspended">>, maps:get(<<"author">>, R), false) of true -> <<Sep/binary, "suspended">>; false -> <<>> end}
+                        </div>
+                        <div><strong>Reasons:</strong> {maps:get(<<"reasonsText">>, R, <<>>)}</div>
+                        <div><strong>Flagged by:</strong> {maps:get(<<"reporters">>, R, <<>>)}</div>
+                        {case maps:get(<<"details">>, R, <<>>) of <<>> -> undefined; Det -> <div><strong>Notes:</strong> {Det}</div> end}
+                    </div>
+                </div>
+                <div class="report-actions">
+                    <input class="input input-sm" placeholder="Note for the log / the author"
+                        value={maps:get(integer_to_binary(maps:get(<<"postId">>, R)), Notes, <<>>)}
+                        onInput={fun(E) -> Notes := maps:put(integer_to_binary(maps:get(<<"postId">>, R)), E.target.value, Notes) end} />
+                    <button type="button" class="btn btn-sm" disabled={Busy =:= maps:get(<<"postId">>, R)} onClick={fun() ->
+                        Pid = maps:get(<<"postId">>, R),
+                        Busy := Pid,
+                        Res = forum_actions:resolve_report(Pid, <<"dismiss">>, maps:get(integer_to_binary(Pid), Notes, <<>>)),
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                Queue := maps:get(<<"queue">>, Res, []),
+                                Msg := <<"Flags dismissed; the post is visible again.">>;
+                            false -> ok
+                        end,
+                        Busy := 0
+                    end}>Dismiss: post is fine</button>
+                    <button type="button" class="btn btn-sm" disabled={Busy =:= maps:get(<<"postId">>, R)} onClick={fun() ->
+                        Pid = maps:get(<<"postId">>, R),
+                        Busy := Pid,
+                        Res = forum_actions:resolve_report(Pid, <<"hide">>, maps:get(integer_to_binary(Pid), Notes, <<>>)),
+                        case maps:get(<<"ok">>, Res, false) of
+                            true ->
+                                Queue := maps:get(<<"queue">>, Res, []),
+                                Msg := <<"Post kept hidden and the author notified.">>;
+                            false -> ok
+                        end,
+                        Busy := 0
+                    end}>Keep hidden</button>
+                    <button type="button" class="btn btn-sm btn-danger" disabled={Busy =:= maps:get(<<"postId">>, R)} onClick={fun() ->
+                        case window.confirm(<<"Delete this post?">>) of
+                            true ->
+                                Pid = maps:get(<<"postId">>, R),
+                                Busy := Pid,
+                                Res = forum_actions:resolve_report(Pid, <<"delete">>, maps:get(integer_to_binary(Pid), Notes, <<>>)),
+                                case maps:get(<<"ok">>, Res, false) of
+                                    true ->
+                                        Queue := maps:get(<<"queue">>, Res, []),
+                                        Msg := <<"Post deleted.">>;
+                                    false -> ok
+                                end,
+                                Busy := 0;
+                            false -> ok
+                        end
+                    end}>Delete post</button>
+                    <a class="btn btn-sm btn-ghost" href={<<"/mod?tab=users&q=", (maps:get(<<"username">>, maps:get(<<"author">>, R), <<>>))/binary>>}>Member…</a>
+                </div>
+            </article>
+            || R <- Queue
+        ]}
+    </div>.
+
+-component.
+member_admin(Props) ->
+    Initial = maps:get(<<"initial">>, Props, []),
+    InitialQuery = maps:get(<<"initialQuery">>, Props, <<>>),
+    IsAdmin = maps:get(<<"isAdmin">>, Props, false),
+    ViewerId = maps:get(<<"viewerId">>, Props, 0),
+    Sep = forum_format:sep(),
+    Members = state(Initial),
+    Q = state(InitialQuery),
+    Sort = state(<<"recent">>),
+    Open = state(0),
+    Days = state(3),
+    Reason = state(<<>>),
+    Error = state(<<>>),
+    <div class="member-admin">
+        <div class="nc-bar">
+            <input class="input" type="search" placeholder="Search name, username or email" value={Q} onInput={fun(E) ->
+                Val = E.target.value,
+                Q := Val,
+                R = forum_actions:find_members(Val, Sort),
+                case maps:get(<<"ok">>, R, false) of
+                    true -> Members := maps:get(<<"members">>, R, Members);
+                    false -> ok
+                end
+            end} />
+            <select class="input input-sm" value={Sort} onChange={fun(E) ->
+                NextSort = E.target.value,
+                Sort := NextSort,
+                R = forum_actions:find_members(Q, NextSort),
+                case maps:get(<<"ok">>, R, false) of
+                    true -> Members := maps:get(<<"members">>, R, Members);
+                    false -> ok
+                end
+            end}>
+                <option value="recent">Newest</option>
+                <option value="reputation">Reputation</option>
+                <option value="posts">Posts</option>
+                <option value="flags">Most flagged</option>
+            </select>
+        </div>
+        {case Error =/= <<>> of true -> <div class="flash flash-danger">{Error}</div>; false -> undefined end}
+        <table class="table">
+            <thead>
+                <tr><th>Member</th><th>Role</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Flags</th><th>Joined</th><th>Status</th><th></th></tr>
+            </thead>
+            <tbody>
+                {[
+                    <tr key={maps:get(<<"id">>, M)} class={case maps:get(<<"isSuspended">>, M, false) of true -> <<"row-warn">>; false -> <<>> end}>
+                        <td>
+                            <a class="user-link" href={<<"/u/", (string:lowercase(maps:get(<<"username">>, M)))/binary>>}>
+                                <span class="avatar avatar-xs" style={<<"--h: ", (integer_to_binary(maps:get(<<"hue">>, M, 200)))/binary>>}>{maps:get(<<"initials">>, M, <<"?">>)}</span> {maps:get(<<"name">>, M)}
+                            </a>
+                            <div class="muted small">@{maps:get(<<"username">>, M)}{Sep}{maps:get(<<"email">>, M)}</div>
+                        </td>
+                        <td>
+                            {case IsAdmin andalso maps:get(<<"id">>, M) =/= ViewerId of
+                                true ->
+                                    <select class="input input-sm" value={maps:get(<<"role">>, M)} onChange={fun(E) ->
+                                        R = forum_actions:change_role(maps:get(<<"id">>, M), E.target.value),
+                                        case maps:get(<<"ok">>, R, false) of
+                                            true ->
+                                                Members := maps:get(<<"members">>, R, Members),
+                                                Error := <<>>;
+                                            false ->
+                                                Error := maps:get(<<"error">>, R, <<"Could not change role.">>)
+                                        end
+                                    end}>
+                                        <option value="member">member</option>
+                                        <option value="moderator">moderator</option>
+                                        <option value="admin">admin</option>
+                                    </select>;
+                                false -> maps:get(<<"role">>, M)
+                            end}
+                        </td>
+                        <td class="num">{maps:get(<<"reputation">>, M)}</td>
+                        <td class="num">{maps:get(<<"postCount">>, M)}</td>
+                        <td class={case maps:get(<<"flags">>, M, 0) > 0 of true -> <<"num neg">>; false -> <<"num">> end}>{maps:get(<<"flags">>, M, 0)}</td>
+                        <td>{maps:get(<<"joinedAgo">>, M, <<>>)}</td>
+                        <td>{case maps:get(<<"isSuspended">>, M, false) of true -> <<"suspended: ", (maps:get(<<"suspendReason">>, M, <<>>))/binary>>; false -> <<"active">> end}</td>
+                        <td>
+                            {case maps:get(<<"id">>, M) =:= ViewerId of
+                                true -> undefined;
+                                false ->
+                                    case maps:get(<<"isSuspended">>, M, false) of
+                                        true ->
+                                            <button type="button" class="btn btn-sm" onClick={fun() ->
+                                                R = forum_actions:suspend_member(maps:get(<<"id">>, M), 0, <<>>),
+                                                case maps:get(<<"ok">>, R, false) of
+                                                    true -> Members := maps:get(<<"members">>, R, Members), Error := <<>>;
+                                                    false -> Error := maps:get(<<"error">>, R, <<"Error">>)
+                                                end
+                                            end}>Lift suspension</button>;
+                                        false ->
+                                            <button type="button" class="btn btn-sm btn-danger" onClick={fun() ->
+                                                Mid = maps:get(<<"id">>, M),
+                                                Open := case Open =:= Mid of true -> 0; false -> Mid end
+                                            end}>Suspend…</button>
+                                    end
+                            end}
+                        </td>
+                    </tr>
+                    || M <- Members
+                ]}
+            </tbody>
+        </table>
+        {case Open > 0 of
+            true ->
+                <form class="panel suspend-panel" onSubmit={fun(E) ->
+                    e_prevent(E),
+                    R = forum_actions:suspend_member(Open, Days, Reason),
+                    case maps:get(<<"ok">>, R, false) of
+                        true ->
+                            Members := maps:get(<<"members">>, R, Members),
+                            Open := 0,
+                            Reason := <<>>,
+                            Error := <<>>;
+                        false ->
+                            Error := maps:get(<<"error">>, R, <<"Could not suspend member.">>)
+                    end
+                end}>
+                    <strong>Suspend member #{Open}</strong>
+                    <label>For
+                        <select class="input input-sm" value={integer_to_binary(Days)} onChange={fun(E) -> Days := binary_to_integer(E.target.value) end}>
+                            <option value="1">1 day</option>
+                            <option value="3">3 days</option>
+                            <option value="7">1 week</option>
+                            <option value="30">30 days</option>
+                            <option value="365">1 year</option>
+                        </select>
+                    </label>
+                    <input class="input" placeholder="Reason (the member sees this)" value={Reason} onInput={fun(E) -> Reason := E.target.value end} />
+                    <button type="button" class="btn btn-ghost btn-sm" onClick={fun() -> Open := 0 end}>Cancel</button>
+                    <button type="submit" class="btn btn-danger btn-sm" disabled={string:trim(Reason) =:= <<>>}>Suspend</button>
+                </form>;
+            false -> undefined
+        end}
+    </div>.

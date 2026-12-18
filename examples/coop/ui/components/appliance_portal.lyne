@@ -1,0 +1,368 @@
+-module(coop_appliance_portal).
+
+%% The appliance configurator for the first active appliance loan product,
+%% with the member's appliance loans and delivery release status below.
+
+-rpc.
+get_appliance_quote(ConfigId, Principal, TermMonths, DownPayment) ->
+    case coop_auth:require_active_member() of
+        undefined -> null;
+        _ ->
+            case coop_store:preview_loan_quote(ConfigId, Principal, TermMonths, DownPayment) of
+                undefined -> null;
+                Q -> Q
+            end
+    end.
+
+-rpc.
+submit_appliance_loan(ConfigId, ApplianceProductId, Principal, TermMonths, DownPayment, CoMakerIds) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            Res = coop_store:apply_for_loan(maps:get(<<"id">>, M), #{
+                <<"configId">> => ConfigId,
+                <<"applianceProductId">> => ApplianceProductId,
+                <<"principal">> => Principal,
+                <<"termMonths">> => TermMonths,
+                <<"downPayment">> => DownPayment,
+                <<"coMakerIds">> => CoMakerIds
+            }),
+            case maps:get(<<"ok">>, Res, false) of
+                true -> Res#{<<"data">> => coop_store:get_loan_page_data(maps:get(<<"id">>, M))};
+                false -> Res
+            end
+    end.
+
+-rpc.
+submit_appliance_delivery(LoanId) ->
+    case coop_auth:require_active_member() of
+        undefined -> #{<<"ok">> => false, <<"error">> => <<"Sign in required.">>};
+        M ->
+            Res = coop_store:mark_appliance_delivered(maps:get(<<"id">>, M), LoanId),
+            case maps:get(<<"ok">>, Res, false) of
+                true -> Res#{<<"data">> => coop_store:get_loan_page_data(maps:get(<<"id">>, M))};
+                false -> Res
+            end
+    end.
+
+-component.
+appliance_portal(Initial, AppCfg, InitialQuote) ->
+    InitApps = maps:get(<<"appliances">>, Initial, []),
+    FirstProdId = case InitApps of
+        [A0 | _] -> maps:get(<<"id">>, A0, 0);
+        [] -> 0
+    end,
+    InitMember = maps:get(<<"member">>, Initial, #{}),
+    Data = state(Initial),
+    SelectedProdId = state(FirstProdId),
+    DownPayment = state(<<"2500">>),
+    TermMonths = state(<<"12">>),
+    SelectedCoMakers = state([]),
+    Busy = state(false),
+    Feedback = state(<<>>),
+    FeedbackTone = state(<<"info">>),
+    Quote = state(InitialQuote),
+
+    CanStaff = (maps:get(<<"isEmployee">>, InitMember, false) =:= true) orelse
+               (maps:get(<<"isDirector">>, InitMember, false) =:= true),
+    Dot = <<194, 183>>,
+    AppCfgId = maps:get(<<"id">>, AppCfg, 3),
+
+    ToNum = case Data of _ -> fun(V) ->
+        case is_number(V) of
+            true -> V;
+            false ->
+                case is_binary(V) of
+                    true ->
+                        case string:to_float(V) of
+                            {error, _} ->
+                                case string:to_integer(V) of
+                                    {error, _} -> 0.0;
+                                    {Iv, _} -> Iv + 0.0
+                                end;
+                            {Fv, _} -> Fv
+                        end;
+                    false -> 0.0
+                end
+        end
+    end end,
+
+    Fmt = case Data of _ -> fun(N0) ->
+        N = case is_number(N0) of true -> N0; false -> 0 end,
+        Neg = case N < 0 of true -> <<"-">>; false -> <<>> end,
+        Raw = float_to_binary(abs(N) + 0.0, [{decimals, 3}]),
+        Parts = binary:split(Raw, <<".">>),
+        IntStr = hd(Parts),
+        Frac0 = case length(Parts) >= 2 of true -> lists:nth(2, Parts); false -> <<>> end,
+        Frac = case Frac0 of
+            <<"000">> -> <<>>;
+            _ ->
+                case string:slice(Frac0, 1, 2) of
+                    <<"00">> -> string:slice(Frac0, 0, 1);
+                    _ ->
+                        case string:slice(Frac0, 2, 1) of
+                            <<"0">> -> string:slice(Frac0, 0, 2);
+                            _ -> Frac0
+                        end
+                end
+        end,
+        Len = string:length(IntStr),
+        RevChars = lists:reverse([string:slice(IntStr, I, 1) || I <- lists:seq(0, Len - 1)]),
+        Grouped = lists:foldl(
+            fun(Pair, Acc) ->
+                Idx = element(1, Pair),
+                Ch = element(2, Pair),
+                case Idx > 1 andalso ((Idx - 1) rem 3 =:= 0) of
+                    true -> <<Ch/binary, ",", Acc/binary>>;
+                    false -> <<Ch/binary, Acc/binary>>
+                end
+            end,
+            <<>>,
+            lists:enumerate(1, RevChars)
+        ),
+        case Frac of
+            <<>> -> <<Neg/binary, Grouped/binary>>;
+            _ -> <<Neg/binary, Grouped/binary, ".", Frac/binary>>
+        end
+    end end,
+
+    Appliances = maps:get(<<"appliances">>, Data, []),
+    MatchedApps = lists:filter(fun(A) -> maps:get(<<"id">>, A) =:= SelectedProdId end, Appliances),
+    SelectedProd = case MatchedApps of
+        [SP | _] -> SP;
+        [] ->
+            case Appliances of
+                [FA | _] -> FA;
+                [] -> undefined
+            end
+    end,
+    CashPrice = case SelectedProd of
+        undefined -> 0;
+        _ -> maps:get(<<"memberPrice">>, SelectedProd, 0)
+    end,
+    FinancedPrincipal = max(1000, CashPrice - ToNum(DownPayment)),
+    MyApplianceLoans = lists:filter(fun(L) -> maps:get(<<"isAppliance">>, L, false) =:= true end, maps:get(<<"myLoans">>, Data, [])),
+    Peers = maps:get(<<"peers">>, Data, []),
+
+    <div style="display:flex; flex-direction:column; gap:20px;">
+        {case Feedback =/= <<>> of
+            true -> <div class={<<"alert alert-", FeedbackTone/binary>>}>{Feedback}</div>;
+            false -> undefined
+        end}
+
+        <div class="grid grid-2">
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">Appliance Loan Configurator</h2>
+                        <div class="card-sub">{maps:get(<<"name">>, AppCfg, <<>>)} {Dot} {maps:get(<<"interestRateAnnual">>, AppCfg, 0)}% {maps:get(<<"interestMethod">>, AppCfg, <<>>)} p.a.</div>
+                    </div>
+                    <a class="btn btn-sm" href="/store">Browse Store</a>
+                </div>
+
+                <form class="form-grid" onSubmit={fun(E) ->
+                    e_prevent(E),
+                    case SelectedProd =/= undefined andalso SelectedProd =/= null of
+                        true ->
+                            Busy := true,
+                            Res = coop_appliance_portal:submit_appliance_loan(AppCfgId, maps:get(<<"id">>, SelectedProd), FinancedPrincipal, TermMonths, DownPayment, SelectedCoMakers),
+                            Busy := false,
+                            case maps:get(<<"ok">>, Res, false) of
+                                false ->
+                                    FeedbackTone := <<"danger">>,
+                                    Feedback := maps:get(<<"error">>, Res, <<"Appliance loan submission failed.">>);
+                                true ->
+                                    LoanNo = maps:get(<<"loanNumber">>, Res, <<>>),
+                                    SelectedCoMakers := [],
+                                    FeedbackTone := <<"success">>,
+                                    Feedback := (<<"Appliance Loan ", LoanNo/binary, " submitted!">>),
+                                    Data := maps:get(<<"data">>, Res)
+                            end;
+                        false -> ok
+                    end
+                end}>
+                    <div class="field full">
+                        <label for="app-prod">Select Appliance / Gadget</label>
+                        <select id="app-prod" value={integer_to_binary(SelectedProdId)} onChange={fun(E) ->
+                            NewId = binary_to_integer(e_value(E)),
+                            SelectedProdId := NewId,
+                            Found = lists:filter(fun(A) -> maps:get(<<"id">>, A) =:= NewId end, Appliances),
+                            NewPrice = case Found of [FP | _] -> maps:get(<<"memberPrice">>, FP, 0); [] -> 0 end,
+                            NewFin = max(1000, NewPrice - ToNum(DownPayment)),
+                            Quote := coop_appliance_portal:get_appliance_quote(AppCfgId, NewFin, TermMonths, DownPayment)
+                        end}>
+                            {[
+                                <option key={maps:get(<<"id">>, A)} value={integer_to_binary(maps:get(<<"id">>, A))}>
+                                    {maps:get(<<"name">>, A)} — Member ₱{Fmt(maps:get(<<"memberPrice">>, A, 0))} ({maps:get(<<"stock">>, A, 0)} left)
+                                </option>
+                                || A <- Appliances
+                            ]}
+                        </select>
+                    </div>
+
+                    {case SelectedProd =/= undefined andalso SelectedProd =/= null of
+                        true ->
+                            <div class="field full">
+                                <div class="alert alert-info">
+                                    <strong>{maps:get(<<"sku">>, SelectedProd)}</strong> {Dot} Warranty: {maps:get(<<"warrantyMonths">>, SelectedProd, 0)} months {Dot} Member Price: <strong>₱{Fmt(maps:get(<<"memberPrice">>, SelectedProd, 0))}</strong> (Retail ₱{Fmt(maps:get(<<"retailPrice">>, SelectedProd, 0))})
+                                </div>
+                            </div>;
+                        false -> undefined
+                    end}
+
+                    <div class="field">
+                        <label for="app-dp">Down Payment (₱)</label>
+                        <input id="app-dp" type="number" min="0" step="500" value={DownPayment} onInput={fun(E) ->
+                            NewDp = e_value(E),
+                            DownPayment := NewDp,
+                            NewFin = max(1000, CashPrice - ToNum(NewDp)),
+                            Quote := coop_appliance_portal:get_appliance_quote(AppCfgId, NewFin, TermMonths, NewDp)
+                        end} />
+                    </div>
+
+                    <div class="field">
+                        <label for="app-term">Installment Term (Months)</label>
+                        <input id="app-term" type="number" min={maps:get(<<"minTermMonths">>, AppCfg, 6)} max={maps:get(<<"maxTermMonths">>, AppCfg, 24)} value={TermMonths} onInput={fun(E) ->
+                            NewTerm = e_value(E),
+                            TermMonths := NewTerm,
+                            Quote := coop_appliance_portal:get_appliance_quote(AppCfgId, FinancedPrincipal, NewTerm, DownPayment)
+                        end} />
+                    </div>
+
+                    <div class="field full">
+                        <label>Co-Maker Selection (Need {maps:get(<<"requiredCoMakers">>, AppCfg, 1)})</label>
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:4px;">
+                            {[
+                                <button
+                                    key={maps:get(<<"id">>, Peer)}
+                                    type="button"
+                                    class={case lists:member(maps:get(<<"id">>, Peer), SelectedCoMakers) of true -> <<"btn btn-primary btn-sm">>; false -> <<"btn btn-sm">> end}
+                                    onClick={fun() ->
+                                        Pid = maps:get(<<"id">>, Peer),
+                                        case lists:member(Pid, SelectedCoMakers) of
+                                            true -> SelectedCoMakers := lists:filter(fun(X) -> X =/= Pid end, SelectedCoMakers);
+                                            false -> SelectedCoMakers := SelectedCoMakers ++ [Pid]
+                                        end
+                                    end}
+                                >
+                                    {case lists:member(maps:get(<<"id">>, Peer), SelectedCoMakers) of true -> <<"✓ "/utf8>>; false -> <<"+ ">> end}{maps:get(<<"name">>, Peer)}
+                                </button>
+                                || Peer <- Peers
+                            ]}
+                        </div>
+                    </div>
+
+                    <div class="field full">
+                        <button class="btn btn-primary" type="submit" disabled={Busy orelse SelectedProd =:= undefined orelse SelectedProd =:= null}>Apply for Appliance Loan (₱{Fmt(FinancedPrincipal)})</button>
+                    </div>
+                </form>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Financing Breakdown</h2>
+                </div>
+                {case Quote =:= undefined orelse Quote =:= null of
+                    true ->
+                        <div class="empty-state">Calculating installment plan...</div>;
+                    false ->
+                        <div style="display:flex; flex-direction:column; gap:12px;">
+                            <div class="grid grid-2">
+                                <div class="stat-card">
+                                    <span class="stat-label">Financed Amount</span>
+                                    <span class="stat-value">₱{Fmt(maps:get(<<"principal">>, maps:get(<<"quote">>, Quote, #{}), 0))}</span>
+                                </div>
+                                <div class="stat-card">
+                                    <span class="stat-label">Monthly Amortization</span>
+                                    <span class="stat-value">₱{Fmt(maps:get(<<"monthlyPayment">>, maps:get(<<"quote">>, Quote, #{}), 0))}</span>
+                                </div>
+                            </div>
+                            <table>
+                                <tbody>
+                                    <tr><td>Member Cash Price</td><td class="num">₱{Fmt(CashPrice)}</td></tr>
+                                    <tr><td>Less: Down Payment</td><td class="num">-₱{Fmt(ToNum(DownPayment))}</td></tr>
+                                    <tr><td>Processing Fee</td><td class="num">₱{Fmt(maps:get(<<"processingFee">>, maps:get(<<"quote">>, Quote, #{}), 0))}</td></tr>
+                                    <tr><td>Total Interest ({maps:get(<<"termMonths">>, maps:get(<<"quote">>, Quote, #{}), 0)} mos)</td><td class="num">₱{Fmt(maps:get(<<"totalInterest">>, maps:get(<<"quote">>, Quote, #{}), 0))}</td></tr>
+                                    <tr><td><strong>Total Financed Payable</strong></td><td class="num"><strong>₱{Fmt(maps:get(<<"totalPayable">>, maps:get(<<"quote">>, Quote, #{}), 0))}</strong></td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                end}
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <h2 class="card-title">My Appliance Loan Applications & Delivery Status</h2>
+            </div>
+            {case length(MyApplianceLoans) =:= 0 of
+                true ->
+                    <div class="empty-state">No appliance loans yet.</div>;
+                false ->
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Loan #</th>
+                                    <th>Appliance</th>
+                                    <th class="num">Financed</th>
+                                    <th class="num">Monthly</th>
+                                    <th>Loan Status</th>
+                                    <th>Delivery</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={maps:get(<<"id">>, L)}>
+                                        <td class="mono">{maps:get(<<"loanNumber">>, L)}</td>
+                                        <td>
+                                            {case maps:get(<<"applianceName">>, L, null) of
+                                                null -> maps:get(<<"purpose">>, L, <<>>);
+                                                undefined -> maps:get(<<"purpose">>, L, <<>>);
+                                                <<>> -> maps:get(<<"purpose">>, L, <<>>);
+                                                AName -> AName
+                                            end}
+                                        </td>
+                                        <td class="num">₱{Fmt(maps:get(<<"principal">>, L, 0))}</td>
+                                        <td class="num">₱{Fmt(maps:get(<<"monthlyPayment">>, L, 0))}</td>
+                                        <td><span class="badge">{maps:get(<<"status">>, L)}</span></td>
+                                        <td>
+                                            <span class="badge badge-info">
+                                                {case maps:get(<<"deliveryStatus">>, L, null) of
+                                                    null -> <<"pending">>;
+                                                    undefined -> <<"pending">>;
+                                                    <<>> -> <<"pending">>;
+                                                    DS -> DS
+                                                end}
+                                            </span>
+                                        </td>
+                                        <td>
+                                            {case CanStaff andalso maps:get(<<"deliveryStatus">>, L, <<>>) =:= <<"approved_for_release">> of
+                                                true ->
+                                                    <button type="button" class="btn btn-primary btn-sm" disabled={Busy} onClick={fun() ->
+                                                        Busy := true,
+                                                        Res = coop_appliance_portal:submit_appliance_delivery(maps:get(<<"id">>, L)),
+                                                        Busy := false,
+                                                        case maps:get(<<"ok">>, Res, false) of
+                                                            false ->
+                                                                FeedbackTone := <<"danger">>,
+                                                                Feedback := maps:get(<<"error">>, Res, <<"Update failed.">>);
+                                                            true ->
+                                                                FeedbackTone := <<"success">>,
+                                                                Feedback := <<"Appliance marked as delivered & released!">>,
+                                                                Data := maps:get(<<"data">>, Res)
+                                                        end
+                                                    end}>Mark Delivered</button>;
+                                                false -> undefined
+                                            end}
+                                        </td>
+                                    </tr>
+                                    || L <- MyApplianceLoans
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+            end}
+        </div>
+    </div>.
