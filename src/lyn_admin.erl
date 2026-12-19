@@ -291,7 +291,7 @@ render_login(Err) ->
     ErrHtml = case Err of <<>> -> <<>>; _ -> <<"<p style=\"color:#f87171\">", (lyn_html:escape(Err))/binary, "</p>">> end,
     EmailHtml = case lyn_config:env(<<"LYN_ADMIN_EMAIL">>) of
         undefined -> <<>>;
-        _ -> <<"<label>Email<input name=\"email\" type=\"email\" required autocomplete=\"username\"></label>">>
+        _ -> <<"<label>Email or name<input name=\"email\" required autocapitalize=\"none\" autocomplete=\"username\"></label>">>
     end,
     <<"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Admin Sign In — Lyn Erlang</title>"/utf8,
       "<style>body{background:#080812;color:#f1f5f9;font-family:Inter,system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}"
