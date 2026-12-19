@@ -38,6 +38,8 @@ jobs:
           npm ci
           npm run build
           git diff --exit-code runtime/dist
+      - name: live() in several tabs
+        run: node test/live_tabs.mjs
       - name: Test
         run: rebar3 eunit
       - name: Check the demos
