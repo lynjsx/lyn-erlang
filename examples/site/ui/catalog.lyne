@@ -10,3 +10,9 @@ catalog() ->
 
 money(Cents) ->
     <<"$", (lyn_ui:number_format(Cents / 100, 2))/binary>>.
+
+%% --- The console (`/_lyn/admin`) ---
+
+-admin(#{title => <<"Products">>, group => <<"Catalog">>, description => <<"Everything that the shop sells">>}).
+admin_products() ->
+    [P#{<<"price">> => money(maps:get(<<"price">>, P))} || P <- maps:values(catalog())].
