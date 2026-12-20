@@ -39,17 +39,24 @@ compile_source(Source, Opts) when is_binary(Source) ->
 
     %% 1. Extract JSX trees into `'__lyn_jsx_N__'` placeholders preserving line numbers
     {Template, JsxNodes0} = lyn_jsx_parser:extract(Source, File),
-    JsxNodes = parse_jsx_expressions(JsxNodes0, File),
+    JsxNodes1 = parse_jsx_expressions(JsxNodes0, File),
 
     %% 2. Token-rewrite (`Var := Expr`, `Obj.field`, `Obj.method(...)`) and parse Erlang forms
     Forms = lyn_token_rewrite:parse_forms(Template, File),
 
     %% 3. Separate module attributes, records/exports, and annotated functions
-    {ModName, PreambleForms, AnnotatedFns} = collect_forms(Forms, DefaultMod, File),
+    {ModName, PreambleForms, AnnotatedFns0} = collect_forms(Forms, DefaultMod, File),
     ModBin = atom_to_binary(ModName, utf8),
 
     %% 4. Identify components vs server functions
-    {CompMap0, ServerFnMap} = classify_functions(AnnotatedFns, ModBin, JsxNodes),
+    {CompMap0, ServerFnMap} = classify_functions(AnnotatedFns0, ModBin, JsxNodes1),
+    %% (state that a component's body changes is computed)
+    {AnnotatedFns, JsxNodes} = lists:mapfoldl(
+        fun(#{name_bin := N, clauses := Clauses} = F, Jsx) when is_map_key(N, CompMap0) ->
+                {Clauses1, Jsx1} = lyn_computed:rewrite(Clauses, Jsx, File),
+                {F#{clauses => Clauses1}, Jsx1};
+           (F, Jsx) -> {F, Jsx}
+        end, JsxNodes1, AnnotatedFns0),
     CompMap = CompMap0#{functions => [{N, A} || #{name := N, arity := A} <- AnnotatedFns]},
 
     %% 5. Erlang's own check of names and variables, on what was written
