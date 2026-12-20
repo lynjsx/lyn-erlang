@@ -7,12 +7,15 @@
 %%     over `/_lyn/hmr` SSE to connected browser tabs!
 
 -include("lyn.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -export([
     start_link/0,
     watch_project/1,
     broadcast/1,
-    handle_sse/1,
+    handle_sse/2,
+    project_id/1,
+    serves/3,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
 ]).
 
@@ -27,9 +30,36 @@ broadcast(Event) ->
     ensure_started(),
     gen_server:cast(?MODULE, {broadcast, Event}).
 
-handle_sse(_Req) ->
+%% Which project a development server serves, for `lyne dev --reuse`: a hash, so that its folder stays private
+project_id(Dir) ->
+    Key = case file:read_file_info(Dir) of
+        {ok, #file_info{inode = Inode, major_device = Device}} when Inode =/= 0 -> {Device, Inode};
+        _ -> filename:absname(Dir)
+    end,
+    binary:part(binary:encode_hex(crypto:hash(sha256, term_to_binary(Key)), lowercase), 0, 16).
+
+%% What answers at this address: this project's development server, another program, or nothing
+serves(Dir, Host, Port) ->
+    case gen_tcp:connect(Host, Port, [binary, {active, false}, {packet, raw}], 1000) of
+        {ok, Sock} ->
+            _ = gen_tcp:send(Sock, ["GET /_lyn/hmr HTTP/1.1\r\nHost: 127.0.0.1:", integer_to_list(Port), "\r\nAccept: text/event-stream\r\n\r\n"]),
+            Head = head(Sock, <<>>),
+            _ = gen_tcp:close(Sock),
+            Line = <<"\r\nx-lyn-project: ", (project_id(Dir))/binary, "\r\n">>,
+            case binary:match(Head, Line) of nomatch -> another; _ -> this_project end;
+        {error, _} ->
+            nothing
+    end.
+
+head(Sock, Buf) ->
+    case byte_size(Buf) < 8192 andalso binary:match(Buf, <<"\r\n\r\n">>) =:= nomatch andalso gen_tcp:recv(Sock, 0, 2000) of
+        {ok, More} -> head(Sock, <<Buf/binary, More/binary>>);
+        _ -> Buf
+    end.
+
+handle_sse(_Req, Root) ->
     ensure_started(),
-    lyn_response:sse(fun(Sock) ->
+    lyn_response:with_header(lyn_response:sse(fun(Sock) ->
         gen_server:call(?MODULE, {subscribe, self()}),
         try
             _ = lyn_http_server:sse_send(Sock, <<"connected">>, <<"{\"ok\":true}">>),
@@ -37,7 +67,7 @@ handle_sse(_Req) ->
         after
             gen_server:cast(?MODULE, {unsubscribe, self()})
         end
-    end).
+    end), <<"x-lyn-project">>, project_id(Root)).
 
 sse_loop(Sock) ->
     receive

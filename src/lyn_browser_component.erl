@@ -9,10 +9,12 @@
 
 -export([compile/3]).
 
-compile(Fqn, Clauses, Env) ->
+compile(Fqn, Clauses, #{file := File, source := Source} = Env) ->
     Entry = fun() ->
         Js = entry(Fqn, Clauses, Env),
-        #{js => Js, uses => lyn_client_emitter:take_uses(), remote_calls => lyn_client_emitter:take_remote_calls()}
+        Url = <<"lyn:///", Fqn/binary, ".drawn.js">>,
+        Code = iolist_to_binary([<<"window.__lynC = window.__lynC || {}; window.__lynC[">>, lyn_json:encode(Fqn), <<"] = ">>, Js, <<";">>]),
+        #{fqn => Fqn, js => lyn_source_map:strip(Js), debug_js => lyn_source_map:debug_code(Code, Url, Source, File), uses => lyn_client_emitter:take_uses(), remote_calls => lyn_client_emitter:take_remote_calls()}
     end,
     try {ok, lyn_client_emitter:isolated(Entry)}
     catch throw:{lyn_compile_error, Err} -> {error, Err}

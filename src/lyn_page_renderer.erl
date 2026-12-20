@@ -70,15 +70,14 @@ wrap_layouts(Layouts, Content0, _Req) ->
     ),
     lyn_raw_html:new(lyn_html:render_children(Res)).
 
-finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload = Hot}, #lyn_req{csrf_token = Csrf, user = User}) ->
+finalize_document(Html0, #lyn_config{navigation = Nav, hot_reload = Hot}, #lyn_req{csrf_token = Csrf, user = User}) ->
     Html = lyn_html:render_children(Html0),
     Ver = lyn_browser_runtime:version(),
-    CompJs = lyn_component_registry:page_js(#{
-        debug => Debug,
-        rpc_url => <<"/_lyn/rpc">>,
-        hmr_url => case Hot of true -> <<"/_lyn/hmr">>; false -> undefined end
-    }),
-    HasJs = CompJs =/= <<>>,
+    CompJs = case Hot of
+        true -> lyn_component_registry:page_scripts(#{rpc_url => <<"/_lyn/rpc">>, hmr_url => <<"/_lyn/hmr">>});
+        false -> [Js || Js <- [lyn_component_registry:page_js(#{rpc_url => <<"/_lyn/rpc">>})], Js =/= <<>>]
+    end,
+    HasJs = CompJs =/= [],
     MetaTags = build_meta_tags(Nav, Csrf, User, HasJs),
     HeadTags = lyn_page:render_head_tags(),
     Scripts = build_scripts(Ver, CompJs, Nav, Hot),
@@ -124,14 +123,14 @@ build_meta_tags(Nav, Csrf, User, HasJs) ->
 build_scripts(Ver, CompJs, Nav, Hot) ->
     Parts0 = [],
     Parts1 = case CompJs of
-        <<>> -> Parts0;
+        [] -> Parts0;
         _ ->
             Parts0 ++ [
-                <<"<script src=\"/_lyn/runtime.js?v=", Ver/binary, "\"></script>">>,
-                <<"<script data-lyn-components>", CompJs/binary, "</script>">>
+                <<"<script src=\"/_lyn/runtime.js?v=", Ver/binary, "\"></script>">>
+                | [<<"<script data-lyn-components>", Js/binary, "</script>">> || Js <- CompJs]
             ]
     end,
-    Parts2 = case Nav =:= <<"spa">> andalso CompJs =/= <<>> of
+    Parts2 = case Nav =:= <<"spa">> andalso CompJs =/= [] of
         true -> Parts1 ++ [<<"<script src=\"/_lyn/nav.js?v=", Ver/binary, "\" defer></script>">>];
         false -> Parts1
     end,

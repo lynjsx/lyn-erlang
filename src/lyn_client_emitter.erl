@@ -269,7 +269,7 @@ emit_handler(Ast, Env0, Opts) ->
         end
     end),
     Prefix = case IsAsync of true -> <<"async ">>; false -> <<>> end,
-    <<Prefix/binary, "(s, p, ", EvName/binary, ") => { ", BodyJs/binary, " }">>.
+    <<Prefix/binary, "(s, p, ", EvName/binary, ") => { ", BodyJs/binary, (lyn_source_map:end_mark())/binary, " }">>.
 
 emit_hoisted_helper({'fun', _, {clauses, Clauses}}, Env0) ->
     {{Params, BodyJs}, IsAsync} = track_async(fun() -> emit_fun_parts(Clauses, Env0#{mode => helper}) end),
@@ -280,7 +280,7 @@ emit_helper(Name, FunAst, Env) ->
     {IsAsync, ParamsJs, BodyJs} = emit_hoisted_helper(FunAst, Env),
     Pfx = case IsAsync of true -> <<"async ">>; false -> <<>> end,
     Args = case ParamsJs of <<>> -> <<"s, p">>; _ -> <<"s, p, ", ParamsJs/binary>> end,
-    <<"const __lh_", Name/binary, " = ", Pfx/binary, "(", Args/binary, ") => { ", BodyJs/binary, " };">>.
+    <<"const __lh_", Name/binary, " = ", Pfx/binary, "(", Args/binary, ") => { ", BodyJs/binary, (lyn_source_map:end_mark())/binary, " };">>.
 
 %% Statements one after another; gives their code and the scope after them
 emit_statements(Exprs, Env, ReturnLast) ->
@@ -333,10 +333,20 @@ emit_stmts_loop([], Env, _ReturnLast, Acc) ->
     {Acc, Env};
 emit_stmts_loop([Last], Env, true, Acc) ->
     {Code, Env1} = emit_stmt(Last, Env, true),
-    {[Code | Acc], Env1};
+    {[marked(Last, Code, Env) | Acc], Env1};
 emit_stmts_loop([E | Rest], Env, ReturnLast, Acc) ->
     {Code, Env1} = emit_stmt(E, Env, false),
-    emit_stmts_loop(Rest, Env1, ReturnLast, [Code | Acc]).
+    emit_stmts_loop(Rest, Env1, ReturnLast, [marked(E, Code, Env) | Acc]).
+
+%% A statement of an event handler, or of a fun that they can call, with its line for debuggers
+marked(Ast, Code, Env) ->
+    case in_handler(Env) andalso is_tuple(Ast) andalso erl_anno:is_anno(element(2, Ast)) of
+        true -> <<(lyn_source_map:mark(erl_anno:line(element(2, Ast))))/binary, Code/binary>>;
+        false -> Code
+    end.
+
+in_handler(Env) ->
+    lists:member(maps:get(mode, Env, render), [handler, helper]).
 
 emit_stmt({call, L, {atom, _, set}, [{var, _, _} = Var, ValAst]}, Env, ReturnVal) ->
     emit_stmt({call, L, {atom, L, lyn_set_state}, [Var, ValAst]}, Env, ReturnVal);
@@ -565,10 +575,10 @@ emit_expr({'fun', L, {clauses, Clauses}}, Env) ->
                 case plain_params(Ps) of
                     {ok, Names} when element(1, Single) =/= match ->
                         {[case N of <<"_">> -> fresh(<<"__u">>); _ -> js_var(N) end || N <- Names],
-                            <<"(", (emit_expr(Single, bind_names(Names, Env)))/binary, ")">>};
-                    _ -> braces(emit_fun_parts(Clauses, Env))
+                            <<"(", (marked(Single, emit_expr(Single, bind_names(Names, Env)), Env))/binary, (fun_end(Env))/binary, ")">>};
+                    _ -> braces(emit_fun_parts(Clauses, Env), Env)
                 end;
-            _ -> braces(emit_fun_parts(Clauses, Env))
+            _ -> braces(emit_fun_parts(Clauses, Env), Env)
         end
     end),
     Async andalso maps:get(sync_funs, Env, false) andalso
@@ -714,7 +724,11 @@ iife(Params, Body, _Env, Args) ->
             <<"((", ParamsJs/binary, ") => { ", BodyJs/binary, " })(", ArgsJs/binary, ")">>
     end.
 
-braces({Params, Body}) -> {Params, <<"{ ", Body/binary, " }">>}.
+braces({Params, Body}, Env) -> {Params, <<"{ ", Body/binary, (fun_end(Env))/binary, " }">>}.
+
+%% What comes after a fun in a handler is none of its lines
+fun_end(Env) ->
+    case in_handler(Env) of true -> lyn_source_map:end_mark(); false -> <<>> end.
 
 %% The code of Erlang's modules the runtime has for the browser
 emit_remote_call(Mod, Fn, Args, L, Env) when Mod =:= <<"lists">>; Mod =:= <<"maps">>; Mod =:= <<"string">>; Mod =:= <<"binary">>; Mod =:= <<"math">> ->

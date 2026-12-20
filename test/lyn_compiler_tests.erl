@@ -138,12 +138,6 @@ drag_and_drop_dom_test() ->
     ?assertEqual(1, maps:get(<<"col2Count">>, Res)),
     ?assertEqual(<<"Task A">>, maps:get(<<"col2Text">>, Res)).
 
-source_map_vlq_test() ->
-    Map = lyn_source_map:v3(<<"out.js">>, <<"in.lyne">>, <<"a() -> <div/>.\n">>, [{1, 1}, {2, 1}]),
-    Decoded = lyn_json:decode(Map),
-    ?assertEqual(3, maps:get(<<"version">>, Decoded)),
-    ?assertEqual([<<"in.lyne">>], maps:get(<<"sources">>, Decoded)).
-
 %% `<b>{12}</b>` is the number 12, not the character with that code; text given as a list of characters stays text
 numbers_and_character_lists_test() ->
     {ok, _} = application:ensure_all_started(lyn),

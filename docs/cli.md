@@ -2,8 +2,9 @@
 
 | Command | |
 |---------|--|
-| `lyne new <dir>` | A new app |
+| `lyne new <dir>` | A new app, with `.vscode/` for [breakpoints in handlers](hot-reloading.md#debug-in-vs-code) |
 | `lyne dev [--port=8080]` | Development: hot reloading and [Studio](studio.md) |
+| `lyne dev --reuse` | The same, but if this project's development server already runs on the port, say so and exit with 0. [VS Code](hot-reloading.md#debug-in-vs-code) starts it like this |
 | `lyne serve [--prod] [--port=8080]` | A server. `--prod` needs `LYN_SECRET`, see [security](security.md) |
 | `lyne check [dir]` | Every mistake in the `.lyne` files, with file and line; exit code 1 if there is one |
 | `lyne build [dir] [--out=dist]` | Browser files, `.beam` files and `dist/server` |
@@ -20,4 +21,4 @@ An option that doesn't exist is an error. `make:*` never writes over a file. `bi
 
 ## What `check` finds
 
-Syntax, names of functions, modules, variables, components and middleware that don't exist (with the nearest one that does), wrong numbers of arguments, annotations that Lyn can't read or that stand twice, two pages at one address, functions that a handler calls without `-rpc.`, and what browser code can't do. `lyne dev`, `serve` and `build` check the same; a server with mistakes doesn't start.
+Syntax, names of functions, modules, variables, components and middleware that don't exist (with the nearest one that does), wrong numbers of arguments, annotations that Lyn can't read or that stand twice, two pages at one address, functions that a handler calls without `-rpc.`, and what browser code can't do. `lyne dev`, `serve` and `build` check the same; a server with mistakes doesn't start. It doesn't start either when its port is taken: `port 8080 is in use by another server`.

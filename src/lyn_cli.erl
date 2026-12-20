@@ -2,7 +2,7 @@
 
 %% Complete `lyne` Command-Line Interface:
 %%   new <dir> [--preset=...]      Create a new Lyn Erlang app
-%%   dev [--port=N]                Start dev server with HMR + Studio
+%%   dev [--port=N] [--reuse]      Start dev server with HMR + Studio
 %%   serve [--port=N] [--prod]     Start server (production mode when --prod)
 %%   check [dir]                   Compile & validate all .lyne files
 %%   build [dir] [--out=dist]      Build browser assets + standalone runnable server script
@@ -142,6 +142,8 @@ cmd_new(Dir0, Opts) ->
           ".counter{display:flex;gap:14px;align-items:center;margin:20px 0}\n"
           "button{background:#7952ed;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-size:18px;cursor:pointer}\n"
           "button:disabled{opacity:.4;cursor:not-allowed}\n">>),
+    ok = filelib:ensure_dir(filename:join([Dir, ".vscode", "x"])),
+    [ok = write_new(filename:join([Dir, ".vscode", Name]), Text) || {Name, Text} <- lyn_vscode:files()],
     _ = Opts,
     io:format("Created Lyn Erlang app in ~s~nNext steps:~n  cd ~s~n  lyne dev~n", [Dir, Dir0]).
 
@@ -162,8 +164,34 @@ cmd_serve(Opts, IsDev) ->
         hot_reload = IsDev andalso (not IsProd) andalso Cfg0#lyn_config.hot_reload,
         studio = IsDev andalso (not IsProd) andalso Cfg0#lyn_config.studio
     },
-    Project = lyn_project:load(Cfg),
-    lyn_http_server:start(Project).
+    #lyn_config{host = Host, port = Port} = Cfg,
+    Reuse = maps:get(reuse, Opts, false),
+    Reuse andalso not Cfg#lyn_config.hot_reload andalso
+        stop_with("lyne: --reuse is for the development server (lyne dev) with hot reloading~n", []),
+    %% A server on all addresses doesn't keep another one from 127.0.0.1, so ask first
+    LocalHost = case Host of <<"0.0.0.0">> -> "127.0.0.1"; _ -> binary_to_list(Host) end,
+    case Port =/= 0 andalso lyn_hmr:serves(Cfg#lyn_config.root, LocalHost, Port) of
+        this_project when Reuse ->
+            io:format("[lyn-erlang] Already running on http://~ts:~p~n", [Host, Port]),
+            halt(0);
+        Other when Other =:= this_project; Other =:= another ->
+            port_taken(Port);
+        _ ->
+            ok
+    end,
+    %% The port comes first: two servers of one project would run its bootstrap twice
+    case lyn_http_server:listen(Host, Port) of
+        {ok, LSock} -> lyn_http_server:start(lyn_project:load(Cfg), LSock);
+        {error, eaddrinuse} -> port_taken(Port);
+        {error, Reason} -> stop_with("lyne: can't listen on ~ts:~p: ~ts~n", [Host, Port, inet:format_error(Reason)])
+    end.
+
+port_taken(Port) ->
+    stop_with("lyne: port ~p is in use by another server. Stop it, or choose another port with --port~n", [Port]).
+
+stop_with(Text, Args) ->
+    io:format(standard_error, Text, Args),
+    halt(1).
 
 cmd_check(Args) ->
     Dir = case Args of [D | _] -> filename:absname(D, caller_cwd()); [] -> caller_cwd() end,
@@ -398,6 +426,7 @@ parse_opts(Args) ->
     parse_opts(Args, #{}).
 parse_opts([], Acc) -> Acc;
 parse_opts(["--prod" | Rest], Acc) -> parse_opts(Rest, Acc#{prod => true});
+parse_opts(["--reuse" | Rest], Acc) -> parse_opts(Rest, Acc#{reuse => true});
 parse_opts(["--port", P | Rest], Acc) -> parse_opts(Rest, Acc#{port => list_to_integer(P)});
 parse_opts(["--port=" ++ P | Rest], Acc) -> parse_opts(Rest, Acc#{port => list_to_integer(P)});
 parse_opts(["--host", H | Rest], Acc) -> parse_opts(Rest, Acc#{host => list_to_binary(H)});
@@ -422,6 +451,7 @@ print_help() ->
         "Commands:~n"
         "  new <dir>                 Create a new Lyn Erlang project~n"
         "  dev [--port=8080]         Start dev server with HMR & Studio~n"
+        "      [--reuse]             (or exit with 0 if this project's already runs there)~n"
         "  serve [--port=8080]       Start HTTP server (--prod for production)~n"
         "  check [dir]               Compile and check all .lyne files~n"
         "  build [dir] [--out=dist]  Build browser assets + runnable server script~n"

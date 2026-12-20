@@ -83,7 +83,7 @@ guarded(Req, Cfg, Fun) ->
 
 handle_hmr(Req, Cfg) ->
     case Cfg#lyn_config.hot_reload andalso not lyn_config:is_prod(Cfg) andalso lyn_origin:dev_access(Req) of
-        true -> lyn_hmr:handle_sse(Req);
+        true -> lyn_hmr:handle_sse(Req, Cfg#lyn_config.root);
         false -> lyn_response:text(<<"Not found">>, 404)
     end.
 

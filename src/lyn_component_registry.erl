@@ -15,6 +15,7 @@
     used_components/0,
     render/2,
     page_js/1,
+    page_scripts/1,
     to_pascal/1
 ]).
 
@@ -26,7 +27,7 @@ register_module(Mod) when is_atom(Mod) ->
         true ->
             Meta = Mod:'__lyn_meta__'(),
             Js = maps:get(js_code, Meta, <<>>),
-            DebugJs = maps:get(debug_js, Meta, <<>>),
+            DebugJs = maps:get(debug_js, Meta, []),
             Uses = maps:get(uses, Meta, []),
             lists:foreach(
                 fun(#{fqn := Fqn, name := Name, fun_atom := FnAtom} = CompMeta) ->
@@ -92,29 +93,34 @@ render(NameOrFqn, Props) when is_map(Props) ->
 %% Assemble JS for all interactive components rendered on the current page.
 %% Returns `<<>>` when no interactive component rendered (0 bytes JS guarantee!).
 page_js(Opts) ->
-    Used = used_components(),
-    Debug = maps:get(debug, Opts, false),
-    Chunks = lists:usort(lists:filtermap(
-        fun(Fqn) ->
-            case ?MODULE:get(Fqn) of
-                #{interactive := true, js := Js, debug_js := DbgJs} ->
-                    Code = case Debug andalso DbgJs =/= <<>> of true -> DbgJs; false -> Js end,
-                    case Code of
-                        <<>> -> false;
-                        _ -> {true, Code}
-                    end;
-                _ -> false
-            end
-        end,
-        Used
-    )),
-    case Chunks of
+    Used = on_this_page(),
+    case lists:usort([Js || #{js := Js} <- Used, Js =/= <<>>]) of
         [] -> <<>>;
-        _ ->
-            Drawn = lists:append([maps:get(uses, E, []) || Fqn <- Used, #{interactive := true} = E <- [?MODULE:get(Fqn)]]),
-            RawJs = iolist_to_binary(lists:join(<<"\n">>, drawn_by_browser(Drawn) ++ Chunks)),
+        Chunks ->
+            RawJs = iolist_to_binary(lists:join(<<"\n">>, drawn_by_browser(used_by(Used)) ++ Chunks)),
             lyn_browser_runtime:with_components(RawJs, Opts)
     end.
+
+%% The same for the development server, which hot reloading and debuggers use: a script for the runtime's parts, then
+%% one for each component, with its source map.
+page_scripts(Opts) ->
+    Used = on_this_page(),
+    case lists:usort(lists:append([Js || #{debug_js := Js} <- Used])) of
+        [] -> [];
+        Chunks ->
+            Drawn = drawn(lists:usort(used_by(Used)), []),
+            %% Markup names a component as its tag does, and its script is there once, under its full name
+            Names = iolist_to_binary([[<<"window.__lynC[">>, lyn_json:encode(N), <<"] = window.__lynC[">>, lyn_json:encode(Fqn), <<"]; ">>]
+                || {N, #{fqn := Fqn}} <- Drawn, N =/= Fqn]),
+            Scripts = lists:usort([maps:get(debug_js, C) || {_, C} <- Drawn]) ++ [Names || Names =/= <<>>] ++ Chunks,
+            [Js || Js <- [lyn_browser_runtime:before_components(iolist_to_binary(Scripts), Opts) | Scripts], Js =/= <<>>]
+    end.
+
+on_this_page() ->
+    [E || Fqn <- used_components(), #{interactive := true} = E <- [?MODULE:get(Fqn)]].
+
+used_by(Components) ->
+    lists:append([maps:get(uses, E, []) || E <- Components]).
 
 %% The components that browser code draws, and those in their markup, also when the server didn't render them here
 drawn_by_browser([]) -> [];

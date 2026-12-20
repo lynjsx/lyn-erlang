@@ -14,7 +14,9 @@
 
 -export([
     start/1,
+    start/2,
     start_link/1,
+    listen/2,
     stop/1,
     sse_send/3
 ]).
@@ -22,8 +24,15 @@
 -define(MAX_HEADER_BYTES, 65536).
 -define(MAX_HEADERS, 100).
 
-start(Project) ->
-    {ok, Pid, Port} = case start_link(Project) of
+start(#{config := #lyn_config{host = Host, port = Port}} = Project) ->
+    case listen(Host, Port) of
+        {ok, LSock} -> start(Project, LSock);
+        {error, Why} -> error({cannot_start, Why})
+    end.
+
+%% On a port that `listen/2` took
+start(Project, LSock) ->
+    {ok, Pid, Port} = case start_link(Project, LSock) of
         {error, Why} -> error({cannot_start, Why});
         Started -> Started
     end,
@@ -35,13 +44,25 @@ start(Project) ->
         {'DOWN', Ref, process, Pid, _} -> ok
     end.
 
-start_link(#{config := Cfg} = Project) ->
+start_link(#{config := #lyn_config{host = Host, port = Port} = Cfg} = Project) ->
     case lyn_config:check_production(Cfg) of
-        ok -> listen(Project);
+        ok ->
+            case listen(Host, Port) of
+                {ok, LSock} -> start_link(Project, LSock);
+                {error, _} = Err -> Err
+            end;
         {error, _} = Err -> Err
     end.
 
-listen(#{config := #lyn_config{host = HostBin, port = Port}} = Project) ->
+start_link(Project, LSock) ->
+    {ok, Port} = inet:port(LSock),
+    Pid = spawn_link(fun() -> receive go -> accept_loop(LSock, Project, Port, #{}) end end),
+    ok = gen_tcp:controlling_process(LSock, Pid),
+    Pid ! go,
+    {ok, Pid, Port}.
+
+%% Takes the port. Requests that come before the server starts wait.
+listen(HostBin, Port) ->
     Ip = parse_ip(HostBin),
     Opts = [
         binary,
@@ -53,14 +74,7 @@ listen(#{config := #lyn_config{host = HostBin, port = Port}} = Project) ->
         {send_timeout_close, true},
         {backlog, 1024}
     ],
-    case gen_tcp:listen(Port, Opts) of
-        {ok, LSock} ->
-            {ok, ActualPort} = inet:port(LSock),
-            Pid = spawn_link(fun() -> accept_loop(LSock, Project, ActualPort, #{}) end),
-            {ok, Pid, ActualPort};
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    gen_tcp:listen(Port, Opts).
 
 stop(Pid) when is_pid(Pid) ->
     Pid ! stop,

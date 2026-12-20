@@ -23,7 +23,7 @@
 - Run `lyne check` after each change: it names the file and line of every mistake.
 
 ## Commands (`bin/lyne`)
-`new <dir>`, `dev [--port=8080]`, `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
+`new <dir>` (also writes `.vscode/`: F5 stops at breakpoints in event handlers), `dev [--port=8080]` (`--reuse`: exit 0 if this project's already runs on the port), `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
 
 ## Guides
 - [Getting Started](docs/getting-started.md)
