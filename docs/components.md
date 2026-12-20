@@ -25,6 +25,31 @@ A component is a tag in CamelCase: `size_check` is `<SizeCheck />`, in this file
 
 `{Count, SetCount} = state(0)` gives a setter too: `SetCount(Count + 1)`, the same as `Count := Count + 1` and `set(Count, Count + 1)`.
 
+## Computed values
+
+A plain variable that reads state is computed: the browser works it out again after each change, like `Doubled` above. The body of a component can also change a `state(...)` variable with `:=`. Then that variable is computed too:
+
+```erlang
+-module(crowd_level).
+
+-component.
+crowd_level() ->
+    Count = state(0),
+    Level = state(<<"low">>),
+    case Count > 2 of
+        true -> Level := <<"high">>;
+        false -> ok
+    end,
+    <button onClick={fun() -> Count := Count + 1 end}>{Count} is {Level}</button>.
+```
+
+This is the same as `Level = case Count > 2 of true -> <<"high">>; false -> <<"low">> end`. `state(...)` gives the value that `Level` has before the body changes it. If the body reads no state for it, the value is worked out once, on the server.
+
+- Change such a variable in one place: in the body or in event handlers. Both is an error, with the file and line. If handlers have to change it, compute a second variable from it.
+- The body can do this at its top level and in the branches of `case` and `if`. In a `fun`, a list comprehension or a `try` it is an error.
+- `Level = ...` after `Level = state(...)` is an error: in Erlang, `=` would only compare.
+- The body can't change `context(...)`, `live(...)` or `call(...)`. Event handlers can.
+
 ## Conditions
 
 `case` and `if` work between tags, in attributes and as the whole answer of a component, with patterns and guards. What the server draws first and what the browser draws later is the same.

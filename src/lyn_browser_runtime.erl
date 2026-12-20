@@ -11,6 +11,7 @@
     needed_modules/1,
     functions_for_js/1,
     with_components/2,
+    before_components/2,
     find_dist_file/1
 ]).
 
@@ -118,6 +119,10 @@ collect_closure([Name | Rest], Needs, Seen) ->
     end.
 
 with_components(ComponentJs, Opts) when is_binary(ComponentJs) ->
+    iolist_to_binary(lists:join(<<"\n">>, [P || P <- [before_components(ComponentJs, Opts), ComponentJs], P =/= <<>>])).
+
+%% What the code of components needs before it: addresses, parts of the runtime, functions of Erlang
+before_components(ComponentJs, Opts) ->
     RpcUrl = maps:get(rpc_url, Opts, undefined),
     HmrUrl = maps:get(hmr_url, Opts, undefined),
     Prelude = lists:filter(
@@ -138,7 +143,7 @@ with_components(ComponentJs, Opts) when is_binary(ComponentJs) ->
         <<>> -> [];
         B -> [B]
     end,
-    Parts = Prelude ++ ModulesJs ++ BuiltinsJs ++ [ComponentJs],
+    Parts = Prelude ++ ModulesJs ++ BuiltinsJs,
     iolist_to_binary(lists:join(<<"\n">>, [P || P <- Parts, P =/= <<>>])).
 
 find_dist_file(Filename) ->

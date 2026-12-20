@@ -8,6 +8,7 @@
 - Guards: `-auth(true).`, `-auth(#{role => <<"admin">>}).`, `-permission(<<"tasks.write">>).`, `-rate_limit({60, 60}).` (requests, seconds), `-middleware([my_mw]).` (`my_mw:call(Req, Next)`). An annotation that can't be read is a compile error.
 - Text is `<<"...">>` everywhere: props, keys, SQL values.
 - State: `Qty = state(2)`, changed in handlers with `Qty := Qty + 1`. Shared on the page: `Cart = context(<<"cart">>, #{})`, first value from `lyn:provide(<<"cart">>, #{})`.
+- Computed: a variable that reads state follows it (`Double = Qty * 2`). `:=` on a `state(...)` variable in the component's body (top level, or a branch of `case`/`if`) computes it as well: `Level = state(<<"low">>), case Qty > 2 of true -> Level := <<"high">>; false -> ok end`. Change it in the body or in handlers, not in both.
 - Live: `Tasks = live(list_tasks())` with an `-rpc` function; `P = live(<<"job:7">>, job_percent(7))` for a channel, `lyn_live:publish(<<"job:7">>, 40)`.
 - HTTP state: `{Data, Loading, Err, Run} = call(<<"/api/data">>, #{initial => #{}})`.
 - Handlers: `onClick={fun() -> ... end}`, `onInput={fun(E) -> Draft := E.target.value end}`, `onSubmit={fun(E) -> E.preventDefault(), Rows := add_row(Draft) end}`.
@@ -22,7 +23,7 @@
 - Run `lyne check` after each change: it names the file and line of every mistake.
 
 ## Commands (`bin/lyne`)
-`new <dir>`, `dev [--port=8080]`, `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
+`new <dir>` (also writes `.vscode/`: F5 stops at breakpoints in event handlers), `dev [--port=8080]` (`--reuse`: exit 0 if this project's already runs on the port), `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
 
 ## Guides
 - [Getting Started](docs/getting-started.md)
