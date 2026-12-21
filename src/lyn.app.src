@@ -1,6 +1,6 @@
 {application, lyn, [
     {description, "Lyn Erlang (.lyne) — Server-first reactive JSX web framework for Erlang/OTP"},
-    {vsn, "0.1.2"},
+    {vsn, "0.2.0"},
     {registered, [lyn_sup, lyn_sqlite_pool, lyn_live, lyn_cache, lyn_rate_limit, lyn_hmr, lyn_schedule, lyn_queue]},
     {mod, {lyn_app, []}},
     {applications, [
