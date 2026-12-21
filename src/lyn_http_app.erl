@@ -185,6 +185,7 @@ handle_rpc(#lyn_req{json = Payload} = Req, Cfg) ->
     end.
 
 call_fn(Via, #{<<"fn">> := Fqn} = Payload, Req) ->
+    lyn_profiler:set_route(<<"rpc">>, <<"/_lyn/rpc">>, Fqn, #{}),
     lyn_server_registry:respond(Via, Fqn, maps:get(<<"args">>, Payload, []), Req);
 call_fn(_, _, _) ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Invalid RPC payload">>}, 400).
@@ -202,6 +203,7 @@ handle_endpoint(Ep, Params, #lyn_req{method = Method} = Req) ->
     end.
 
 run_endpoint(Ep, Params, Req) ->
+    lyn_profiler:set_route(<<"endpoint">>, maps:get(pattern, Ep, null), maps:get(fqn, Ep, null), Params),
     Mws = maps:get(middleware, Ep, []),
     lyn_pipeline:run(Mws, Req#lyn_req{params = Params}, fun(R) ->
         case lyn_server_registry:dispatch_endpoint(Ep, Params, R) of
@@ -215,6 +217,7 @@ run_endpoint(Ep, Params, Req) ->
     end).
 
 handle_page(Route, Params, Req, #{router := Router} = Project) ->
+    lyn_profiler:set_route(<<"page">>, maps:get(pattern, Route, null), maps:get(fqn, Route, null), Params),
     %% The page's guards, and those of the layouts around it
     Parts = lyn_router:layouts_for(Route, Router) ++ [Route],
     case check_page_guards(Parts, Req) of

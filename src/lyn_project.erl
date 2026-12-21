@@ -31,6 +31,7 @@ do_load(Cfg) ->
     ok = load_lib(Cfg),
     maybe_run_bootstrap(Cfg),
     Files = find_lyne_files(Cfg),
+    T0 = erlang:monotonic_time(microsecond),
     %% Everything is checked before any of it is loaded
     Compiled = [lyn_file_compiler:compile_file(F, #{root => Cfg#lyn_config.root}) || F <- Files],
     case problems(Compiled, Cfg) of
@@ -38,6 +39,7 @@ do_load(Cfg) ->
         Problems -> lyn_compile_error:raise_all(Problems)
     end,
     lists:foreach(fun(C) -> store_and_load(C, Cfg) end, Compiled),
+    lyn_profiler:record_compile(erlang:monotonic_time(microsecond) - T0, length(Files), length(Files)),
     PagesDir = lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages),
     Router = lyn_router:build(Compiled, PagesDir),
     Mtimes = maps:from_list([{F, file_mtime(F)} || F <- Files]),

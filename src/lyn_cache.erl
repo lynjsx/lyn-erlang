@@ -15,6 +15,7 @@
     forget/1,
     flush/0,
     increment/1, increment/2,
+    store/0, entries/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
 ]).
 
@@ -99,6 +100,47 @@ increment(Key0, Delta) ->
     ?MODULE:put(Key, Next, 3600),
     Next.
 
+%% For Studio: the store's name, and its keys (never the values: they may be what one visitor saw)
+store() ->
+    case current_driver() of
+        ets -> <<"EtsStore">>;
+        {file, _} -> <<"FileStore">>;
+        {redis, _} -> <<"RedisStore">>;
+        _ -> <<"CustomStore">>
+    end.
+
+%% `{ok, [#{key, bytes, expiresAt}]}` (at most Limit), or `unlisted` for a store that can't list its keys (Redis)
+entries(Limit) ->
+    Now = erlang:system_time(second),
+    Live = fun(Exp) -> Exp =:= infinity orelse Now =< Exp end,
+    At = fun(infinity) -> null; (E) -> E end,
+    case current_driver() of
+        ets ->
+            ensure_tab(),
+            All = [#{<<"key">> => K, <<"bytes">> => byte_size(term_to_binary(V)), <<"expiresAt">> => At(Exp)}
+                   || {K, V, Exp} <- ets:tab2list(?TAB), Live(Exp)],
+            {ok, lists:sublist(lists:sort(fun(A, B) -> maps:get(<<"key">>, A) =< maps:get(<<"key">>, B) end, All), Limit)};
+        {file, Dir} ->
+            All = lists:filtermap(fun(F) ->
+                case file:read_file(F) of
+                    {ok, Bin} ->
+                        try binary_to_term(Bin, [safe]) of
+                            {Exp, _, K} when is_binary(K) ->
+                                case Live(Exp) of
+                                    true -> {true, #{<<"key">> => K, <<"bytes">> => byte_size(Bin), <<"expiresAt">> => At(Exp)}};
+                                    false -> false
+                                end;
+                            _ -> false
+                        catch _:_ -> false
+                        end;
+                    _ -> false
+                end
+            end, filelib:wildcard(filename:join(Dir, "*.cache"))),
+            {ok, lists:sublist(lists:sort(fun(A, B) -> maps:get(<<"key">>, A) =< maps:get(<<"key">>, B) end, All), Limit)};
+        _ ->
+            unlisted
+    end.
+
 %% ETS driver
 ets_get(Key, Default) ->
     ensure_tab(),
@@ -128,7 +170,10 @@ file_get(Dir, Key, Default) ->
     case file:read_file(Path) of
         {ok, Bin} ->
             try
-                {Exp, Val} = binary_to_term(Bin, [safe]),
+                {Exp, Val} = case binary_to_term(Bin, [safe]) of
+                    {E, V, _Key} -> {E, V};
+                    {E, V} -> {E, V}
+                end,
                 Now = erlang:system_time(second),
                 case Exp =:= infinity orelse Now =< Exp of
                     true -> Val;
@@ -144,7 +189,8 @@ file_put(Dir, Key, Val, TtlSec) ->
     Path = cache_file_path(Dir, Key),
     ok = filelib:ensure_dir(Path),
     Exp = case TtlSec of infinity -> infinity; N -> erlang:system_time(second) + N end,
-    Bin = term_to_binary({Exp, Val}),
+    %% (the key too, so that Studio can list the keys)
+    Bin = term_to_binary({Exp, Val, Key}),
     Tmp = Path ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])),
     ok = file:write_file(Tmp, Bin),
     ok = file:rename(Tmp, Path),
