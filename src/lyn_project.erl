@@ -131,8 +131,17 @@ check_lib(Cfg) ->
         end
     end, lib_files(Cfg)).
 
-lib_files(#lyn_config{root = Root}) ->
-    lists:sort(filelib:wildcard(filename:join([binary_to_list(Root), "lib", "**", "*.erl"]))).
+%% The app's Erlang modules: app/ (the bootstrap file aside, which runs on its own), and lib/, the older place
+lib_files(#lyn_config{root = Root} = Cfg) ->
+    R = binary_to_list(Root),
+    Boot = case Cfg#lyn_config.bootstrap of
+        undefined -> none;
+        B -> binary_to_list(lyn_config:resolve_path(Cfg, B))
+    end,
+    App = [F || F <- filelib:wildcard(filename:join([R, "app", "**", "*.erl"])), filename:absname(F) =/= Boot],
+    Lib = filelib:wildcard(filename:join([R, "lib", "**", "*.erl"])),
+    Lib =/= [] andalso lyn_config:notice(<<"lib/ is now app/: move the app's Erlang modules there">>),
+    lists:sort(App ++ Lib).
 
 compile_lib(File, #lyn_config{root = Root}) ->
     Lyn = case lyn_package:file(["include", "lyn.hrl"]) of {ok, Hrl} -> [{i, filename:dirname(Hrl)}]; error -> [] end,

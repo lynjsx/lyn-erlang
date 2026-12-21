@@ -16,7 +16,10 @@
     list/0, list/1,
     run_next/0, run_next/1,
     drain/0,
-    work/1
+    work/1,
+    stats/0, active/1, failed/1, recent_progress/1,
+    retry/1, retry_all/0, forget/1, flush_failed/0,
+    work_some/2
 ]).
 
 %% Seconds that a job may be silent before another worker takes it
@@ -219,6 +222,118 @@ work_loop(Queue, SleepMs) ->
         _ ->
             work_loop(Queue, SleepMs)
     end.
+
+%% For Studio's Queue section (docs/studio-api.md)
+
+stats() ->
+    ensure_table(),
+    Now = erlang:system_time(second),
+    Count = fun(Where, Args) ->
+        #{<<"n">> := N} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM lyn_jobs WHERE ", Where/binary>>, Args), N
+    end,
+    Queues = maps:from_list([{Q, N} || #{<<"queue">> := Q, <<"n">> := N} <- lyn_db:query(
+        <<"SELECT queue, COUNT(*) AS n FROM lyn_jobs WHERE status IN ('pending', 'running') GROUP BY queue ORDER BY queue">>, [])]),
+    #{
+        <<"pending">> => Count(<<"status = 'pending' AND available_at <= ?">>, [Now]),
+        <<"delayed">> => Count(<<"status = 'pending' AND available_at > ?">>, [Now]),
+        <<"reserved">> => Count(<<"status = 'running'">>, []),
+        <<"failed">> => Count(<<"status = 'failed'">>, []),
+        <<"queues">> => Queues
+    }.
+
+%% Jobs waiting or running
+active(Limit) ->
+    ensure_table(),
+    [job_view(R) || R <- lyn_db:query(
+        <<"SELECT * FROM lyn_jobs WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?">>, [Limit])].
+
+job_view(R) ->
+    Running = maps:get(<<"status">>, R) =:= <<"running">>,
+    #{
+        <<"id">> => maps:get(<<"id">>, R),
+        <<"queue">> => maps:get(<<"queue">>, R),
+        <<"name">> => maps:get(<<"job">>, R),
+        <<"payload">> => payload(R),
+        <<"attempts">> => maps:get(<<"attempts">>, R),
+        <<"maxAttempts">> => maps:get(<<"max_attempts">>, R),
+        <<"priority">> => 0,
+        <<"availableAt">> => maps:get(<<"available_at">>, R),
+        <<"reservedAt">> => case Running of true -> maps:get(<<"leased_until">>, R) - ?LEASE; false -> null end,
+        <<"reservedBy">> => null,
+        <<"uniqueKey">> => null_if_undefined(maps:get(<<"unique_key">>, R, undefined)),
+        <<"lastError">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
+        <<"createdAt">> => maps:get(<<"created_at">>, R)
+    }.
+
+failed(Limit) ->
+    ensure_table(),
+    [#{
+        <<"id">> => maps:get(<<"id">>, R),
+        <<"queue">> => maps:get(<<"queue">>, R),
+        <<"name">> => maps:get(<<"job">>, R),
+        <<"payload">> => payload(R),
+        <<"attempts">> => maps:get(<<"attempts">>, R),
+        <<"exception_class">> => <<"error">>,
+        <<"error_message">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
+        <<"failed_at">> => maps:get(<<"created_at">>, R)
+    } || R <- lyn_db:query(<<"SELECT * FROM lyn_jobs WHERE status = 'failed' ORDER BY id DESC LIMIT ?">>, [Limit])].
+
+recent_progress(Limit) ->
+    ensure_table(),
+    [#{
+        <<"jobId">> => maps:get(<<"id">>, R),
+        <<"queue">> => maps:get(<<"queue">>, R),
+        <<"name">> => maps:get(<<"job">>, R),
+        <<"status">> => maps:get(<<"status">>, R),
+        <<"progress">> => maps:get(<<"progress">>, R),
+        <<"message">> => maps:get(<<"progress_msg">>, R),
+        <<"error">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
+        <<"updatedAt">> => maps:get(<<"created_at">>, R)
+    } || R <- lyn_db:query(<<"SELECT * FROM lyn_jobs WHERE progress > 0 OR progress_msg <> '' OR status IN ('running', 'failed') "
+                             "ORDER BY id DESC LIMIT ?">>, [Limit])].
+
+%% A failed job runs again, from its first attempt; the same id
+retry(Id) ->
+    ensure_table(),
+    #{changes := N} = lyn_db:execute(<<"UPDATE lyn_jobs SET status = 'pending', attempts = 0, available_at = ?, leased_until = 0 "
+                                       "WHERE id = ? AND status = 'failed'">>, [erlang:system_time(second), Id]),
+    case N of 1 -> {ok, Id}; 0 -> {error, not_failed} end.
+
+retry_all() ->
+    ensure_table(),
+    #{changes := N} = lyn_db:execute(<<"UPDATE lyn_jobs SET status = 'pending', attempts = 0, available_at = ?, leased_until = 0 "
+                                       "WHERE status = 'failed'">>, [erlang:system_time(second)]),
+    N.
+
+forget(Id) ->
+    ensure_table(),
+    #{changes := N} = lyn_db:execute(<<"DELETE FROM lyn_jobs WHERE id = ? AND status = 'failed'">>, [Id]),
+    N =:= 1.
+
+flush_failed() ->
+    ensure_table(),
+    #{changes := N} = lyn_db:execute(<<"DELETE FROM lyn_jobs WHERE status = 'failed'">>, []),
+    N.
+
+%% Runs at most Max jobs of these queues, stopping when they are empty; how many ran
+work_some(Queues, Max) ->
+    work_some(Queues, Max, 0).
+
+work_some(_Queues, Max, Done) when Done >= Max -> Done;
+work_some(Queues, Max, Done) ->
+    case lists:dropwhile(fun(Q) -> run_next(Q) =:= empty end, Queues) of
+        [] -> Done;
+        _ -> work_some(Queues, Max, Done + 1)
+    end.
+
+payload(R) ->
+    case lyn_json:decode_safe(maps:get(<<"payload">>, R, <<"null">>)) of
+        {ok, P} -> P;
+        _ -> maps:get(<<"payload">>, R, null)
+    end.
+
+null_if_undefined(undefined) -> null;
+null_if_undefined(V) -> V.
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);

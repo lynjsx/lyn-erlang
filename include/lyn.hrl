@@ -93,7 +93,10 @@
     middlewares = [] :: list(),
     trusted_proxies = [] :: [binary()],
     csp = undefined :: binary() | undefined,
-    extra = #{} :: map()
+    extra = #{} :: map(),
+    %% (added at the end: some code reads fields by position)
+    name = undefined :: binary() | undefined,
+    components = <<"ui/components">> :: binary()
 }).
 
 -endif.

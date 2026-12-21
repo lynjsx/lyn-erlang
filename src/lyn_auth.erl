@@ -32,6 +32,9 @@
     sign_token/2, sign_token/3,
     verify_token/2, verify_token/3,
     set_user_loader/1,
+    set_accounts_resolver/1,
+    accounts/1,
+    impersonator_id/0,
     constant_time_eq/2
 ]).
 
@@ -270,6 +273,37 @@ verify_csrf(_, _) ->
 set_user_loader(Fun) when is_function(Fun, 1) ->
     lyn_state:put_global(auth, user_loader, Fun),
     ok.
+
+%% The accounts that Studio offers to sign in as, and the Admin Console's quick sign-in on this computer:
+%% `fun(Limit) -> [#{<<"id">> => ..., <<"name">> => ..., <<"email">> => ..., <<"role">> => ...}] end`.
+%% Without one, the rows of a `users` table (never a password column).
+set_accounts_resolver(Fun) when is_function(Fun, 1) ->
+    lyn_state:put_global(auth, accounts_resolver, Fun),
+    ok.
+
+accounts(Limit) ->
+    Rows = case lyn_state:get_global(auth, accounts_resolver) of
+        Fun when is_function(Fun, 1) -> Fun(Limit);
+        _ ->
+            try
+                case lists:member(<<"users">>, lyn_db:tables()) of
+                    true -> lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT ?">>, [Limit]);
+                    false -> []
+                end
+            catch _:_ -> []
+            end
+    end,
+    [maps:filter(fun(K, _) -> not secret_key(K) end, R) || R <- lists:sublist(Rows, Limit), is_map(R)].
+
+secret_key(K) ->
+    re:run(to_bin(K), <<"pass(word|wd)?|secret|token|api_?key|_hash$|^hash$|salt|two_factor|otp">>, [caseless]) =/= nomatch.
+
+%% While impersonating: the id of who started it
+impersonator_id() ->
+    case maps:get(<<"_impersonator">>, lyn_state:get_req(session_data, #{}), undefined) of
+        #{<<"id">> := Id} -> Id;
+        _ -> null
+    end.
 
 %% The user with this id as the app knows them now; needs set_user_loader/1
 find_user(Id) ->

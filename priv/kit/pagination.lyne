@@ -1,0 +1,44 @@
+%% Windowed page navigation bar with ellipsis, Prev/Next, and an item range summary.
+%% Works without JavaScript: every page is a link (`?page=N` on `baseUrl`, or `pageParam`).
+%%
+%%   <Pagination total={Total} page={Page} perPage={20} baseUrl={<<"/tasks">>} />
+
+-component.
+pagination(Props) ->
+    Total = max(0, maps:get(<<"total">>, Props, 0)),
+    PerPage = max(1, maps:get(<<"perPage">>, Props, 20)),
+    LastPage = max(1, ceil(Total / PerPage)),
+    Page = max(1, min(LastPage, maps:get(<<"page">>, Props, 1))),
+    Base = maps:get(<<"baseUrl">>, Props, <<"">>),
+    Param = maps:get(<<"pageParam">>, Props, <<"page">>),
+    Window = max(1, maps:get(<<"window">>, Props, 2)),
+    Sep = case binary:match(Base, <<"?">>) of nomatch -> <<"?">>; _ -> <<"&">> end,
+    Href = fun(N) -> <<Base/binary, Sep/binary, Param/binary, "=", (integer_to_binary(N))/binary>> end,
+    Near = [N || N <- lists:seq(max(1, Page - Window), min(LastPage, Page + Window))],
+    Pages = lists:usort([1, LastPage | Near]),
+    Items = lists:reverse(lists:foldl(
+        fun(N, []) -> [N];
+           (N, [Prev | _] = Acc) when N > Prev + 1 -> [N, gap | Acc];
+           (N, Acc) -> [N | Acc]
+        end, [], Pages)),
+    From = case Total of 0 -> 0; _ -> (Page - 1) * PerPage + 1 end,
+    To = min(Total, Page * PerPage),
+    Link = "display:inline-block;min-width:32px;padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;text-align:center;text-decoration:none;color:#0f172a;background:#fff",
+    <nav aria-label="Pagination" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font:13px/1.5 ui-sans-serif,system-ui,sans-serif">
+        <span style="color:#64748b">Showing <strong>{From}</strong>–<strong>{To}</strong> of <strong>{Total}</strong></span>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            {case Page > 1 of
+                true -> <a href={Href(Page - 1)} rel="prev" style={Link}>Prev</a>;
+                false -> <span style={Link ++ ";opacity:.45"}>Prev</span>
+            end}
+            {[case Item of
+                gap -> <span key={<<"gap">>} style="padding:0 4px;color:#94a3b8">…</span>;
+                N when N =:= Page -> <span key={N} aria-current="page" style={Link ++ ";background:#4f46e5;border-color:#4f46e5;color:#fff;font-weight:600"}>{N}</span>;
+                N -> <a key={N} href={Href(N)} style={Link}>{N}</a>
+              end || Item <- Items]}
+            {case Page < LastPage of
+                true -> <a href={Href(Page + 1)} rel="next" style={Link}>Next</a>;
+                false -> <span style={Link ++ ";opacity:.45"}>Next</span>
+            end}
+        </div>
+    </nav>.

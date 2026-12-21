@@ -12,7 +12,9 @@
     secret_for/1,
     key_for/2,
     service_key/1,
-    check_production/1
+    check_production/1,
+    dotenv_keys/0, dotenv_value/1, env_masked/0,
+    notice/1
 ]).
 
 -define(MIN_SECRET, 32).
@@ -48,8 +50,22 @@ load_file(Dir0) ->
     %% The admin console is off in production until the app asks for it
     AdminDefault = not IsProd,
     Admin = parse_bool(env(<<"LYN_ADMIN">>, maps:get(<<"admin">>, Raw, AdminDefault)), AdminDefault),
-    Sources0 = maps:get(<<"sources">>, Raw, [<<"ui">>]),
-    Sources = [to_bin(S) || S <- Sources0],
+    %% `sources`: a list of folders, or (as in ports with namespaces) an object whose keys are the folders
+    Sources = case maps:get(<<"sources">>, Raw, [<<"ui">>]) of
+        SM when is_map(SM) -> [to_bin(S) || S <- lists:sort(maps:keys(SM))];
+        SL when is_list(SL) -> [to_bin(S) || S <- SL];
+        S1 -> [to_bin(S1)]
+    end,
+    Name = case maps:get(<<"name">>, Raw, undefined) of
+        undefined ->
+            case maps:get(<<"title">>, Raw, undefined) of
+                undefined -> undefined;
+                T -> notice(<<"lyn.json: \"title\" is now \"name\"">>), to_bin(T)
+            end;
+        null -> undefined;
+        N -> to_bin(N)
+    end,
+    Components = to_bin(maps:get(<<"components">>, Raw, <<"ui/components">>)),
     Pages = to_bin(maps:get(<<"pages">>, Raw, <<"ui/pages">>)),
     PublicDir = to_bin(maps:get(<<"public">>, Raw, <<"public">>)),
     CacheDir = to_bin(maps:get(<<"cache">>, Raw, <<".lyn-cache">>)),
@@ -58,13 +74,24 @@ load_file(Dir0) ->
     DbPath = to_bin(env(<<"LYN_DB_PATH">>, maps:get(<<"database">>, Raw, <<"database/app.sqlite">>))),
     Nav = to_bin(maps:get(<<"navigation">>, Raw, <<"spa">>)),
     Bootstrap = case maps:get(<<"bootstrap">>, Raw, undefined) of
-        undefined -> undefined;
+        undefined ->
+            %% The standard place, also when lyn.json doesn't name it
+            case filelib:is_regular(filename:join([Dir, "app", "bootstrap.erl"])) of
+                true -> <<"app/bootstrap.erl">>;
+                false -> undefined
+            end;
         null -> undefined;
-        B -> to_bin(B)
+        B ->
+            case B of
+                <<"app/", _/binary>> -> ok;
+                _ -> notice(<<"lyn.json: the bootstrap file now goes in app/ (\"bootstrap\": \"app/bootstrap.erl\")">>)
+            end,
+            to_bin(B)
     end,
     Host = to_bin(env(<<"HOST">>, maps:get(<<"host">>, Raw, <<"127.0.0.1">>))),
     Port = parse_int(env(<<"PORT">>, maps:get(<<"port">>, Raw, 8080)), 8080),
-    Secret0 = to_bin(env(<<"LYN_SECRET">>, maps:get(<<"secret">>, Raw, <<>>))),
+    %% (`lyn new` writes APP_KEY, as in every Lyn port; LYN_SECRET is the older name)
+    Secret0 = to_bin(env(<<"LYN_SECRET">>, maps:get(<<"secret">>, Raw, env(<<"APP_KEY">>, <<>>)))),
     Secret = case Secret0 of
         <<>> -> ensure_secret(Dir, IsProd);
         S -> S
@@ -120,8 +147,19 @@ load_file(Dir0) ->
         service_secret = ServiceSecret,
         trusted_proxies = Proxies,
         csp = Csp,
-        extra = Raw
+        extra = Raw,
+        name = Name,
+        components = Components
     }.
+
+%% Says once (per Erlang node) that a project uses an older key or folder
+notice(Text) ->
+    case persistent_term:get({?MODULE, notice, Text}, false) of
+        true -> ok;
+        false ->
+            persistent_term:put({?MODULE, notice, Text}, true),
+            io:format(standard_error, "~ts~n", [Text])
+    end.
 
 load_dotenv(Path) ->
     case file:read_file(Path) of
@@ -150,7 +188,9 @@ parse_env_line(Line0) ->
                     case os:getenv(K) of
                         false -> os:putenv(K, V);
                         _ -> ok
-                    end;
+                    end,
+                    Keys = persistent_term:get({?MODULE, dotenv_keys}, []),
+                    persistent_term:put({?MODULE, dotenv_keys}, lists:usort([list_to_binary(K) | Keys]));
                 _ ->
                     ok
             end
@@ -169,6 +209,31 @@ unquote(Bin) ->
             end;
         true -> Bin
     end.
+
+%% The variables that .env files set (Studio's Environment section)
+dotenv_keys() ->
+    persistent_term:get({?MODULE, dotenv_keys}, []).
+
+%% A variable's full value, if a .env file set it
+dotenv_value(Key) when is_binary(Key) ->
+    case lists:member(Key, dotenv_keys()) of
+        true -> env(Key);
+        false -> undefined
+    end;
+dotenv_value(_) -> undefined.
+
+%% Every .env variable with the middle of its value hidden: `base…f3`
+env_masked() ->
+    [begin
+         V = case env(K) of undefined -> <<>>; Val -> Val end,
+         Len = string:length(V),
+         Masked = if
+             Len =:= 0 -> <<>>;
+             Len =< 6 -> binary:copy(<<"•"/utf8>>, Len);
+             true -> iolist_to_binary([string:slice(V, 0, 4), <<"…"/utf8>>, string:slice(V, Len - 2)])
+         end,
+         #{<<"key">> => K, <<"value">> => Masked, <<"masked">> => true}
+     end || K <- dotenv_keys()].
 
 env(Key) ->
     env(Key, undefined).

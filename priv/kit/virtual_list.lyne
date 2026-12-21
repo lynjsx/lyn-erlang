@@ -1,0 +1,32 @@
+%% High-performance virtualized list: only the visible rows (plus `overscan` above and below) are drawn, so a list of
+%% 10,000+ items scrolls smoothly.
+%%
+%%   <VirtualList items={Rows} rowHeight={36} height={420} labelKey={<<"name">>} />
+
+-component.
+virtual_list(Props) ->
+    Items = maps:get(<<"items">>, Props, []),
+    RowHeight = max(1, maps:get(<<"rowHeight">>, Props, 36)),
+    Height = max(RowHeight, maps:get(<<"height">>, Props, 420)),
+    Overscan = max(0, maps:get(<<"overscan">>, Props, 6)),
+    LabelKey = maps:get(<<"labelKey">>, Props, <<"name">>),
+    ScrollTop = state(0),
+    Count = length(Items),
+    First = max(0, (ScrollTop div RowHeight) - Overscan),
+    Shown = (Height div RowHeight) + 2 * Overscan + 1,
+    Visible = lists:sublist(Items, First + 1, Shown),
+    Indexed = lists:zip(lists:seq(First, First + length(Visible) - 1), Visible),
+    <div style={<<"position:relative;overflow-y:auto;border:1px solid #e2e8f0;border-radius:10px;background:#fff;font:14px/1.4 ui-sans-serif,system-ui,sans-serif;height:", (integer_to_binary(Height))/binary, "px">>}
+         onScroll={fun(E) -> ScrollTop := round(E.target.scrollTop) end}>
+        <div style={<<"position:relative;height:", (integer_to_binary(Count * RowHeight))/binary, "px">>}>
+            {[<div key={I}
+                   style={<<"position:absolute;left:0;right:0;display:flex;align-items:center;padding:0 14px;border-bottom:1px solid #f1f5f9;box-sizing:border-box;top:",
+                            (integer_to_binary(I * RowHeight))/binary, "px;height:", (integer_to_binary(RowHeight))/binary, "px">>}>
+                  <span style="color:#94a3b8;width:56px;font-size:12px">{I + 1}</span>
+                  <span>{case Item of
+                      #{} -> maps:get(LabelKey, Item, <<"">>);
+                      _ -> Item
+                  end}</span>
+              </div> || {I, Item} <- Indexed]}
+        </div>
+    </div>.
