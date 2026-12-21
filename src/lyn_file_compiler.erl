@@ -9,6 +9,7 @@
 
 -export([
     compile_source/2,
+    parse_source/2,
     compile_file/2,
     compile_and_load/2,
     load_compiled/1,
@@ -33,24 +34,8 @@ compile_and_load(Source, Opts) ->
     Compiled.
 
 compile_source(Source, Opts) when is_binary(Source) ->
-    File = to_bin(maps:get(file, Opts, <<"<eval>.lyne">>)),
-    Root = to_bin(maps:get(root, Opts, <<".">>)),
-    DefaultMod = maps:get(module, Opts, derive_module_name(Root, File)),
-
-    %% 1. Extract JSX trees into `'__lyn_jsx_N__'` placeholders preserving line numbers
-    {Template, JsxNodes0} = lyn_jsx_parser:extract(Source, File),
-    JsxNodes = parse_jsx_expressions(JsxNodes0, File),
-
-    %% 2. Token-rewrite (`Var := Expr`, `Obj.field`, `Obj.method(...)`) and parse Erlang forms
-    Forms = lyn_token_rewrite:parse_forms(Template, File),
-
-    %% 3. Separate module attributes, records/exports, and annotated functions
-    {ModName, PreambleForms, AnnotatedFns} = collect_forms(Forms, DefaultMod, File),
-    ModBin = atom_to_binary(ModName, utf8),
-
-    %% 4. Identify components vs server functions
-    {CompMap0, ServerFnMap} = classify_functions(AnnotatedFns, ModBin, JsxNodes),
-    CompMap = CompMap0#{functions => [{N, A} || #{name := N, arity := A} <- AnnotatedFns]},
+    #{file := File, module := ModName, module_bin := ModBin, preamble := PreambleForms, functions := AnnotatedFns,
+      jsx_nodes := JsxNodes, comp_map := CompMap, server_fns := ServerFnMap} = parse_source(Source, Opts),
 
     %% 5. Erlang's own check of names and variables, on what was written
     lyn_check:lint(ModName, PreambleForms, AnnotatedFns, JsxNodes, File),
@@ -104,6 +89,30 @@ compile_source(Source, Opts) when is_binary(Source) ->
         debug_js => DebugJs,
         meta => Meta
     }.
+
+%% Steps 1 to 4 of compiling a file: what it declares, as the compiler reads it (Lyn Studio's component graph
+%% reads files this way too)
+parse_source(Source, Opts) when is_binary(Source) ->
+    File = to_bin(maps:get(file, Opts, <<"<eval>.lyne">>)),
+    Root = to_bin(maps:get(root, Opts, <<".">>)),
+    DefaultMod = maps:get(module, Opts, derive_module_name(Root, File)),
+
+    %% 1. Extract JSX trees into `'__lyn_jsx_N__'` placeholders preserving line numbers
+    {Template, JsxNodes0} = lyn_jsx_parser:extract(Source, File),
+    JsxNodes = parse_jsx_expressions(JsxNodes0, File),
+
+    %% 2. Token-rewrite (`Var := Expr`, `Obj.field`, `Obj.method(...)`) and parse Erlang forms
+    Forms = lyn_token_rewrite:parse_forms(Template, File),
+
+    %% 3. Separate module attributes, records/exports, and annotated functions
+    {ModName, PreambleForms, AnnotatedFns} = collect_forms(Forms, DefaultMod, File),
+    ModBin = atom_to_binary(ModName, utf8),
+
+    %% 4. Identify components vs server functions
+    {CompMap0, ServerFnMap} = classify_functions(AnnotatedFns, ModBin, JsxNodes),
+    CompMap = CompMap0#{functions => [{N, A} || #{name := N, arity := A} <- AnnotatedFns]},
+    #{file => File, module => ModName, module_bin => ModBin, preamble => PreambleForms, functions => AnnotatedFns,
+      jsx_nodes => JsxNodes, comp_map => CompMap, server_fns => ServerFnMap}.
 
 load_compiled(#{file := File} = Compiled) ->
     {Mod, Bin} = beam(Compiled),
