@@ -1,0 +1,109 @@
+# Project structure and lyn.json
+
+Every Lyn port (PHP, Go, Python, Ruby, Erlang and the rest) uses the same project layout and the same `lyn.json`
+keys, so a Lyn app looks the same whatever language runs it. This page is the same in every port; only the
+code-entry file and the module syntax change. In lyn-erlang the code entry is `app/bootstrap.erl`, and modules
+are named after their file unless the file says `-module(...)`.
+
+## The layout
+
+`lyne new my-app` creates:
+
+```text
+my-app/
+├── lyn.json              the project's settings (below)
+├── .env                  APP_ENV, APP_KEY (random), APP_NAME; never committed
+├── .gitignore            .env, the cache, database/*.sqlite
+├── ui/
+│   ├── pages/            pages: ui/pages/index.lyne is /, ui/pages/layout.lyne wraps them
+│   └── components/       components the pages use
+├── public/               static files (images, CSS, favicon), served as they are
+├── database/
+│   ├── app.sqlite        the default SQLite database (created on first use, gitignored)
+│   └── migrations/       migrations, run in file-name order
+├── app/                  server code in Erlang (.erl modules), with the bootstrap: app/bootstrap.erl
+└── tests/                optional
+```
+
+Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every
+`.lyne` file under a source folder belongs to the project, and every `.erl` file under `app/` is compiled and
+loaded at the start (the bootstrap runs on its own, first).
+
+## lyn.json
+
+```json
+{
+    "name": "My App",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "spa",
+    "bootstrap": "app/bootstrap.erl",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
+}
+```
+
+Every key may be left out; the default is used then. `lyne new` writes them all so they are easy to find and
+change. Paths are relative to the folder lyn.json is in (absolute paths work too).
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
+| `sources` | The source folders. Erlang has no namespaces, so a list (`["ui"]`); an object (`{"ui": "..."}`, as other ports write it) is read as its keys | `["ui"]` |
+| `pages` | The pages folder | `ui/pages` |
+| `components` | The components folder: where Studio's UI kit, `lyne make:component` and the CRUD generator put components | `ui/components` |
+| `public` | Static files, served as they are (never dotfiles) | `public` |
+| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
+| `bootstrap` | The module every entry point runs first (`init/1`, or `init/0`): `.env`, the database, auth, the Admin Console, queues | `app/bootstrap.erl` when that file exists |
+| `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | `database/app.sqlite` |
+| `migrations` | The migrations folder: `lyne migrate`, `lyne make:migration`, Studio's Migrations tab | `database/migrations` |
+| `port` | The port `lyne serve` listens on unless `--port` is given | `8080` |
+
+lyn-erlang reads more keys that only it has (`env`, `studio`, `admin`, `hotReload`, `secret`, `trustedProxies`,
+`limits`, `services`, `mail`, `storage`, `storageDir`, ...); see the guides. `.env`'s `LYN_DB_PATH` points the
+default database at another file.
+
+## Folder names and case
+
+The standard folders are lowercase: `ui/pages`, `ui/components`. Erlang has no rule against that: module names
+are lowercase atoms, and a component's file is named after it in snake case (`ui/components/card.lyne` has
+`card/1`, used as `<Card />`).
+
+## Compatibility
+
+Projects made before this layout keep working unchanged:
+
+- `lib/` (the older place of the app's `.erl` modules) is still compiled and loaded, and a bootstrap file
+  outside `app/` (`"bootstrap": "bootstrap.erl"`) still runs.
+- `"title"` still names the app when `"name"` isn't there.
+- Each of these prints one line naming the new key or folder, once per start:
+  `lyn.json: "title" is now "name"`,
+  `lyn.json: the bootstrap file now goes in app/ ("bootstrap": "app/bootstrap.erl")`,
+  `lib/ is now app/: move the app's Erlang modules there`.
+- `LYN_SECRET` still sets the secret; `APP_KEY` (what `lyne new` writes into `.env`) is used when it isn't set.
+
+`lyne new` only writes the standard layout.
+
+## What `lyne new` writes
+
+`lyn.json` with every key above, `.env` with a random `APP_KEY` (64 hex digits), `.gitignore`,
+`app/bootstrap.erl`, `ui/pages/layout.lyne`, `ui/pages/index.lyne`, `ui/components/counter.lyne`,
+`public/style.css` and `database/migrations/` (with a `.gitkeep`). lyn-erlang has one preset.
+
+The app's name comes from its folder: `lyne new my-shop` names it "My Shop" in `lyn.json` and `.env`.
+
+## Upgrading an existing project
+
+Nothing has to change. To use the standard layout:
+
+1. Move `bootstrap.erl` to `app/bootstrap.erl` and set `"bootstrap": "app/bootstrap.erl"` (or leave the key
+   out: that file is found by itself).
+2. Move the modules in `lib/` to `app/`.
+3. Rename `"title"` to `"name"`, and add the keys you want: `components`, `database`, `migrations`, `port`.
+4. A database under `data/` can stay where it is (`"database": "data/app.sqlite"`), or move to
+   `database/app.sqlite`.

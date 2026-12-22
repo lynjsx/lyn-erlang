@@ -1,6 +1,6 @@
 # Jobs and schedules
 
-Both are set up in `bootstrap.erl`, which every process of the app runs.
+Both are set up in `app/bootstrap.erl`, which every process of the app runs.
 
 ## Jobs
 

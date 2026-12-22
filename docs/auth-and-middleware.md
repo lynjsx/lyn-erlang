@@ -46,7 +46,7 @@ login_page() ->
 
 ### A removed or demoted user loses access at once
 
-Tell Lyn in `bootstrap.erl` how to read the user. It then does so on every request; without it, the session keeps the user as they were at sign-in.
+Tell Lyn in `app/bootstrap.erl` how to read the user. It then does so on every request; without it, the session keeps the user as they were at sign-in.
 
 ```erlang
 lyn_auth:set_user_loader(fun(#{<<"id">> := Id}) ->
@@ -119,7 +119,7 @@ Ask with `can(<<"posts.write">>)` in a component, `lyn_permissions:require(<<"po
 {"oauth": {"github": {"client_id": "...", "client_secret": "...", "redirect_uri": "https://example.com/_lyn/oauth/github/callback"}}}
 ```
 
-Link to `/_lyn/oauth/github/redirect`. Google, GitHub, Discord and Microsoft are known; others give `auth_url`, `token_url` and `userinfo_url`. Decide in `bootstrap.erl` which user of yours it is:
+Link to `/_lyn/oauth/github/redirect`. Google, GitHub, Discord and Microsoft are known; others give `auth_url`, `token_url` and `userinfo_url`. Decide in `app/bootstrap.erl` which user of yours it is:
 
 ```erlang
 lyn_oauth:set_callback_handler(fun(_Provider, #{user := Profile}) ->

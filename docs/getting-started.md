@@ -14,13 +14,17 @@ Open http://127.0.0.1:8080, and http://127.0.0.1:8080/_lyn/studio for [Studio](s
 
 ```text
 hello_app/
-├── lyn.json              settings
-├── bootstrap.erl         optional: init/1 runs once at the start ("bootstrap" in lyn.json)
-├── database/migrations/
-├── lib/                  your own .erl modules, loaded at the start
+├── lyn.json              settings (see project-structure.md)
+├── .env                  APP_KEY (random), APP_NAME; not committed
+├── app/
+│   └── bootstrap.erl     init/1 runs once at the start; your other .erl modules go here too
+├── database/
+│   ├── app.sqlite        the default database, made on first use
+│   └── migrations/
 ├── public/style.css      served from /
 └── ui/
     ├── components/
+    │   └── counter.lyne  <Counter />
     └── pages/
         ├── layout.lyne   around every page
         └── index.lyne    /

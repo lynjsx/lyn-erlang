@@ -10,14 +10,15 @@ export LYN_SECRET="$(openssl rand -hex 32)"     # needed; keep it, or everybody 
 export LYN_SERVICE_SECRET="$(openssl rand -hex 32)"   # only with services
 ```
 
-Production doesn't start without a `LYN_SECRET` of 32 characters or more. Debug pages, hot reloading and Studio are off there whatever `lyn.json` says, and the admin console is off until `LYN_ADMIN=1`. Sessions, access tokens, file links, live grants, services and the console each sign with a key of their own, made from the secret: a token for one is worth nothing for another.
+Production doesn't start without a `LYN_SECRET` (or the `APP_KEY` that `lyne new` writes into `.env`) of 32 characters or more. Debug pages, hot reloading and Studio are off there whatever `lyn.json` says, and the admin console is off until `LYN_ADMIN=1`. Sessions, access tokens, file links, live grants, services and the console each sign with a key of their own, made from the secret: a token for one is worth nothing for another.
 
 | Variable | For |
 |----------|-----|
 | `LYN_ENV=prod` | production; `lyne serve --prod` and `dist/server` set it |
 | `LYN_SECRET` | everything that is signed |
 | `LYN_SERVICE_SECRET` | calls between services |
-| `LYN_ADMIN`, `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_EMAIL` | [the admin console](admin.md) |
+| `LYN_ADMIN`, `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_EMAIL`, `LYN_ADMIN_USER`, `LYN_ADMIN_HOSTS` | [the admin console](admin.md) |
+| `LYN_STUDIO_HOSTS` | host names [Studio](studio.md) answers to besides localhost |
 | `LYN_SESSION_SECURE=0` | production without HTTPS |
 | `HOST`, `PORT`, `LYN_DB_PATH`, `REDIS_URL`, `MERCURE_URL`, `MERCURE_JWT` | addresses |
 

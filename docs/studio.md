@@ -1,8 +1,32 @@
 # Lyn Studio (`/_lyn/studio`)
 
-`lyne dev`, then http://127.0.0.1:8080/_lyn/studio: pages, routes and functions, the component graph, a form to call functions, the database with an SQL field, jobs, recent requests with their times, signing in as a test user, and a page generated from a table.
+`lyne dev`, then http://127.0.0.1:8080/_lyn/studio. Studio is the same page, with the same API, in every Lyn port
+(`priv/ui/studio.html`, a copy of lyn-php's, never edited here). Its tabs:
 
-It is for development on this computer only. Production has none. It refuses other computers, requests through a proxy, other host names than `localhost` and `127.0.0.1`, and calls from other sites' pages. From elsewhere, use a tunnel:
+| Tab | What it shows and does |
+|-----|------------------------|
+| Overview | Counts of files, components, pages, endpoints and functions, the last compile, the database, `.env` (values masked; reveal one), the cache's keys |
+| Routes | Pages with their layouts, endpoints, server functions with their callers, services; a playground that calls a function through `/_lyn/rpc` |
+| Components | The component graph (below) |
+| Auth | Sign in as another account of the `users` table (and back), each route's guards, the global and built-in middleware |
+| Database | Tables with their columns and rows (secret columns included: it is your development database), an SQL field (one read-only `SELECT` unless "Allow write queries" is ticked), migrations: run and roll back |
+| Queue | Pending, failed and running jobs: run some, retry, forget |
+| Profiler | Recent requests with their time, queries, parameters and answer (secrets redacted) |
+| UI Kit | Add the kit's components (DataTable, Pagination, VirtualList, CrudPanel) to `ui/components`; browse, preview and install components from a GitHub repository (`lynjsx/erlang-components` unless you name another); generate a CRUD page; export a component as a `lyn-ui/v1` bundle and install one |
+| Diagnostics | What `lyne check` finds |
+
+It is for development on this computer only. Production has none (unless the app turns it on with
+`lyn_studio:configure(#{in_production => true, guard => fun(Req) -> ... end})`). It refuses:
+
+- Host names other than `localhost`, `*.localhost` and IP addresses, unless `LYN_STUDIO_HOSTS` (or
+  `lyn_studio:configure(#{allowed_hosts => [...]})`) names them. A page on another site can't reach it through DNS
+  rebinding.
+- Requests that say another site sent them (`Sec-Fetch-Site: cross-site`, or an `Origin` that isn't this host).
+- Other computers, and requests through a proxy. A guard (`lyn_studio:configure(#{guard => Fun})`) replaces this
+  check; only `true` from it lets a request in.
+- Changes without `POST` and the header `X-Lyn-Studio: 1`, which only Studio's own page sends.
+
+From elsewhere, use a tunnel:
 
 ```bash
 ssh -L 8080:127.0.0.1:8080 yourserver
@@ -52,4 +76,4 @@ A component's `id` is `module:function`, as in Routes and in errors. A tag is fo
   problems:   [{ file, line, message }] }
 ```
 
-`kind` is `page`, `layout` or `component`. A context's `kind` is `client` and its `id` is `client:key`: Lyn Erlang has one kind of context, which the server can give a value and the page shares. Every Lyn port answers in this shape and draws it with the same view, `priv/studio-graph.js`.
+`kind` is `page`, `layout` or `component`. A context's `kind` is `client` and its `id` is `client:key`: Lyn Erlang has one kind of context, which the server can give a value and the page shares. Every Lyn port answers in this shape and draws it with the same view, `priv/ui/studio-graph.js`.

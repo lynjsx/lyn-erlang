@@ -9,7 +9,7 @@ lyn_cache:forget(<<"greeting">>),
 Stats.
 ```
 
-In memory unless `bootstrap.erl` chooses another place:
+In memory unless `app/bootstrap.erl` chooses another place:
 
 ```erlang
 lyn_cache:use_driver({file, <<".lyn-cache/cache">>}),
