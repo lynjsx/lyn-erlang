@@ -4,7 +4,7 @@
 
 %% The checks Studio and the Admin Console make first: Host (DNS rebinding), Origin, where the request came from.
 
-req(Headers) -> lyn_request:new(#{method => <<"GET">>, path => <<"/_lyn/studio">>, headers => Headers}).
+req(Headers) -> lyn_request:new(#{method => <<"GET">>, path => <<"/_lyn/studio">>, headers => Headers, remote_ip => <<"127.0.0.1">>}).
 
 host_name_test() ->
     [?assertEqual({Raw, Want}, {Raw, lyn_devguard:host_name(Raw)})

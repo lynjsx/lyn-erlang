@@ -2,7 +2,7 @@
 
 **Server-first reactive JSX for Erlang/OTP. No Hex packages, no Node.js build step.**
 
-Write web apps in `.lyne` files: Erlang with markup. The server draws every page; components with state or handlers also run in the browser, the others send no JavaScript. Version 0.2.0, for Erlang/OTP 27 and newer.
+Write web apps in `.lyne` files: Erlang with markup. The server draws every page; components with state or handlers also run in the browser, the others send no JavaScript. Version 0.2.1, for Erlang/OTP 27 and newer.
 
 In the box: server functions, live updates, sessions, permissions, OAuth, SQLite with a query builder, migrations and models, cache, jobs, schedules, mail, file storage (disk or S3), services, an admin console, hot reloading, Studio and a language server.
 
@@ -24,9 +24,11 @@ tickets() ->
 
 ## Quick Start
 
-You need Erlang/OTP 27 or newer, `rebar3`, a C compiler and SQLite's headers.
+You need Erlang/OTP 27 or newer, `rebar3`, a C compiler and SQLite's headers. Lyn Erlang isn't on Hex: you use it from a clone.
 
 ```bash
+git clone https://github.com/lynjsx/lyn-erlang
+cd lyn-erlang
 rebar3 compile
 ./bin/lyne new ../my_app
 cd ../my_app

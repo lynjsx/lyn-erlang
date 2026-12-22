@@ -12,112 +12,125 @@
 -include("lyn.hrl").
 
 -export([host_name/1, host_header/1, allowed_hosts/2, host_problem/3, origin_problem/1, cross_site/1, fetch_site/1, own_page/1,
-         loopback/1, is_ip/1, local/1, remote_header/1, reason/1, local_host/1, asks_for_this_computer/1,
+         loopback/1, is_ip/1, local/1, developer/1, remote_header/1, reason/1, local_host/1, asks_for_this_computer/1,
          header_name/1, names_address/1]).
 
-%% Headers in which proxies and tunnels name the visitor's address, the ones they are likeliest to write first. lyn-php
-%% (src/Http/LocalVisitor.php) and lyn-hmr read the same ones.
--define(ADDRESS_HEADERS, [<<"x-forwarded-for">>, <<"x-real-ip">>, <<"cf-connecting-ip">>, <<"true-client-ip">>,
-                          <<"x-client-ip">>, <<"x-cluster-client-ip">>, <<"fly-client-ip">>]).
+%% How the names of the headers end in which tunnels and proxies pass on the visitor's address (X-Forwarded-For,
+%% X-Original-Forwarded-For, CF-Connecting-IP...), in the order they are looked at. Forwarded and X-Forwarded-Host are
+%% read apart. lyn-php (src/Http/LocalVisitor.php) and lyn-hmr read the same ones.
+-define(ADDRESS_HEADERS, [<<"forwarded-for">>, <<"real-ip">>, <<"connecting-ip">>, <<"client-ip">>]).
 
 %% ---------------------------------------------------------------------------------------------
 %% This computer
 
+%% From this computer, under one of its names: another name may be a website's that points here (DNS rebinding).
+-spec developer(#lyn_req{}) -> boolean().
+developer(Req) -> local(Req) andalso asks_for_this_computer(Req).
+
 %% Whether a request comes from this computer, for what only the developer may use.
 %%
 %% A connection from 127.0.0.1 isn't enough: a tunnel (ngrok, cloudflared) or a reverse proxy runs on this computer too,
-%% and connects from 127.0.0.1 for a visitor anywhere. Most say whom they connect for in a header, so every address in
-%% such a header has to be this computer's as well, and X-Forwarded-Host, when sent, a name of this computer or the
-%% Host itself. Headers can only make a visitor less local: one who connects from elsewhere and sends
-%% `X-Forwarded-For: 127.0.0.1` stays remote. The address that connected is the peer, never one that trustedProxies
-%% took from a header.
+%% and connects from there for visitors anywhere. Most say in a header whom they connect for, so every address in such a
+%% header has to be this computer's as well. Headers only ever make a visitor less local, and trustedProxies has no say:
+%% what counts is the address that connected. Without a known one nobody can say who it is.
 %%
-%% What passes on no address can't be told from a browser here: raw TCP (`ssh -R`, `ngrok tcp`, a router's port
-%% forward), and a proxy that isn't set to send X-Forwarded-For, such as nginx with only `proxy_pass`.
+%% What passes on no address can't be told from a browser here: raw TCP (`ssh -R`, `ngrok tcp`, a port forwarded in a
+%% router), and a proxy that isn't set to send X-Forwarded-For, such as nginx with only `proxy_pass`.
 -spec local(#lyn_req{}) -> boolean().
-local(#lyn_req{} = Req) ->
-    loopback(peer(Req)) andalso remote_header(Req) =:= undefined.
-
-peer(#lyn_req{peer = undefined, remote_ip = Ip}) -> Ip;
-peer(#lyn_req{peer = Peer}) -> Peer.
+local(#lyn_req{peer = Peer} = Req) ->
+    is_binary(Peer) andalso loopback(Peer) andalso remote_header(Req) =:= undefined.
 
 %% The first header that says the request was made for someone elsewhere, as "Name: value", or `undefined`. Every
-%% spelling of a name counts (X_Forwarded_For, X.Forwarded.For: other servers fold them into X-Forwarded-For), and
-%% every header sent under it. In a fixed order, the plain spelling first.
+%% spelling of a name counts, and every header sent under it, in a fixed order, the plain spelling first.
 -spec remote_header(#lyn_req{}) -> binary() | undefined.
 remote_header(#lyn_req{headers = Headers} = Req) ->
     Host = host_name(host_header(Req)),
-    Named = lists:sort([{rank(N), Raw =/= N, Raw, N, V} || {Raw0, V} <- maps:to_list(Headers), is_binary(V),
-                        Raw <- [to_bin(Raw0)], N <- [header_name(Raw)]]),
-    first_remote(Named, Host).
+    Sent = lists:sort([{rank(header_name(Raw)), Raw, V} || {Raw, V} <- maps:to_list(Headers)]),
+    case [shown(header_name(Raw), V) || {_, Raw, V} <- Sent, trim(V) =/= <<>>, is_remote(Raw, header_name(Raw), V, Host)] of
+        [First | _] -> First;
+        [] -> undefined
+    end.
 
-first_remote([], _Host) -> undefined;
-first_remote([{_, _, Raw, N, V0} | Rest], Host) ->
-    V = lyn_bytes:trim(V0, " \t"),
+is_remote(Raw, Name, V, Host) ->
     %% (no header has a name with a space: a server that made one of a folded line and the header after it)
-    Remote = V =/= <<>> andalso (has_space(Raw) orelse check(N, V, Host)),
-    case Remote of
-        true -> <<(shown_name(N))/binary, ": ", (shown_value(V))/binary>>;
-        false -> first_remote(Rest, Host)
+    re:run(Raw, <<"\\s">>) =/= nomatch orelse case Name of
+        <<"forwarded">> -> forwarded_elsewhere(V, Host);
+        %% A tunnel that asks for localhost here says in this one which name the visitor used
+        <<"x-forwarded-host">> -> has_other_host(list(V), Host);
+        _ -> names_address(Name) andalso has_remote(list(V))
     end.
 
-check(<<"forwarded">>, V, _Host) -> has_remote(forwarded_for(V));
-%% A tunnel that asks for localhost here tells in this one the name the visitor used
-check(<<"x-forwarded-host">>, V, Host) -> has_other_host(binary:split(V, <<",">>, [global]), Host);
-check(N, V, _Host) -> names_address(N) andalso has_remote(binary:split(V, <<",">>, [global])).
+%% Whether a header of this name tells the visitor's address
+-spec names_address(binary() | string() | atom()) -> boolean().
+names_address(Name0) ->
+    Name = header_name(to_bin(Name0)),
+    Name =:= <<"forwarded">> orelse rank(Name) =< length(?ADDRESS_HEADERS).
 
-%% Whether a header of this name names the visitor's address: one of ADDRESS_HEADERS, also glued to what a server
-%% read before it (a line without a colon, then X-Forwarded-For), or Forwarded
--spec names_address(binary() | string()) -> boolean().
-names_address(Name) ->
-    N = header_name(to_bin(Name)),
-    N =:= <<"forwarded">> orelse lists:any(fun(H) -> suffix_or_same(N, H) end, ?ADDRESS_HEADERS).
+%% Its place among ADDRESS_HEADERS; the others come after them
+rank(Name) -> 1 + length(lists:takewhile(fun(End) -> not ends_with(Name, End) end, ?ADDRESS_HEADERS)).
 
-suffix_or_same(N, H) -> N =:= H orelse suffix(N, H).
-
-rank(N) ->
-    case lists:search(fun({H, _}) -> suffix_or_same(N, H) end, lists:zip(?ADDRESS_HEADERS, lists:seq(1, length(?ADDRESS_HEADERS)))) of
-        {value, {_, I}} -> I;
-        false ->
-            case N of
-                <<"forwarded">> -> 8;
-                <<"x-forwarded-host">> -> 9;
-                _ -> 10
-            end
-    end.
-
-%% A header's name as servers that fold names see it: lowercase, and every character but a letter or a digit is `-`
+%% A header's name as servers that fold names see it: X_Forwarded_For and X.Forwarded.For are X-Forwarded-For to them
 -spec header_name(binary()) -> binary().
 header_name(Name) ->
     << <<(if C >= $A, C =< $Z -> C + 32; C >= $a, C =< $z; C >= $0, C =< $9 -> C; true -> $- end)>> || <<C>> <= Name >>.
 
-has_space(Raw) -> re:run(Raw, <<"\\s">>) =/= nomatch.
+list(V) -> binary:split(V, <<",">>, [global]).
 
-%% Addresses, maybe with a port; anything else ("unknown", "_hidden", more than an address) counts as remote
+%% A list of addresses, each maybe with a port and in quotes. Anything else ("unknown", "_hidden", two addresses) counts
+%% as remote; an empty place says nothing.
 has_remote(Hops) ->
-    lists:any(fun(Hop0) ->
-        Hop = lyn_bytes:trim(Hop0, " \t\""),
-        Address = case re:run(Hop, <<"^(?|\\[([^\\[\\]]+)\\]|([^:\\[\\]]+))(?::\\d+)?\\z">>, [{capture, all_but_first, binary}]) of
+    lists:any(fun(Raw) ->
+        Hop = unquoted(Raw),
+        Address = case re:run(Hop, <<"^(?|\\[([^\\[\\]]+)\\]|([^:\\[\\]]+))(?::\\d+)?\\z">>, [{capture, [1], binary}]) of
             {match, [A]} -> A;
-            %% (a bare IPv6 address, or no address)
-            nomatch -> Hop
+            nomatch -> Hop %% (a bare IPv6 address, or no address)
         end,
         Hop =/= <<>> andalso not loopback(Address)
     end, Hops).
 
 has_other_host(Names, Host) ->
-    lists:any(fun(Name0) ->
-        Name = lyn_bytes:trim(Name0, " \t\""),
-        Name =/= <<>> andalso not local_host(Name) andalso host_name(Name) =/= Host
+    lists:any(fun(Raw) ->
+        Name = unquoted(Raw),
+        Name =/= <<>> andalso not local_host(Name) andalso (Host =:= undefined orelse host_name(Name) =/= Host)
     end, Names).
 
-%% The for= values of a Forwarded header (RFC 7239). A quote the visitor left open takes in what comes after it, the
-%% proxy's own element too, and then isn't an address.
-forwarded_for(V) ->
-    case re:run(V, <<"(?:^|[;,])\\s*for\\s*=\\s*(\"[^\"]*\"|[^;,\\s]*)">>, [caseless, global, {capture, [1], binary}]) of
-        {match, Found} -> [F || [F] <- Found];
-        nomatch -> []
+%% Forwarded (RFC 7239) has to read from end to end as name=value pairs. A visitor sends the first part of it and the
+%% proxy adds the rest, so text after a value, a quote left open or a `for=` after a space could hide the proxy's part.
+forwarded_elsewhere(V, Host) ->
+    case forwarded_pairs(V, []) of
+        error -> true;
+        Pairs ->
+            %% (`for=` and nothing: a proxy that hides the address)
+            For = [case unquoted(A) of <<>> -> <<"unknown">>; _ -> A end || {<<"for">>, A} <- Pairs],
+            has_remote(For) orelse has_other_host([H || {<<"host">>, H} <- Pairs], Host)
     end.
+
+forwarded_pairs(<<>>, Pairs) -> Pairs;
+forwarded_pairs(V, Pairs) ->
+    Pair = <<"^[ \\t;,]*(?:([\\w!#$%&'*+.^`|~-]+)[ \\t]*=[ \\t]*(\"(?:[^\"\\\\]|\\\\.)*\"|[^\\s;,\"\\\\]+)[ \\t]*(?=[;,]|\\z)|\\z)">>,
+    case re:run(V, Pair) of
+        {match, [{0, _}]} -> Pairs;
+        {match, [{0, Len}, N, A]} ->
+            Name = lyn_bytes:lowercase(binary:part(V, N)),
+            Given = re:replace(binary:part(V, A), <<"\\\\(.)">>, <<"\\1">>, [global, {return, binary}]),
+            forwarded_pairs(binary:part(V, Len, byte_size(V) - Len), [{Name, Given} | Pairs]);
+        nomatch -> error
+    end.
+
+%% Without the blanks around it and one pair of quotes. A quote that has no other stays: that is no address.
+unquoted(Raw) ->
+    Text = trim(Raw),
+    case Text of
+        <<$", Rest/binary>> when Rest =/= <<>> ->
+            Inner = byte_size(Rest) - 1,
+            case Rest of
+                <<In:Inner/binary, $">> -> trim(In);
+                _ -> Text
+            end;
+        _ -> Text
+    end.
+
+trim(V) -> lyn_bytes:trim(V, " \t").
 
 %% For a refusal: which header told, when one did. Otherwise nothing.
 -spec reason(#lyn_req{}) -> binary().
@@ -125,38 +138,30 @@ reason(Req) ->
     case remote_header(Req) of
         undefined -> <<>>;
         Header ->
-            Why = case suffix(Header, <<": unknown">>) of
-                true -> <<"which gave another host name or hid the address">>;
-                false -> Header
-            end,
-            <<". This request is from another computer, or came through a proxy or tunnel (", Why/binary,
-              "): open it at localhost, on the port `lyne dev` shows">>
+            <<". This request is from another computer, or came through a tunnel or proxy (", Header/binary,
+              "): open it at localhost, on the port that `lyne dev` shows">>
     end.
 
-shown_name(N) ->
-    iolist_to_binary(lists:join(<<"-">>, [capitalize(P) || P <- binary:split(N, <<"-">>, [global])])).
-
-capitalize(<<C, Rest/binary>>) when C >= $a, C =< $z -> <<(C - 32), Rest/binary>>;
-capitalize(P) -> P.
-
-%% At most 100 characters of it, and only printable ASCII: it goes into a JSON message
-shown_value(V) ->
-    Part = binary:part(V, 0, min(100, byte_size(V))),
-    << <<(if C >= 32, C < 127 -> C; true -> $? end)>> || <<C>> <= Part >>.
+%% At most 100 characters of the value, and only printable ASCII: it goes into a message
+shown(Name, V) ->
+    Words = [[string:uppercase(<<C>>), Rest] || <<C, Rest/binary>> <- binary:split(Name, <<"-">>, [global])],
+    Text = trim(V),
+    Part = binary:part(Text, 0, min(100, byte_size(Text))),
+    iolist_to_binary([lists:join($-, Words), ": ", [if C >= 32, C < 127 -> C; true -> $? end || <<C>> <= Part]]).
 
 %% Whether a Host header names this computer: localhost, *.localhost, 127.0.0.1 or [::1], with any port
 -spec local_host(binary()) -> boolean().
 local_host(Host) ->
     case host_name(Host) of
         undefined -> false;
-        Name -> Name =:= <<"localhost">> orelse suffix(Name, <<".localhost">>) orelse loopback(Name)
+        Name -> Name =:= <<"localhost">> orelse ends_with(Name, <<".localhost">>) orelse loopback(Name)
     end.
 
 %% Every browser and tunnel sends Host; a request without one is a program's on this computer. A name the developer
 %% allowed (LYN_ADMIN_HOSTS) doesn't count: it may be a tunnel's.
 -spec asks_for_this_computer(#lyn_req{}) -> boolean().
 asks_for_this_computer(Req) ->
-    case lyn_bytes:trim(host_header(Req), " \t") of
+    case trim(host_header(Req)) of
         <<>> -> true;
         Host -> local_host(Host)
     end.
@@ -164,23 +169,22 @@ asks_for_this_computer(Req) ->
 %% ---------------------------------------------------------------------------------------------
 %% Host and Origin
 
-%% The name in a Host header, lowercased, without its port or IPv6 brackets: "[::1]:8080" is "::1"
+%% The name in a Host header, lowercased, without its port or IPv6 brackets: "[::1]:8080" is "::1". `undefined` when it
+%% is no name with maybe a port: what is left of `localhost:80@evil.example` or `[::1].evil.example` names nothing.
 -spec host_name(binary()) -> binary() | undefined.
 host_name(Raw) ->
-    Host = lyn_bytes:lowercase(lyn_bytes:trim(Raw, " \t")),
-    case Host of
-        <<>> -> undefined;
-        <<"[", Rest/binary>> ->
-            case binary:split(Rest, <<"]">>) of
-                [<<>>, _] -> undefined;
-                [Name, _] -> Name;
-                [_] -> undefined
+    Host = lyn_bytes:lowercase(trim(Raw)),
+    case re:run(Host, <<"^(?:\\[([^\\[\\]]*)\\](?::\\d*)?|(.*:.*:.*))\\z">>, [{capture, [1, 2], binary}]) of
+        {match, [Bracketed, Bare]} ->
+            Address = <<Bracketed/binary, Bare/binary>>,
+            case inet:parse_ipv6strict_address(binary_to_list(Address)) of
+                {ok, _} -> Address;
+                _ -> undefined
             end;
-        _ ->
-            case length(binary:matches(Host, <<":">>)) of
-                0 -> Host;
-                1 -> case hd(binary:split(Host, <<":">>)) of <<>> -> undefined; N -> N end;
-                _ -> Host %% a bare IPv6 address
+        nomatch ->
+            case re:run(Host, <<"^([\\w\\-\\x80-\\xff][\\w.\\-\\x80-\\xff]*)(?::\\d*)?\\z">>, [{capture, [1], binary}]) of
+                {match, [Name]} -> Name;
+                nomatch -> undefined
             end
     end.
 
@@ -211,13 +215,13 @@ host_problem(Req, Allowed, Open) ->
         {false, []} -> ok;
         _ ->
             %% (blanks only: a NUL is part of the name, and no name has one)
-            case lyn_bytes:trim(Raw, " \t") of
+            case trim(Raw) of
                 %% Every browser sends Host, so a request without one isn't a rebinding page
                 <<>> -> ok;
                 _ ->
                     Name = host_name(Raw),
                     Local = Name =/= undefined andalso
-                        (Name =:= <<"localhost">> orelse suffix(Name, <<".localhost">>) orelse is_ip(Name)),
+                        (Name =:= <<"localhost">> orelse ends_with(Name, <<".localhost">>) orelse is_ip(Name)),
                     case (Name =/= undefined andalso lists:member(Name, Allowed)) orelse (Open andalso Local) of
                         true -> ok;
                         false -> {refused, case Name of undefined -> lyn_bytes:trim(Raw); _ -> Name end}
@@ -227,7 +231,7 @@ host_problem(Req, Allowed, Open) ->
 
 %% A browser says another site sent this, or Sec-Fetch-Site (or one of several) has a value that no browser sends
 cross_site(Req) ->
-    not lists:all(fun(S) -> lists:member(lyn_bytes:trim(S, " \t"), [<<>>, <<"same-origin">>, <<"same-site">>, <<"none">>]) end,
+    not lists:all(fun(S) -> lists:member(trim(S), [<<>>, <<"same-origin">>, <<"same-site">>, <<"none">>]) end,
                   binary:split(fetch_site(Req), <<",">>, [global])).
 
 %% Sec-Fetch-Site in lowercase, `<<>>` without one
@@ -296,9 +300,8 @@ is_ip(Name) ->
         _ -> false
     end.
 
-suffix(Bin, Suffix) ->
-    S = byte_size(Suffix),
-    byte_size(Bin) > S andalso binary:part(Bin, byte_size(Bin) - S, S) =:= Suffix.
+ends_with(Bin, End) ->
+    byte_size(Bin) >= byte_size(End) andalso binary:part(Bin, byte_size(Bin), -byte_size(End)) =:= End.
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> unicode:characters_to_binary(L);

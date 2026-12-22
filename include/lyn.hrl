@@ -1,7 +1,7 @@
 -ifndef(LYN_HRL).
 -define(LYN_HRL, true).
 
--define(LYN_VERSION, <<"0.2.0">>).
+-define(LYN_VERSION, <<"0.2.1">>).
 
 -record(lyn_raw, {
     html = <<>> :: binary()
@@ -47,8 +47,7 @@
     csrf_token = <<>> :: binary(),
     start_us = 0 :: integer(),
     socket = undefined :: term(),
-    %% The address that connected, before trustedProxies made remote_ip the visitor's: whether a request comes from this
-    %% computer is told by this one, never by an address in a header
+    %% The address that connected, before trustedProxies made remote_ip the visitor's (lyn_devguard)
     peer = undefined :: binary() | undefined
 }).
 

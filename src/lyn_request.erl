@@ -30,7 +30,6 @@ new(Map) when is_map(Map) ->
     Body = to_bin(maps:get(body, Map, <<>>)),
     {Json, Form, Files} = parse_body(Headers, Body),
     Query = maps:merge(parse_query(QS), maps:get(query, Map, #{})),
-    Peer = to_bin(maps:get(remote_ip, Map, <<"127.0.0.1">>)),
     #lyn_req{
         method = Method,
         path = Path,
@@ -44,11 +43,11 @@ new(Map) when is_map(Map) ->
         json = maps:get(json, Map, Json),
         form = maps:merge(Form, maps:get(form, Map, #{})),
         files = maps:merge(Files, maps:get(files, Map, #{})),
-        remote_ip = Peer,
-        peer = Peer,
+        remote_ip = to_bin(maps:get(remote_ip, Map, <<"127.0.0.1">>)),
         scheme = to_bin(maps:get(scheme, Map, <<"http">>)),
         host = to_bin(maps:get(host, Map, maps:get(<<"host">>, Headers, <<"127.0.0.1">>))),
         port = maps:get(port, Map, 8080),
+        peer = to_bin(maps:get(remote_ip, Map, undefined)),
         start_us = erlang:monotonic_time(microsecond)
     }.
 

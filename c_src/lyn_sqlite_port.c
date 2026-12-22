@@ -298,11 +298,9 @@ static void lift_limit(sqlite3 *db) {
     sqlite3_progress_handler(db, 0, NULL, NULL);
 }
 
-static void send_db_error(sqlite3 *db, int rc, uint32_t ms) {
+static void send_db_error(sqlite3 *db, int rc) {
     if (rc == SQLITE_INTERRUPT && timed_out) {
-        char msg[80];
-        snprintf(msg, sizeof(msg), "Stopped: it ran longer than %g second(s)", (double)ms / 1000.0);
-        send_error(rc, msg);
+        send_error(rc, "Stopped: the query took too long");
     } else {
         send_error(rc, sqlite3_errmsg(db));
     }
@@ -456,7 +454,7 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
 
     if (rc != SQLITE_DONE) {
         buf_free(&rows);
-        send_db_error(db, rc, ms);
+        send_db_error(db, rc);
         sqlite3_finalize(stmt);
         return;
     }
@@ -537,7 +535,7 @@ static void handle_read(sqlite3 *db, const uint8_t *req, size_t len) {
     if (problem) {
         send_error(SQLITE_MISUSE, problem);
     } else if (rc != SQLITE_DONE) {
-        send_db_error(db, rc, ms);
+        send_db_error(db, rc);
     } else {
         Buf out;
         buf_init(&out);

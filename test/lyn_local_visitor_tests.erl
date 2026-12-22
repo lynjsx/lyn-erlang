@@ -68,9 +68,12 @@ addresses_and_hosts_test() ->
     ?assertNot(lyn_devguard:local(req(<<"192.168.1.20">>, #{<<"x-forwarded-for">> => <<"127.0.0.1">>, <<"host">> => <<"localhost">>}))),
     ?assertNot(lyn_devguard:local(req(<<>>, #{}))),
     ?assert(lyn_devguard:local(req(<<"::1">>, #{}))),
-    %% A request made by hand, without the connection's address: its remote_ip counts
-    ?assert(lyn_devguard:local(#lyn_req{remote_ip = <<"127.0.0.1">>})),
-    ?assertNot(lyn_devguard:local(#lyn_req{remote_ip = <<"203.0.113.9">>})).
+    %% The connection's address isn't known: nobody can say who it is
+    ?assertNot(lyn_devguard:local(#lyn_req{remote_ip = <<"127.0.0.1">>})),
+    %% Host is read whole
+    [?assertEqual({H, false, undefined}, {H, lyn_devguard:local_host(H), lyn_devguard:host_name(H)})
+     || H <- [<<"[::1].evil.example">>, <<"[::1]x">>, <<"localhost:80@evil.example">>, <<"localhost:80:evil.localhost">>, <<"evil.example/a.localhost">>,
+              <<"localhost, evil.example">>, <<"localhost:http">>, <<"a b.localhost">>, <<"localhost", 0>>, <<"[localhost]">>, <<".localhost">>]].
 
 tunnels_and_this_computer_test() ->
     [begin
@@ -97,6 +100,9 @@ every_spelling_test() ->
     ?assertNot(lyn_devguard:local(lyn_request:new(#{headers => [{<<"Forwarded">>, <<"for=127.0.0.1">>}, {<<"forwarded">>, <<"for=203.0.113.9">>}]}))),
     ?assertNot(local(#{<<"X_Forwarded_Host">> => ?TUNNEL_NAME})),
     ?assertEqual(<<"X-Real-Ip: 203.0.113.9">>, remote(#{<<"X_REAL_IP">> => <<"203.0.113.9">>})),
+    %% Any header whose name ends like one of them (nginx's ingress sends the first)
+    [?assertEqual({Name, true, false}, {Name, local(#{Name => <<"127.0.0.1">>}), local(#{Name => <<"203.0.113.9">>})})
+     || Name <- [<<"X-Original-Forwarded-For">>, <<"X-Envoy-Real-IP">>, <<"Fastly-Client-IP">>, <<"DO-Connecting-IP">>]],
     %% Glued to what a server read before it: a line without a colon, then the header
     ?assertNotEqual(undefined, remote(#{<<"x-ax-forwarded-for">> => <<"203.0.113.9">>})),
     ?assertEqual(undefined, remote(#{<<"x-ax-forwarded-for">> => <<"127.0.0.1">>})),
@@ -118,18 +124,25 @@ malformed_values_test() ->
     Remote = [<<"unknown">>, <<"_hidden">>, <<"127.1">>, <<"2130706433">>, <<"[::1">>, <<"::1]">>, <<"[::1]x">>, <<"127.0.0.1:">>,
               <<"127.0.0.1:http">>, <<"127.0.0.1:80:80">>, <<"127.0.0.1 127.0.0.2">>, <<"[127.0.0.1]]">>, <<"[[::1]]">>,
               <<"127.0.0.1", 255>>, <<255, 254>>, <<"127.0.0.1/8">>, <<"::1 , 203.0.113.9">>, <<"0.0.0.0">>,
-              <<"127.0.0.1;for=203.0.113.9">>],
+              <<"127.0.0.1;for=203.0.113.9">>, <<"\"127.0.0.1">>, <<"127.0.0.1\"">>, <<"\"">>, <<"\"\"127.0.0.1\"\"">>],
     [?assertEqual({V, false}, {V, local(#{<<"x-forwarded-for">> => V})}) || V <- Remote],
     Local = [<<>>, <<"  ">>, <<",">>, <<" , ,">>, <<"127.0.0.1:8080">>, <<"[::1]:80">>, <<"[::1]">>, <<"::1">>, <<"localhost">>,
-             <<" 127.0.0.1 , ::1 ">>, <<"\"127.0.0.1\"">>, <<"\"127.0.0.1">>, <<"::ffff:127.0.0.1">>, <<"127.255.255.254">>, <<"\t127.0.0.1\t">>],
+             <<" 127.0.0.1 , ::1 ">>, <<"\"127.0.0.1\"">>, <<"\" ::1 \"">>, <<"::ffff:127.0.0.1">>, <<"127.255.255.254">>, <<"\t127.0.0.1\t">>],
     [?assertEqual({V, true}, {V, local(#{<<"x-forwarded-for">> => V})}) || V <- Local],
-    %% Forwarded: only its for= values, in any case; a quote left open takes in what follows
+    %% Forwarded: name=value pairs from end to end, or it could hide what the proxy added
     [?assertEqual({V, false}, {V, local(#{<<"forwarded">> => V})})
      || V <- [<<"for=unknown">>, <<"for=\"_hidden\"">>, <<"for=127.0.0.1;for=203.0.113.9">>, <<"For = 203.0.113.9">>,
-              <<"proto=http;for=\"127.0.0.1:,">>, <<"for=127.0.0.1, by=1.2.3.4;for=203.0.113.9">>, <<"for=", 255>>]],
+              <<"proto=http;for=\"127.0.0.1:,">>, <<"for=127.0.0.1, by=1.2.3.4;for=203.0.113.9">>, <<"for=", 255>>,
+              <<"for=127.0.0.1 evil">>, <<"for=\"127.0.0.1\"x">>, <<"for=\"127.0.0.1">>, <<"for=\"[::1]:80">>, <<"proto=https for=203.0.113.9">>, <<"for=127.0.0.1;ext=\"a, for=203.0.113.9">>,
+              <<"for=">>, <<"for=\"\"">>, <<"for=\" \"">>, <<"garbage">>, <<"127.0.0.1">>, <<"for=127.0.0.1\\">>, <<"=127.0.0.1">>,
+              %% the name the visitor used
+              <<"proto=https;Host=\"abc.example-tunnel.dev:443\"">>, <<"for=127.0.0.1;host=localhost, host=abc.example-tunnel.dev">>, <<"host=\"localhost:80@evil.example\"">>]],
     [?assertEqual({V, true}, {V, local(#{<<"forwarded">> => V})})
-     || V <- [<<"proto=https">>, <<"for=">>, <<"FOR=127.0.0.1">>, <<"for=\"[::1]:4711\"">>, <<"by=203.0.113.9;for=127.0.0.1">>,
-              <<"for=localhost">>, <<"xfor=203.0.113.9">>, <<"garbage">>, <<"for=\"[::1]:80">>]],
+     || V <- [<<"proto=https">>, <<"FOR=127.0.0.1">>, <<"for=\"[::1]:4711\"">>, <<"by=203.0.113.9;for=127.0.0.1">>,
+              <<"for=localhost">>, <<"xfor=203.0.113.9">>, <<" , ;">>, <<"proto=http;host=localhost:8080">>, <<"host=\"[::1]:80\"">>,
+              <<"ext=\"a\\\"b, for=203.0.113.9\";FOR = \"127.0.0.\\1\" , ,for=[::1]:80;by=203.0.113.9;">>]],
+    ?assert(local(#{<<"host">> => <<"myapp.test:80">>, <<"forwarded">> => <<"for=127.0.0.1;host=myapp.test">>})),
+    ?assertNot(local(#{<<"forwarded">> => <<"for=127.0.0.1;host=myapp.test">>})),
     %% X-Forwarded-Host: a name of this computer, or the one asked for
     Xfh = fun(Host, V) -> local(maps:merge(#{<<"x-forwarded-host">> => V}, case Host of none -> #{}; _ -> #{<<"host">> => Host} end)) end,
     ?assert(Xfh(<<"myapp.test">>, <<"myapp.test:443">>)),
@@ -156,7 +169,7 @@ reason_test() ->
     ?assertEqual(<<>>, lyn_devguard:reason(req(#{}))),
     ?assertEqual(<<>>, lyn_devguard:reason(req(<<"203.0.113.9">>, #{}))),
     ?assertMatch({_, _}, binary:match(lyn_devguard:reason(req(#{<<"x-forwarded-for">> => <<"203.0.113.9">>})), <<"(X-Forwarded-For: 203.0.113.9)">>)),
-    ?assertMatch({_, _}, binary:match(lyn_devguard:reason(req(#{<<"x-forwarded-for">> => <<"unknown">>})), <<"which gave another host name or hid the address">>)),
+    ?assertMatch({_, _}, binary:match(lyn_devguard:reason(req(#{<<"x-forwarded-for">> => <<"unknown">>})), <<"(X-Forwarded-For: unknown)">>)),
     ?assertMatch({_, _}, binary:match(lyn_devguard:reason(req(#{<<"x-forwarded-for">> => <<"127.0.0.1">>, <<"x-forwarded-host">> => ?TUNNEL_NAME})),
                                       <<"(X-Forwarded-Host: abc.example-tunnel.dev)">>)),
     Long = lyn_devguard:reason(req(#{<<"x-forwarded-for">> => binary:copy(<<"9">>, 5000)})),

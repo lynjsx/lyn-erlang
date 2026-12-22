@@ -53,7 +53,7 @@ host_port(#lyn_req{host = Host0}, Default) ->
 %% visitors), under one of its names (not another one, as DNS rebinding would), and not for another site's page.
 -spec dev_access(#lyn_req{}) -> boolean().
 dev_access(Req) ->
-    lyn_devguard:local(Req) andalso lyn_devguard:asks_for_this_computer(Req) andalso not cross_site(Req).
+    lyn_devguard:developer(Req) andalso not cross_site(Req).
 
 refuse() ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Cross-site request refused">>}, 403).

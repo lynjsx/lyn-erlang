@@ -2,7 +2,10 @@
 
 You need Erlang/OTP 27 or newer, `rebar3`, a C compiler and SQLite's headers (`libsqlite3-dev`; macOS has them).
 
+Lyn Erlang isn't on Hex (the package `lyn` there is something else): you use it from a clone.
+
 ```bash
+git clone https://github.com/lynjsx/lyn-erlang
 cd lyn-erlang
 rebar3 compile
 ./bin/lyne new ../hello_app
