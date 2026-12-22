@@ -81,12 +81,12 @@ studio_has_the_graph_test() ->
     Client = lyn_test:new(<<"examples/board">>),
     Page = lyn_test:get(Client, <<"/_lyn/studio">>),
     ok = lyn_test:assert_status(Page, 200),
-    ok = lyn_test:assert_see(Page, <<"data-t=\"graph\"">>),
-    ok = lyn_test:assert_see(Page, <<"window.LynGraph">>),
-    %% Text outside ASCII is written as entities: in a binary it would break the link around the tabs
-    ok = lyn_test:assert_see(Page, <<"&larr; Back to App</a></header>">>),
+    ok = lyn_test:assert_see(Page, <<"data-tab=\"graph\"">>),
+    ok = lyn_test:assert_see(Page, <<"LynGraph.mount">>),
+    %% Text outside ASCII arrives as UTF-8, as written in the shared page
+    ok = lyn_test:assert_see(Page, <<"\x{2190}"/utf8>>),
     %% The view is the same file in every port
-    {ok, Js} = file:read_file("priv/studio-graph.js"),
+    {ok, Js} = file:read_file("priv/ui/studio-graph.js"),
     ok = lyn_test:assert_see(Page, Js),
     Api = lyn_test:get(Client, <<"/_lyn/studio/api/graph">>),
     ok = lyn_test:assert_status(Api, 200),

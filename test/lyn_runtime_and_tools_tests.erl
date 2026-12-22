@@ -28,30 +28,33 @@ studio_and_admin_endpoints_test() ->
     %% Studio overview API
     S3 = lyn_test:get(Client, <<"/_lyn/studio/api/overview">>),
     ok = lyn_test:assert_status(S3, 200),
-    ?assertEqual(true, maps:get(<<"ok">>, maps:get(json, S3))),
-    %% Admin redirects unauthenticated user to login
-    A1 = lyn_test:get(Client, <<"/_lyn/admin">>),
-    ok = lyn_test:assert_status(A1, 302),
-    %% Admin login page loads
-    A2 = lyn_test:get(Client, <<"/_lyn/admin/login">>),
-    ok = lyn_test:assert_status(A2, 200),
-    %% There is no default password
-    SignIn = fun(C, Pass) ->
-        lyn_test:post(C, <<"/_lyn/admin/login">>, #{<<"email">> => <<"admin@test.com">>, <<"password">> => Pass, <<"_csrf">> => maps:get(csrf, C)})
-    end,
+    ?assertMatch(#{<<"framework">> := #{<<"id">> := <<"lyn-erlang">>}, <<"features">> := [_ | _]}, maps:get(json, S3)),
+    Admin = #{headers => #{<<"x-lyn-admin">> => <<"1">>}},
     os:unsetenv("LYN_ADMIN_PASSWORD"),
-    ok = lyn_test:assert_status(SignIn(maps:get(client, A2), <<"admin">>), 403),
-    %% Sign in via POST -> access admin
+    %% With nothing to sign in with, Admin is open to this computer only
+    ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/admin">>), 200),
+    ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/admin">>, #{remote_ip => <<"203.0.113.5">>}), 403),
+    ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/admin/api/schema">>, Admin), 200),
+    %% A password asks for it
+    SignIn = fun(Pass) ->
+        lyn_test:post_json(Client, <<"/_lyn/admin/api/login">>, #{<<"email">> => <<"admin">>, <<"password">> => Pass}, Admin)
+    end,
     os:putenv("LYN_ADMIN_PASSWORD", "a-long-admin-password"),
     try
-        ok = lyn_test:assert_status(SignIn(maps:get(client, A2), <<"admin">>), 401),
-        A3 = SignIn(maps:get(client, A2), <<"a-long-admin-password">>),
-        ok = lyn_test:assert_status(A3, 302),
+        A1 = lyn_test:get(Client, <<"/_lyn/admin">>),
+        ok = lyn_test:assert_status(A1, 200),
+        ok = lyn_test:assert_see(A1, <<"Sign In \x{2014}"/utf8>>),
+        ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/admin/api/schema">>, Admin), 401),
+        ok = lyn_test:assert_status(SignIn(<<"admin">>), 401),
+        A3 = SignIn(<<"a-long-admin-password">>),
+        ok = lyn_test:assert_status(A3, 200),
         A4 = lyn_test:get(maps:get(client, A3), <<"/_lyn/admin">>),
         ok = lyn_test:assert_status(A4, 200),
-        ok = lyn_test:assert_see(A4, <<"Lyn Admin">>)
+        ok = lyn_test:assert_see(A4, <<"Lyn Admin">>),
+        ok = lyn_test:assert_status(lyn_test:get(maps:get(client, A3), <<"/_lyn/admin/api/schema">>, Admin), 200)
     after
-        os:unsetenv("LYN_ADMIN_PASSWORD")
+        os:unsetenv("LYN_ADMIN_PASSWORD"),
+        lyn_rate_limit:reset(<<"lyn_admin_login:127.0.0.1">>)
     end.
 
 lsp_protocol_handlers_test() ->

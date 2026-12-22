@@ -157,33 +157,47 @@ result(R) -> maps:get(<<"result">>, maps:get(json, R)).
 without_env(Names, Fun) ->
     Saved = [{N, os:getenv(N)} || N <- Names],
     [os:unsetenv(N) || N <- Names],
-    try Fun() after [os:putenv(N, V) || {N, V} <- Saved, V =/= false] end.
+    try Fun() after [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved] end.
 
 %% ---------------------------------------------------------------------------------------------
 %% S1, S21: what production starts with
 
 s1_admin_is_off_in_production_test() ->
-    without_env(["LYN_ENV", "LYN_ADMIN", "LYN_SECRET", "LYN_ADMIN_PASSWORD"], fun() ->
+    without_env(["LYN_ENV", "LYN_ADMIN", "LYN_SECRET", "LYN_ADMIN_PASSWORD", "LYN_ADMIN_PASSWORD_HASH", "LYN_ADMIN_EMAIL", "LYN_ADMIN_USER"], fun() ->
         Json = fun(More) -> #{"lyn.json" => [<<"{\"env\": \"production\", \"debug\": true, \"studio\": true, \"hotReload\": true, \"secret\": \"">>, ?SECRET, <<"\"">>, More, <<"}">>]} end,
         with_app(maps:merge(app_files(), Json(<<>>)), fun(C, _) ->
             #{project := #{config := Cfg}} = C,
             ?assertMatch(#lyn_config{admin = false, debug = false, studio = false, hot_reload = false}, Cfg),
-            [?assertEqual(404, status_of(lyn_test:get(C, P))) || P <- [<<"/_lyn/admin">>, <<"/_lyn/admin/login">>, <<"/_lyn/admin/api/meta">>]],
+            [?assertEqual(404, status_of(lyn_test:get(C, P))) || P <- [<<"/_lyn/admin">>, <<"/_lyn/admin/login">>, <<"/_lyn/admin/api/schema">>]],
             ?assertEqual(403, status_of(lyn_test:get(C, <<"/_lyn/studio">>)))
         end),
         with_app(maps:merge(app_files(), Json(<<", \"admin\": true">>)), fun(C, _) ->
-            Page = lyn_test:get(C, <<"/_lyn/admin/login">>),
-            ?assertEqual(200, status_of(Page)),
-            Try = fun(P) -> lyn_test:post(maps:get(client, Page), <<"/_lyn/admin/login">>, #{<<"email">> => <<"a@b.c">>, <<"password">> => P, <<"_csrf">> => maps:get(csrf, maps:get(client, Page))}) end,
-            [?assertEqual(403, status_of(Try(P))) || P <- [<<"admin">>, <<>>]],
+            ?assertEqual(200, status_of(lyn_test:get(C, <<"/_lyn/admin/login">>))),
+            H = #{headers => #{<<"x-lyn-admin">> => <<"1">>}},
+            Try = fun(Client, P) -> lyn_test:post_json(Client, <<"/_lyn/admin/api/login">>, #{<<"email">> => <<"admin">>, <<"password">> => P}, H) end,
+            Reset = fun() ->
+                lyn_rate_limit:reset(<<"lyn_admin_login:127.0.0.1">>),
+                lyn_rate_limit:reset(<<"lyn_admin_login_account:", (binary:encode_hex(crypto:hash(sha256, <<"admin">>), lowercase))/binary>>)
+            end,
+            Reset(),
+            %% Nothing to sign in with, and nothing open without it: production asks for admin.access
+            ?assertEqual(400, status_of(Try(C, <<"admin">>))),
+            ?assertEqual(401, status_of(lyn_test:get(C, <<"/_lyn/admin/api/schema">>, H))),
+            %% A short password doesn't count
             os:putenv("LYN_ADMIN_PASSWORD", "short"),
-            ?assertEqual(403, status_of(Try(<<"short">>))),
+            ?assertEqual(400, status_of(Try(C, <<"short">>))),
             os:putenv("LYN_ADMIN_PASSWORD", "correct horse battery"),
-            lyn_rate_limit:reset(<<"admin-login:127.0.0.1">>),
-            ?assertEqual([401, 401, 401, 401, 401, 429, 429], [status_of(Try(<<"guess">>)) || _ <- lists:seq(1, 7)]),
-            ?assertEqual(429, status_of(Try(<<"correct horse battery">>))),
-            lyn_rate_limit:reset(<<"admin-login:127.0.0.1">>),
-            ?assertEqual(302, status_of(Try(<<"correct horse battery">>)))
+            Reset(),
+            ?assertEqual(lists:duplicate(10, 401) ++ [429], [status_of(Try(C, <<"guess">>)) || _ <- lists:seq(1, 11)]),
+            Limited = Try(C, <<"correct horse battery">>),
+            ?assertEqual(429, status_of(Limited)),
+            ?assertMatch(#{<<"retry-after">> := _}, maps:get(headers, Limited)),
+            Reset(),
+            %% The call needs X-Lyn-Admin
+            ?assertEqual(403, status_of(lyn_test:post_json(C, <<"/_lyn/admin/api/login">>, #{<<"email">> => <<"admin">>, <<"password">> => <<"correct horse battery">>}))),
+            In = Try(C, <<"correct horse battery">>),
+            ?assertEqual(200, status_of(In)),
+            ?assertEqual(200, status_of(lyn_test:get(maps:get(client, In), <<"/_lyn/admin/api/schema">>, H)))
         end)
     end).
 
@@ -325,57 +339,40 @@ s13_the_app_says_who_the_user_is_now_test() ->
 %% S8: text from the database in the admin console
 
 s8_admin_console_shows_data_as_text_test() ->
-    os:putenv("LYN_ADMIN_PASSWORD", "correct horse battery"),
-    Evil = <<"<img src=x onerror=alert(1)>">>,
-    try with_app(fun(C0, _) ->
-        {ok, _} = lyn_db:connect(<<":memory:">>),
-        _ = lyn_db:execute(<<"CREATE TABLE \"<b>t</b>\" (id INTEGER)">>, []),
-        _ = lyn_db:execute(<<"CREATE TABLE people (id INTEGER, name TEXT, password_hash TEXT)">>, []),
-        _ = lyn_db:execute(<<"INSERT INTO people VALUES (1, ?, 'HASH')">>, [Evil]),
-        C = signed_in(C0, #{<<"id">> => 1, <<"role">> => <<"admin">>}),
+    Evil = <<"</script><img src=x onerror=alert(1)>">>,
+    lyn_admin:configure(#{title => Evil}),
+    try with_app(fun(C, _) ->
         Page = lyn_test:get(C, <<"/_lyn/admin">>),
         ?assertEqual(200, status_of(Page)),
-        Meta = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/api/meta">>)),
-        Table = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/api/table/people">>)),
-        ?assertEqual(nomatch, binary:match(Table, <<"HASH">>)),
-        %% The page's own script, with those answers
-        {ok, #{<<"result">> := R}} = lyn_test:browser_eval(maps:get(body, Page), iolist_to_binary([<<"
-            Element.prototype.append = function (...kids) { for (const k of kids) this.appendChild(k instanceof Node ? k : document.createTextNode(k)); };
-            Element.prototype.replaceChildren = function (...kids) { this.childNodes = []; this.append(...kids); };
-            document.getElementById = (id) => document.querySelector('#' + id);
-            const answers = { meta: ">>, Meta, <<", table: ">>, Table, <<" };
-            globalThis.fetch = async (url) => ({ json: async () => (url.includes('/meta') ? answers.meta : answers.table) });
-            const code = [...document.querySelectorAll('script')].map((s) => s.textContent).find((t) => t.includes('loadTable'));
-            (0, eval)(code.replace('async function loadTable', 'globalThis.loadTable = loadTable; async function loadTable'));
-            await flush(); await loadTable('people'); await flush();
-            return { images: document.querySelectorAll('img').length, bold: document.querySelectorAll('#nav-tables b').length, cell: document.querySelectorAll('td')[1].textContent };
-        ">>])),
-        ?assertEqual(#{<<"images">> => 0, <<"bold">> => 0, <<"cell">> => Evil}, R)
-    end) after os:unsetenv("LYN_ADMIN_PASSWORD") end.
+        Body = maps:get(body, Page),
+        %% The title goes into the page as text, and into its script as JSON that can't end the script
+        ?assertEqual(nomatch, binary:match(Body, <<"<img src=x">>)),
+        ?assertNotEqual(nomatch, binary:match(Body, <<"&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;">>)),
+        ?assertEqual(length(binary:matches(lyn_port_info:ui_file("admin.html"), <<"</script>">>)), length(binary:matches(Body, <<"</script>">>))),
+        Schema = lyn_test:get(C, <<"/_lyn/admin/api/schema">>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
+        ?assertEqual(Evil, maps:get(<<"title">>, maps:get(json, Schema))),
+        ?assertMatch(#{<<"content-type">> := <<"application/json", _/binary>>}, maps:get(headers, Schema))
+    end) after lyn_admin:configure(#{}) end.
 
-%% S18: changes in the console need the session's token, and who is impersonated comes from the app
+%% S18: calls to the console need X-Lyn-Admin and nothing saying another site sent them, and only its own items run
 s18_admin_posts_need_the_csrf_token_test() ->
-    with_app(fun(C0, _) ->
-        {ok, _} = lyn_db:connect(<<":memory:">>),
-        _ = lyn_db:execute(<<"CREATE TABLE people (id INTEGER, name TEXT)">>, []),
-        C = signed_in(C0, #{<<"id">> => 1, <<"role">> => <<"admin">>}),
-        Posts = [
-            {<<"/_lyn/admin/api/import/people">>, #{<<"csv">> => <<"id,name\n1,Ann\n">>}},
-            {<<"/_lyn/admin/api/impersonate">>, #{<<"user">> => #{<<"id">> => 2, <<"role">> => <<"admin">>}}},
-            {<<"/_lyn/admin/api/action">>, #{<<"fn">> => <<"hard_actions:wipe">>, <<"args">> => []}}
-        ],
-        [?assertEqual({P, 403}, {P, status_of(lyn_test:post_json(C, P, B, #{headers => H}))}) || {P, B} <- Posts,
-            H <- [#{}, #{<<"x-csrf-token">> => <<"wrong">>}, #{<<"x-csrf-token">> => maps:get(csrf, C), <<"sec-fetch-site">> => <<"cross-site">>}]],
-        Ok = #{headers => #{<<"x-csrf-token">> => maps:get(csrf, C)}},
-        [{ImportPath, ImportBody}, {ImpPath, ImpBody}, {ActPath, ActBody}] = Posts,
-        ?assertEqual(1, maps:get(<<"imported">>, maps:get(json, lyn_test:post_json(C, ImportPath, ImportBody, Ok)))),
-        ?assertEqual(<<"wiped">>, result(lyn_test:post_json(C, ActPath, ActBody, Ok))),
-        %% An admin action is nothing else's way in
-        ?assertEqual(404, status_of(lyn_test:post_json(C, ActPath, #{<<"fn">> => <<"hard_actions:used">>, <<"args">> => [1]}, Ok))),
-        ?assertEqual(404, status_of(lyn_test:post_json(C, ImpPath, ImpBody, Ok))),
-        lyn_auth:set_user_loader(fun(#{<<"id">> := 1}) -> #{<<"id">> => 1, <<"role">> => <<"admin">>}; (#{<<"id">> := 2}) -> #{<<"id">> => 2, <<"role">> => <<"member">>}; (_) -> undefined end),
-        R = lyn_test:post_json(C, ImpPath, ImpBody, Ok),
-        ?assertMatch(#{<<"user">> := #{<<"role">> := <<"member">>}}, maps:get(json, R))
+    with_app(fun(C, _) ->
+        Invoke = fun(Id, Headers) ->
+            lyn_test:post_json(C, <<"/_lyn/admin/api/invoke">>, #{<<"id">> => Id, <<"args">> => #{}}, #{headers => Headers})
+        end,
+        Wipe = <<"admin_rpc:hard_actions:wipe">>,
+        Ok = #{<<"x-lyn-admin">> => <<"1">>},
+        [?assertEqual({H, 403}, {H, status_of(Invoke(Wipe, H))}) || H <- [
+            #{},
+            #{<<"x-lyn-admin">> => <<"0">>},
+            Ok#{<<"sec-fetch-site">> => <<"cross-site">>},
+            Ok#{<<"sec-fetch-site">> => <<"same-site">>},
+            Ok#{<<"origin">> => <<"https://evil.example">>, <<"host">> => <<"localhost">>}]],
+        ?assertEqual(<<"wiped">>, result(Invoke(Wipe, Ok))),
+        %% A function the console doesn't list is nothing it runs
+        ?assertEqual(404, status_of(Invoke(<<"admin_rpc:hard_actions:helper">>, Ok))),
+        ?assertEqual(404, status_of(Invoke(<<"admin_rpc:hard_actions:used">>, Ok))),
+        ?assertEqual(405, status_of(lyn_test:get(C, <<"/_lyn/admin/api/invoke">>, #{headers => Ok})))
     end).
 
 %% ---------------------------------------------------------------------------------------------
@@ -660,18 +657,18 @@ s17_a_providers_profile_gives_no_rights_test() ->
 %% S19, S20, S22, and what a page sends to the browser
 
 s19_studio_is_for_this_computer_test() ->
-    with_app(fun(C0, _) ->
-        C = maps:get(client, lyn_test:get(C0, <<"/_lyn/studio">>)),
+    with_app(fun(C, _) ->
         Get = fun(Opts) -> status_of(lyn_test:get(C, <<"/_lyn/studio/api/overview">>, Opts)) end,
         ?assertEqual(200, Get(#{})),
         ?assertEqual(403, Get(#{headers => #{<<"host">> => <<"evil.example">>}})),
         ?assertEqual(403, Get(#{headers => #{<<"sec-fetch-site">> => <<"cross-site">>}})),
+        ?assertEqual(403, Get(#{headers => #{<<"host">> => <<"localhost:3000">>, <<"origin">> => <<"https://evil.example">>}})),
         ?assertEqual(403, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1">>}})),
-        os:putenv("LYN_STUDIO_ALLOW_REMOTE", "1"),
-        try ?assertEqual(403, Get(#{remote_ip => <<"203.0.113.5">>})) after os:unsetenv("LYN_STUDIO_ALLOW_REMOTE") end,
-        Sql = fun(H) -> status_of(lyn_test:post_json(C, <<"/_lyn/studio/api/sql">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H})) end,
+        ?assertEqual(403, Get(#{remote_ip => <<"203.0.113.5">>})),
+        Sql = fun(H) -> status_of(lyn_test:post_json(C, <<"/_lyn/studio/api/db/query">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H})) end,
         ?assertEqual(403, Sql(#{})),
-        ?assertNotEqual(403, Sql(#{<<"x-csrf-token">> => lyn_auth:csrf_token()}))
+        ?assertEqual(403, Sql(#{<<"x-lyn-studio">> => <<"1">>, <<"sec-fetch-site">> => <<"same-site">>})),
+        ?assertNotEqual(403, Sql(#{<<"x-lyn-studio">> => <<"1">>}))
     end).
 
 s20_live_channels_need_a_grant_test() ->
