@@ -2,9 +2,12 @@
   "name": "coop",
   "sources": ["ui"],
   "pages": "ui/pages",
+  "components": "ui/components",
   "public": "public",
   "cache": ".lyn-cache",
-  "database": "data/coop.sqlite",
   "navigation": "spa",
-  "bootstrap": "bootstrap.erl"
+  "bootstrap": "app/bootstrap.erl",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
 }

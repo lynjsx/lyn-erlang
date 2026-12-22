@@ -1374,7 +1374,7 @@ kanban_data_dir() ->
         _ ->
             case os:getenv("KANBAN_DATA_DIR") of
                 D when is_list(D), D =/= "" -> D;
-                _ -> filename:absname("data")
+                _ -> filename:absname("storage")
             end
     end.
 

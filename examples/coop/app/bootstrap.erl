@@ -18,9 +18,9 @@ resolve_db_path(Cfg) ->
         _ ->
             case Cfg of
                 undefined ->
-                    <<"data/coop.sqlite">>;
+                    <<"database/app.sqlite">>;
                 _ ->
-                    lyn_config:resolve_path(Cfg, <<"data/coop.sqlite">>)
+                    lyn_config:resolve_path(Cfg, <<"database/app.sqlite">>)
             end
     end.
 
