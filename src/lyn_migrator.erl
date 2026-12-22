@@ -102,7 +102,10 @@ status(DirOrList) ->
     ].
 
 fresh(DirOrList) ->
-    lists:foreach(fun(T) -> lyn_schema:drop_table_if_exists(T) end, lyn_db:tables()),
+    %% (in whatever order they point at each other)
+    lyn_db:exec_raw(<<"PRAGMA foreign_keys = OFF">>),
+    try lists:foreach(fun(T) -> lyn_schema:drop_table_if_exists(T) end, lyn_db:tables())
+    after lyn_db:exec_raw(<<"PRAGMA foreign_keys = ON">>) end,
     migrate(DirOrList).
 
 ran_names() ->

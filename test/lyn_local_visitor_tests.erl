@@ -2,6 +2,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include("lyn.hrl").
 -compile(nowarn_update_literal).
+-export([lan_address/0]).
 
 %% Who counts as the developer at this computer (lyn_devguard:local/1). A tunnel (ngrok, cloudflared) or a proxy on
 %% this computer connects from 127.0.0.1 for visitors anywhere: they must not get Studio, the Admin Console without a

@@ -2,6 +2,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include("lyn.hrl").
 -compile(nowarn_update_literal).
+-export([with_http/2, asked/0]).
 
 %% What the app says to other servers, and what it makes of their answers: an S3 bucket, a sign-in provider, another
 %% Lyn service, Redis, Mercure. The other side is a small server in this test, which writes down what it was asked.

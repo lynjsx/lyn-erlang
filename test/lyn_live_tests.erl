@@ -2,6 +2,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include("lyn.hrl").
 -compile(nowarn_update_literal).
+-export([with_app/2, with_server/2, raw/2, rest/2]).
 
 %% The server on its port: what it answers to requests that aren't whole, aren't HTTP or never end; pages, files and
 %% functions; and the two streams (live updates, reloading while you write).
