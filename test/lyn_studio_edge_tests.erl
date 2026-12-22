@@ -542,7 +542,7 @@ ui_kit_paths_test() ->
         ?assertMatch({400, #{<<"error">> := <<"Could not write ui/components/pagination.lyne: permission denied">>}}, {status(RO), json(RO)})
     end).
 
-flush_asked() -> receive {asked, U} -> [U | flush_asked()] after 0 -> [] end.
+fetched() -> receive {?MODULE, fetched, U} -> [U | fetched()] after 0 -> [] end.
 
 %% GitHub unreachable, rate-limited, or answering junk
 remote_failures_test() ->
@@ -591,7 +591,7 @@ remote_failures_test() ->
             Me = self(),
             lyn_ui_kit:set_fetcher(fun(U0) ->
                 U = iolist_to_binary(U0),
-                Me ! {asked, U},
+                Me ! {?MODULE, fetched, U},
                 case binary:match(U, <<"/", Seen/binary, "/a.lyne">>) of
                     nomatch -> {404, <<"Not Found">>};
                     _ -> {200, <<"-module(a).\n-component.\na() -> <b>a</b>.\n">>}
@@ -599,7 +599,7 @@ remote_failures_test() ->
             end),
             ?assertMatch(#{<<"ok">> := true, <<"commit">> := Seen, <<"path">> := <<"ui/components/a.lyne">>},
                          json(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>, <<"commit">> => Seen}))),
-            ?assertEqual([], [U || U <- flush_asked(), binary:match(U, Seen) =:= nomatch])
+            ?assertEqual([], [U || U <- fetched(), binary:match(U, Seen) =:= nomatch])
         after lyn_ui_kit:set_fetcher(undefined) end
     end).
 

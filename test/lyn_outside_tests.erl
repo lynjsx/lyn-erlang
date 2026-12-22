@@ -13,10 +13,14 @@ with_http(Answer, Fun) ->
     {ok, Port} = inet:port(L),
     Me = self(),
     Server = spawn(fun() -> http_accept(L, Answer, Me) end),
+    Gone = monitor(process, Server),
     ok = gen_tcp:controlling_process(L, Server),
-    forget_asked(),
     try Fun(<<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>)
-    after exit(Server, kill) end.
+    after
+        exit(Server, kill),
+        receive {'DOWN', Gone, _, _, _} -> ok end,
+        forget_asked()
+    end.
 
 http_accept(L, Answer, Me) ->
     {ok, S} = gen_tcp:accept(L),

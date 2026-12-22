@@ -198,8 +198,44 @@ jobs_test() ->
             %% From outside a job: any job's progress, never below 0
             ok = lyn_queue:progress(Later, -5, <<"x">>),
             ?assertMatch(#{<<"progress">> := 0, <<"status">> := <<"pending">>}, lyn_queue:status(Later)),
-            ?assertEqual([Later], [I || #{<<"id">> := I} <- lyn_queue:list(1)])
+            ?assertEqual([Later], [I || #{<<"id">> := I} <- lyn_queue:list(1)]),
+            %% Why a job failed, for Studio: also what another program wrote there, or nothing
+            lyn_db:execute(<<"UPDATE lyn_jobs SET last_error = NULL WHERE id = ?">>, [Two]),
+            lyn_db:execute(<<"UPDATE lyn_jobs SET last_error = 'out of paper' WHERE id = ?">>, [Unknown]),
+            Why = maps:from_list([{I, {C, M}} || #{<<"id">> := I, <<"exception_class">> := C, <<"error_message">> := M} <- lyn_queue:failed(10)]),
+            ?assertEqual([{<<"error">>, <<>>}, {<<"error">>, <<"out of paper">>}, {<<"error">>, <<"The worker stopped while running this job">>}], [maps:get(I, Why) || I <- [Two, Unknown, U]])
         after [lyn_state:delete_global(queue_handlers, N) || N <- [<<"db_ok">>, <<"db_bad">>, <<"db_slow">>]] end
+    end).
+
+%% A table from an older version, met by many processes at the same moment: each gets its two new columns or finds them
+old_table_at_once_test() ->
+    with_db(fun() ->
+        [begin
+             ok = lyn_db:exec_raw(<<"DROP TABLE IF EXISTS lyn_jobs; CREATE TABLE lyn_jobs (id INTEGER PRIMARY KEY, queue TEXT, job TEXT, payload TEXT, unique_key TEXT, status TEXT, attempts INTEGER, "
+                                    "max_attempts INTEGER, progress INTEGER, progress_msg TEXT, available_at INTEGER, leased_until INTEGER, last_error TEXT, created_at TEXT)">>),
+             Refs = [element(2, spawn_monitor(fun() -> [] = lyn_queue:list() end)) || _ <- lists:seq(1, 16)],
+             ?assertEqual([normal], lists:usort([receive {'DOWN', R, _, _, Why} -> Why end || R <- Refs])),
+             ?assertMatch({_, _, _}, column(<<"lyn_jobs">>, <<"last_trace">>))
+         end || _ <- lists:seq(1, 10)]
+    end).
+
+%% Who an account is: from the users table, or from where the app says
+accounts_test() ->
+    with_db(fun() ->
+        ?assertEqual({[], undefined}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"a@x.y">>)}),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password_hash TEXT, api_token TEXT); INSERT INTO users VALUES (7, 'Al@X.y', 'h', 't')">>),
+        Al = #{<<"id">> => 7, <<"email">> => <<"Al@X.y">>},
+        ?assertEqual({[Al], Al, Al, Al}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"al@x.Y">>), lyn_auth:find_account(7, null), lyn_auth:find_account(<<"7">>, null)}),
+        ?assertEqual([undefined, undefined, undefined], [lyn_auth:find_account(I, null) || I <- [8, <<"7x">>, <<"7 OR 1=1">>]]),
+        lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"u-1">>, <<"email">> => <<"Žofie@x.y"/utf8>>, <<"secret">> => <<"s">>}, #{<<"id">> => 2, <<"email">> => null}, not_an_account] end),
+        try
+            Zofie = #{<<"id">> => <<"u-1">>, <<"email">> => <<"Žofie@x.y"/utf8>>},
+            ?assertEqual([Zofie, #{<<"id">> => 2, <<"email">> => null}], lyn_auth:accounts(10)),
+            ?assertEqual([Zofie, Zofie, #{<<"id">> => 2, <<"email">> => null}, undefined], [lyn_auth:find_account(I, E) || {I, E} <- [{null, <<"žofie@X.Y"/utf8>>}, {<<"u-1">>, null}, {<<"2">>, null}, {null, <<"al@x.y">>}]])
+        after lyn_auth:set_accounts_resolver(undefined) end,
+        %% A table that can't be read: nobody
+        ok = lyn_db:exec_raw(<<"DROP TABLE users; CREATE TABLE users (x TEXT)">>),
+        ?assertEqual({[], undefined}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"a@x.y">>)})
     end).
 
 %% A job that another worker took over while this one still ran: what this one says doesn't count

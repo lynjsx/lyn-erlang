@@ -15,6 +15,8 @@
 -define(NAMES, [<<"password">>, <<"passwd">>, <<"pwd">>, <<"passphrase">>, <<"secret">>, <<"token">>, <<"apikey">>, <<"privatekey">>,
                 <<"credential">>, <<"authorization">>, <<"creditcard">>, <<"cardnumber">>, <<"cvv">>]).
 -define(MAX_DEPTH, 6).
+%% (the patterns below take time that grows with the square of a text's length)
+-define(MAX_SEARCHED, 16384).
 -define(MAX_ENTRIES, 100).
 -define(MAX_TEXT, 1024).
 %% A shorter secret is in every text, so only its own place is masked
@@ -125,8 +127,13 @@ header_text(V) -> try utf8(iolist_to_binary(V)) catch error:_ -> <<>> end.
 %% Masks the values of sensitive names in text that isn't parsed: JSON that is cut off or broken, a form or a URL's
 %% query, the parts of a multipart body, the fields of a page; and tokens and password hashes anywhere
 -spec text(binary(), secrets()) -> binary().
-text(Text0, Secrets) ->
-    Text = forget(Text0, Secrets),
+text(Text, Secrets) ->
+    case forget(Text, Secrets) of
+        Long when byte_size(Long) > ?MAX_SEARCHED -> <<(masked(cut(Long, ?MAX_SEARCHED)))/binary, "… (truncated)"/utf8>>;
+        Known -> masked(Known)
+    end.
+
+masked(Text) ->
     try
         %% "password": "abc, the end may be missing
         T1 = mask_named(Text, <<"(\"((?:[^\"\\\\]|\\\\.)*+)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*+\"?|[^\\s,}\\]\"\\[{]+)">>),

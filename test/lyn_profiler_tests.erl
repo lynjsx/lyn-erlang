@@ -286,9 +286,15 @@ redaction_details_test() ->
     ?assertEqual([<<"123456">>, <<"hunter2">>], lyn_redact:secrets(#{<<"password">> => <<"hunter2">>, <<"pin_code_token">> => 123456, <<"token">> => 12, <<"secret">> => <<>>})),
     ?assertEqual(#{<<"x-count">> => <<"5">>, <<"x-list">> => <<"ab">>, <<"x-odd">> => <<>>, <<"cookie">> => ?MASK},
                  lyn_redact:headers(#{<<"x-count">> => 5, <<"x-list">> => ["a", <<"b">>], <<"x-odd">> => {no, text}, <<"cookie">> => <<"a=b">>}, [])),
-    %% Text on which a pattern would run for ever: nothing of it is shown
+    %% Text on which the patterns would run for minutes, such as an error that has a whole upload in it: cut before
     Hard = <<"name=\"password\"", (binary:copy(<<"a\n">>, 200000))/binary, "hunter2">>,
-    Said = lyn_redact:text(Hard, []),
-    ?assert(Said =:= ?MASK orelse is_binary(Said)),
+    Slow = binary:copy(<<"name=\"a\" xxxxxxxx\n">>, 100000),
+    {Us, [Said, _]} = timer:tc(fun() -> [lyn_redact:text(T, []) || T <- [Hard, Slow]] end),
+    ?assert(Us < 10000000),
+    ?assertEqual({nomatch, true}, {binary:match(Said, <<"hunter2">>), byte_size(Said) < 17000}),
+    ?assertMatch({_, _}, binary:match(Said, <<"… (truncated)"/utf8>>)),
+    %% (cut in the middle of a character, or of a secret)
+    Cut = lyn_redact:text(<<(binary:copy(<<"é"/utf8>>, 8180))/binary, " \"token\": \"hunter2 and so on\""/utf8>>, []),
+    ?assertEqual({nomatch, Cut}, {binary:match(Cut, <<"hunt">>), unicode:characters_to_binary(Cut)}),
     %% More `?` in a row than there are columns
     ?assertEqual([1, ?MASK, 3], lyn_redact:bindings(<<"INSERT INTO t (a, password) VALUES (?, ?, ?)">>, [1, <<"x">>, 3], [])).
