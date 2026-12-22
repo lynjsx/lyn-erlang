@@ -30,6 +30,7 @@ new(Map) when is_map(Map) ->
     Body = to_bin(maps:get(body, Map, <<>>)),
     {Json, Form, Files} = parse_body(Headers, Body),
     Query = maps:merge(parse_query(QS), maps:get(query, Map, #{})),
+    Peer = to_bin(maps:get(remote_ip, Map, <<"127.0.0.1">>)),
     #lyn_req{
         method = Method,
         path = Path,
@@ -43,7 +44,8 @@ new(Map) when is_map(Map) ->
         json = maps:get(json, Map, Json),
         form = maps:merge(Form, maps:get(form, Map, #{})),
         files = maps:merge(Files, maps:get(files, Map, #{})),
-        remote_ip = to_bin(maps:get(remote_ip, Map, <<"127.0.0.1">>)),
+        remote_ip = Peer,
+        peer = Peer,
         scheme = to_bin(maps:get(scheme, Map, <<"http">>)),
         host = to_bin(maps:get(host, Map, maps:get(<<"host">>, Headers, <<"127.0.0.1">>))),
         port = maps:get(port, Map, 8080),
@@ -290,18 +292,28 @@ strip_trailing_crlf(Bin) ->
         true -> Bin
     end.
 
+%% Names in lowercase. A name sent more than once (a list, as Elli gives them, or names that differ in case only) keeps
+%% every value, joined as HTTP joins them: a proxy's X-Forwarded-For must not be lost behind the visitor's.
 normalize_headers(Map) when is_map(Map) ->
-    maps:fold(
-        fun(K, V, Acc) -> Acc#{string:lowercase(to_bin(K)) => to_bin(V)} end,
-        #{},
-        Map
-    );
+    normalize_headers(lists:sort(maps:to_list(Map)));
 normalize_headers(List) when is_list(List) ->
     lists:foldl(
-        fun({K, V}, Acc) -> Acc#{string:lowercase(to_bin(K)) => to_bin(V)} end,
+        fun({K0, V0}, Acc) ->
+            K = lowercase(to_bin(K0)),
+            V = to_bin(V0),
+            case Acc of
+                #{K := Prev} when K =:= <<"cookie">> -> Acc#{K => <<Prev/binary, "; ", V/binary>>};
+                #{K := Prev} -> Acc#{K => <<Prev/binary, ", ", V/binary>>};
+                _ -> Acc#{K => V}
+            end
+        end,
         #{},
         List
     ).
+
+%% (a name that isn't UTF-8 has its ASCII letters lowercased)
+lowercase(B) ->
+    try string:lowercase(B) catch error:_ -> << <<(case C of _ when C >= $A, C =< $Z -> C + 32; _ -> C end)>> || <<C>> <= B >> end.
 
 to_bin(undefined) -> <<>>;
 to_bin(B) when is_binary(B) -> B;

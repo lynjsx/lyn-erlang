@@ -10,7 +10,8 @@
 %%      DNS rebinding can't use any of those. With a guard and no allowed names, Host isn't checked.
 %%   3. Not for another site's page: `Sec-Fetch-Site: cross-site`, or an Origin that isn't this host, is refused.
 %%   4. With a guard (`lyn_studio:configure(#{guard => fun(Req) -> ... end})`) only a guard that returns exactly
-%%      `true`; without one only this computer, directly (a loopback peer, and no proxy in between).
+%%      `true`; without one only this computer (lyn_devguard:local/1: a loopback peer, and no header of a tunnel or a
+%%      proxy saying that it connects for someone elsewhere).
 %% Then each action is a read, a "studio call" (X-Lyn-Studio: 1, nothing saying another site sent it), a mutation
 %% (POST and a studio call) or a frame (Sec-Fetch-Site: same-origin).
 
@@ -71,9 +72,10 @@ refuse(Req, Guard, Opts) ->
                 _ ->
                     case Guard of
                         undefined ->
-                            case lyn_devguard:loopback(Req#lyn_req.remote_ip) andalso not lyn_devguard:proxied(Req) of
+                            case lyn_devguard:local(Req) of
                                 true -> ok;
-                                false -> {refused, error_json(<<"Lyn Studio is restricted to localhost unless an explicit guard is configured">>, 403)}
+                                false -> {refused, error_json(<<"Lyn Studio is restricted to localhost unless an explicit guard is configured",
+                                                               (lyn_devguard:reason(Req))/binary>>, 403)}
                             end;
                         _ ->
                             case safe_guard(Guard, Req) of

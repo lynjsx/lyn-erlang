@@ -232,7 +232,8 @@ studio_guards_test() ->
         ?assertEqual(403, status(sget(C, <<"overview">>, #{<<"host">> => <<"localhost:8080">>, <<"origin">> => <<"http://evil.example">>}))),
         ?assertEqual(200, status(sget(C, <<"overview">>, #{<<"host">> => <<"localhost:8080">>, <<"origin">> => <<"http://localhost:8080">>}))),
         ?assertEqual(403, status(lyn_test:get(C, <<"/_lyn/studio/api/overview">>, #{remote_ip => <<"203.0.113.9">>}))),
-        ?assertEqual(403, status(sget(C, <<"overview">>, #{<<"x-forwarded-for">> => <<"127.0.0.1">>}))),
+        ?assertEqual(403, status(sget(C, <<"overview">>, #{<<"x-forwarded-for">> => <<"203.0.113.9">>}))),
+        ?assertEqual(200, status(sget(C, <<"overview">>, #{<<"x-forwarded-for">> => <<"127.0.0.1">>}))),
         ?assertMatch(#{<<"error">> := _}, json(sget(C, <<"overview">>, #{<<"host">> => <<"evil.example">>}))),
         %% LYN_STUDIO_HOSTS names more hosts
         os:putenv("LYN_STUDIO_HOSTS", "dev.example"),

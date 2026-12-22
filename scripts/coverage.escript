@@ -9,10 +9,10 @@
 
 -mode(compile).
 
--define(TOTAL_MIN, 78.0).
+-define(TOTAL_MIN, 78.3).
 -define(MODULE_MIN, [
     {lyn_admin, 99.5}, {lyn_studio, 99.5}, {lyn_config, 96.0}, {lyn_ui_kit, 97.5}, {lyn_crud, 99.5}, {lyn_rbac, 99.0},
-    {lyn_devguard, 99.5}, {lyn_sql_guard, 99.5}, {lyn_profiler, 98.0}, {lyn_port_info, 93.5}
+    {lyn_devguard, 99.5}, {lyn_sql_guard, 99.5}, {lyn_profiler, 98.0}, {lyn_port_info, 93.5}, {lyn_cowboy, 99.5}
 ]).
 
 main(_) ->

@@ -670,7 +670,9 @@ s19_studio_is_for_this_computer_test() ->
         ?assertEqual(403, Get(#{headers => #{<<"host">> => <<"evil.example">>}})),
         ?assertEqual(403, Get(#{headers => #{<<"sec-fetch-site">> => <<"cross-site">>}})),
         ?assertEqual(403, Get(#{headers => #{<<"host">> => <<"localhost:3000">>, <<"origin">> => <<"https://evil.example">>}})),
-        ?assertEqual(403, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1">>}})),
+        %% A proxy on this computer, for a browser on it; and one for a visitor elsewhere
+        ?assertEqual(200, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1">>}})),
+        ?assertEqual(403, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.5">>}})),
         ?assertEqual(403, Get(#{remote_ip => <<"203.0.113.5">>})),
         Sql = fun(H) -> status_of(lyn_test:post_json(C, <<"/_lyn/studio/api/db/query">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H})) end,
         ?assertEqual(403, Sql(#{})),

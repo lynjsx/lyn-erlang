@@ -46,7 +46,10 @@
     session_id = undefined :: binary() | undefined,
     csrf_token = <<>> :: binary(),
     start_us = 0 :: integer(),
-    socket = undefined :: term()
+    socket = undefined :: term(),
+    %% The address that connected, before trustedProxies made remote_ip the visitor's: whether a request comes from this
+    %% computer is told by this one, never by an address in a header
+    peer = undefined :: binary() | undefined
 }).
 
 -record(lyn_res, {

@@ -72,6 +72,8 @@ A request whose end is unclear (a length and chunks, two lengths, a bad chunk si
 
 `X-Forwarded-For` and `X-Forwarded-Proto` count only from an address in `trustedProxies`; without it every visitor has the proxy's address, also for rate limits.
 
+What is only for the developer at this computer ([Studio](studio.md), the [Admin Console](admin.md) without a password and its quick sign-in, hot reloading) goes by the address that connected, never by one `trustedProxies` took from a header, and refuses a request when a header (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`...) names an address elsewhere. A tunnel or proxy that passes on no address (`ssh -R`, `ngrok tcp`, a router's port forward, nginx with only `proxy_pass`) can't be told from you: don't put one in front of a development server, or set `LYN_ADMIN_PASSWORD` and a Studio guard.
+
 ## Left to you
 
 - **A content security policy.** None is sent until you set `csp`. Pages hold their data in an inline JSON script and their component code in an inline module, so a policy without `'unsafe-inline'` for scripts stops interactive components.

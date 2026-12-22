@@ -8,8 +8,11 @@
 %%   - In production the console is off until LYN_ADMIN=1 (or "admin": true in lyn.json), and then never unguarded:
 %%     without `ability`, `guard`, `authenticate` or LYN_ADMIN_PASSWORD(_HASH) it asks for the permission
 %%     `admin.access`.
-%%   - In development without any of those it is in "loopback dev mode": this computer only (a loopback peer, no
-%%     proxy, Host localhost / *.localhost / an IP / LYN_ADMIN_HOSTS).
+%%   - In development without any of those it is in "loopback dev mode": this computer only (lyn_devguard:local/1: a
+%%     loopback peer, and no header of a tunnel or a proxy saying that it connects for someone elsewhere; Host
+%%     localhost / *.localhost / an IP / LYN_ADMIN_HOSTS). The quick sign-in also needs a Host of this computer
+%%     (localhost, *.localhost, a loopback address), and its sessions end once that no longer holds, or a password,
+%%     ability, guard or authenticator is set.
 %%   - Signing in: the app's `authenticate` fun, LYN_ADMIN_EMAIL/USER + LYN_ADMIN_PASSWORD_HASH (or LYN_ADMIN_PASSWORD,
 %%     12 characters or more), or the users table (an administrator's role unless an ability is configured). 10 tries
 %%     a minute per address, 20 per 5 minutes per account from addresses that haven't signed in to it lately.
@@ -26,6 +29,8 @@
 -define(HOSTS_ENV, "LYN_ADMIN_HOSTS").
 -define(SESSION_KEY, <<"_lyn_admin_auth">>).
 -define(MARK_KEY, <<"_lyn_admin_auth_mark">>).
+%% The mark of a session that the quick sign-in made, which no password backs
+-define(QUICK_MARK, <<"quick">>).
 -define(RBAC_ABILITY, <<"admin.rbac">>).
 -define(ADMIN_ROLES, [<<"admin">>, <<"super">>, <<"superadmin">>, <<"super_admin">>, <<"owner">>]).
 -define(MIN_PASSWORD, 12).
@@ -128,11 +133,16 @@ allow_loopback_dev() -> not prod().
 
 loopback_dev_mode() -> allow_loopback_dev() andalso not guarded().
 
-local_peer(Req) ->
-    lyn_devguard:loopback(Req#lyn_req.remote_ip) andalso not lyn_devguard:proxied(Req).
+local_peer(Req) -> lyn_devguard:local(Req).
+
+not_local(Req) ->
+    fail(403, <<"Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured",
+                (lyn_devguard:reason(Req))/binary>>).
 
 handle(#lyn_req{path = Path} = Req, #{config := #lyn_config{admin = true}} = Project) ->
     Prefix = prefix(),
+    %% Whether a session of the quick sign-in counts in this request (admin_session_user/0)
+    put({?MODULE, quick_sign_in}, dev_login_allowed(Req)),
     Sub = binary:part(Path, byte_size(Prefix), byte_size(Path) - byte_size(Prefix)),
     secure(route(Sub, Req, Project));
 handle(_Req, _Project) ->
@@ -147,7 +157,7 @@ route(Sub, Req, Project) ->
                         " or pass allowed_hosts to lyn_admin:configure/1.">>);
         ok ->
             case loopback_dev_mode() andalso not local_peer(Req) of
-                true -> fail(403, <<"Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured">>);
+                true -> not_local(Req);
                 false -> route2(Sub, IsApi, Req, Project)
             end
     end.
@@ -227,7 +237,7 @@ access_error(Req, IsApi, Project) ->
                                 true ->
                                     case local_peer(Req) of
                                         true -> ok;
-                                        false -> fail(403, <<"Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured">>)
+                                        false -> not_local(Req)
                                     end;
                                 false -> fail(403, <<"Forbidden">>)
                             end
@@ -295,17 +305,21 @@ is_administrator(User) when is_map(User) ->
 admin_session_user() ->
     case lyn_auth:session_get(?SESSION_KEY) of
         #{} = User ->
-            case lyn_auth:session_get(?MARK_KEY) of
-                Mark when is_binary(Mark) ->
-                    case current_mark(User, Mark) of
-                        Mark -> User;
-                        _ ->
-                            %% The password (or the user name in LYN_ADMIN_*, or the account's role) changed since then
-                            lyn_auth:session_delete(?SESSION_KEY),
-                            lyn_auth:session_delete(?MARK_KEY),
-                            undefined
-                    end;
-                _ -> User
+            Valid = case lyn_auth:session_get(?MARK_KEY) of
+                %% The quick sign-in's: while it may be used, by this request
+                ?QUICK_MARK -> get({?MODULE, quick_sign_in}) =:= true;
+                Mark when is_binary(Mark) -> current_mark(User, Mark) =:= Mark;
+                %% Without a mark: an authenticator's, or a quick sign-in's from before those were marked
+                _ -> authenticate_fun() =/= undefined
+            end,
+            case Valid of
+                true -> User;
+                false ->
+                    %% The password (or the user name in LYN_ADMIN_*, or the account's role) changed since then, or a
+                    %% quick sign-in's session is used where that isn't open
+                    lyn_auth:session_delete(?SESSION_KEY),
+                    lyn_auth:session_delete(?MARK_KEY),
+                    undefined
             end;
         _ -> undefined
     end.
@@ -532,8 +546,11 @@ api_logout(#lyn_req{method = <<"POST">>}) ->
 api_logout(_) ->
     lyn_response:with_header(fail(405, <<"Method Not Allowed">>), <<"allow">>, <<"POST">>).
 
+%% The quick sign-in asks for no password, so it is only for the developer at this computer: in development, when
+%% nothing else decides who gets in, and for a request made here to a name of this computer. A name in LYN_ADMIN_HOSTS
+%% doesn't count: it may be a tunnel's.
 dev_login_allowed(Req) ->
-    loopback_dev_mode() andalso not prod() andalso local_peer(Req).
+    loopback_dev_mode() andalso local_peer(Req) andalso lyn_devguard:asks_for_this_computer(Req).
 
 dev_accounts(Req) ->
     case dev_login_allowed(Req) of
@@ -556,7 +573,7 @@ api_dev_login(#lyn_req{method = <<"POST">>} = Req) ->
                             lyn_auth:login(Picked),
                             User = normalize_user(Picked),
                             ok = lyn_auth:console_login(?SESSION_KEY, User),
-                            lyn_auth:session_delete(?MARK_KEY),
+                            lyn_auth:session_put(?MARK_KEY, ?QUICK_MARK),
                             ok_json(#{<<"user">> => User})
                     end
             end

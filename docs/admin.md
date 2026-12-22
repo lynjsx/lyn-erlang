@@ -59,7 +59,7 @@ In development the console is on. **In production it is off** until `LYN_ADMIN=1
 
 | Set up | Who gets in |
 |--------|-------------|
-| Nothing (development) | This computer only: a loopback peer, no proxy in between, Host `localhost`, `*.localhost`, an IP or a name in `LYN_ADMIN_HOSTS` |
+| Nothing (development) | This computer only: a loopback peer, no tunnel or proxy that says it connects for someone elsewhere (below), Host `localhost`, `*.localhost`, an IP or a name in `LYN_ADMIN_HOSTS` |
 | Nothing (production) | Signed-in users with the permission `admin.access` |
 | `lyn_admin:configure(#{ability => <<"...">>})` | Signed-in users (of the app, or of the console's sign-in) with that permission |
 | `lyn_admin:configure(#{guard => fun(Req) -> ... end})` | Requests for which the fun returns exactly `true` |
@@ -72,8 +72,36 @@ Other options: `title`, `prefix`, `allowed_hosts`, `built_in_login` (`false` sen
 
 Sign-in allows 10 tries a minute per address and 20 per 5 minutes per account from addresses that haven't signed in
 to it lately (then `429` with `Retry-After`). There is no default password. A new password, or a changed role,
-signs the session out. In development, on this computer, the sign-in page lists the administrators of the `users`
-table to sign in as with one click.
+signs the session out.
+
+### Quick sign-in, and tunnels
+
+In development, the sign-in page lists the administrators of the `users` table to sign in as with one click
+(`POST /_lyn/admin/api/dev-login`). It asks for no password, so it is only for you, at this computer:
+
+- The address in the browser has to be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. A name in
+  `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count: it may be a tunnel's.
+- It is off once `LYN_ADMIN_PASSWORD` (or `_HASH`), `ability`, `guard` or `authenticate` is set: sign in with that
+  instead. A session it made ends then too, and when its cookie is used anywhere the quick sign-in isn't open.
+- Visitors of a tunnel or proxy that says whom it connects for (ngrok and cloudflared do) don't get it, though it
+  connects from `127.0.0.1` too: an address it passes on in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`,
+  `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP` or `Forwarded` (any spelling, every line)
+  isn't this computer's, or `X-Forwarded-Host` names another host than the one asked for. In an app without
+  `LYN_ADMIN_PASSWORD` or another rule, the same goes for the whole console, and the refusal names the header.
+
+**To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`.** What passes on no address can't be
+told from you, and opens the console to everyone it lets in while no password is set:
+
+- Raw TCP forwards: `ssh -R`, `ngrok tcp`, a port forwarded in a router.
+- A proxy that isn't set to pass the address on. nginx's plain `proxy_pass` is one.
+
+A proxy on your own computer needs these lines, with the name you browse to in `LYN_ADMIN_HOSTS` (Apache passes the
+address on by itself; add `ProxyPreserveHost On`):
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
 
 Every call to the console's API needs the header `X-Lyn-Admin: 1`, and is refused when the browser says another
 site sent it (`Sec-Fetch-Site`, `Origin`). Every answer is `no-store`, can't be framed, and isn't shared with other

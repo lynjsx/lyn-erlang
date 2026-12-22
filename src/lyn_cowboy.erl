@@ -78,11 +78,28 @@ handle_elli(ElliReq, Project0) ->
     OutHdrs = [{K, V} || {K, V} <- maps:to_list(Hdrs)] ++ [{<<"set-cookie">>, C} || C <- Cookies],
     {Status, OutHdrs, RespBody}.
 
-%% Elli's own `peer/1` believes X-Forwarded-For. With that header on the request the address counts as unknown, which
-%% keeps Studio shut and rate limits shared, rather than trusting what a visitor wrote.
+%% The address that connected, from the connection itself. Elli's own `peer/1` believes X-Forwarded-For in some
+%% versions, which anyone can send: it is asked only when the connection can't be, and not when a header names an
+%% address in any spelling. An address it can't tell is 0.0.0.0, which keeps Studio shut and rate limits shared.
 elli_peer(ElliReq, Headers) ->
-    Forwarded = lists:any(fun({K, _}) -> string:lowercase(iolist_to_binary(K)) =:= <<"x-forwarded-for">> end, Headers),
-    case Forwarded orelse elli_request:peer(ElliReq) of
-        Ip when is_binary(Ip) -> Ip;
-        _ -> <<"0.0.0.0">>
+    case socket_peer(ElliReq) of
+        {ok, Ip} -> Ip;
+        error ->
+            Named = lists:any(fun({K, _}) -> lyn_devguard:names_address(K) end, Headers),
+            case Named orelse elli_request:peer(ElliReq) of
+                Ip when is_binary(Ip) -> Ip;
+                _ -> <<"0.0.0.0">>
+            end
+    end.
+
+socket_peer(ElliReq) ->
+    try
+        Peer = case proplists:get_value(socket, elli_request:to_proplist(ElliReq)) of
+            {plain, S} -> inet:peername(S);
+            {ssl, S} -> ssl:peername(S);
+            S when is_port(S) -> inet:peername(S)
+        end,
+        {ok, {Address, _}} = Peer,
+        {ok, list_to_binary(inet:ntoa(Address))}
+    catch _:_ -> error
     end.

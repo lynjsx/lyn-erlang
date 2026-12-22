@@ -22,11 +22,33 @@ It is for development on this computer only. Production has none (unless the app
   `lyn_studio:configure(#{allowed_hosts => [...]})`) names them. A page on another site can't reach it through DNS
   rebinding.
 - Requests that say another site sent them (`Sec-Fetch-Site: cross-site`, or an `Origin` that isn't this host).
-- Other computers, and requests through a proxy. A guard (`lyn_studio:configure(#{guard => Fun})`) replaces this
-  check; only `true` from it lets a request in.
+- Other computers, and the visitors of a tunnel or proxy that says whom it connects for. ngrok, cloudflared and
+  reverse proxies run on this computer and connect from `127.0.0.1` for visitors anywhere, so Studio also reads
+  `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`,
+  `Fly-Client-IP` and `Forwarded` (`for=`), under any spelling (`X_Forwarded_For`, `x.forwarded.for`) and every time
+  one is sent. Unless each address in them is this computer's (an address that isn't one, such as `unknown`, isn't),
+  it answers `403` and names the header, even at a name in `LYN_STUDIO_HOSTS`. It does the same when
+  `X-Forwarded-Host` names another host than the one asked for. Headers only ever take access away: a visitor from
+  another computer who sends `X-Forwarded-For: 127.0.0.1` is still refused.
 - Changes without `POST` and the header `X-Lyn-Studio: 1`, which only Studio's own page sends.
 
-From elsewhere, use a tunnel:
+A guard (`lyn_studio:configure(#{guard => Fun})`) replaces the check for this computer; only `true` from it lets a
+request in.
+
+**What passes on no address can't be told from you, and opens Studio to everyone it lets in.** Studio has no
+password. Never put these in front of `lyne dev` where others can reach it:
+
+- Raw TCP forwards: `ssh -R`, `ngrok tcp`, a port forwarded in a router.
+- A proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`.
+
+A proxy on your own computer needs these lines (Apache passes the address on by itself; add `ProxyPreserveHost On`):
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+To use Studio on another machine, bring its port to your own computer and open `http://localhost:8080/_lyn/studio`:
 
 ```bash
 ssh -L 8080:127.0.0.1:8080 yourserver

@@ -58,10 +58,12 @@ where_from_test() ->
     ?assertNot(lyn_devguard:cross_site(req(#{<<"sec-fetch-site">> => <<"same-origin">>}))),
     ?assertNot(lyn_devguard:cross_site(req(#{}))),
     [?assertEqual({Ip, true}, {Ip, lyn_devguard:loopback(Ip)})
-     || Ip <- [<<"127.0.0.1">>, <<"127.5.5.5">>, <<"::1">>, <<"[::1]">>, <<"::ffff:127.0.0.1">>, <<"localhost">>, "127.0.0.1", localhost]],
+     || Ip <- [<<"127.0.0.1">>, <<"127.5.5.5">>, <<"::1">>, <<"::ffff:127.0.0.1">>, <<"localhost">>, "127.0.0.1", localhost]],
     [?assertEqual({Ip, false}, {Ip, lyn_devguard:loopback(Ip)})
-     || Ip <- [<<"10.0.0.1">>, <<"::ffff:10.0.0.1">>, <<"::2">>, <<"garbage">>, <<>>, <<"128.0.0.1">>]],
-    [?assert(lyn_devguard:proxied(req(#{H => <<"1.2.3.4">>}))) || H <- [<<"x-forwarded-for">>, <<"X-Forwarded-Host">>, <<"forwarded">>, <<"x-real-ip">>]],
-    ?assertNot(lyn_devguard:proxied(req(#{<<"via">> => <<"1.1 proxy">>}))),
+     || Ip <- [<<"10.0.0.1">>, <<"::ffff:10.0.0.1">>, <<"::2">>, <<"garbage">>, <<>>, <<"128.0.0.1">>, <<"[::1]">>]],
+    %% (lyn_local_visitor_tests: whether a request comes from this computer)
+    [?assertNot(lyn_devguard:local(req(#{H => V}))) || {H, V} <- [{<<"x-forwarded-for">>, <<"1.2.3.4">>}, {<<"X-Forwarded-Host">>, <<"1.2.3.4">>},
+                                                                {<<"forwarded">>, <<"for=1.2.3.4">>}, {<<"x-real-ip">>, <<"1.2.3.4">>}]],
+    ?assert(lyn_devguard:local(req(#{<<"via">> => <<"1.1 proxy">>}))),
     ?assert(lyn_devguard:is_ip(<<"::1">>)),
     ?assertNot(lyn_devguard:is_ip(<<"example.com">>)).

@@ -44,32 +44,23 @@ same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
     end.
 
 host_port(#lyn_req{host = Host0}, Default) ->
-    case uri_string:parse(<<"x://", (string:lowercase(Host0))/binary>>) of
+    case uri_string:parse(<<"x://", (lowercase(Host0))/binary>>) of
         #{host := H} = U -> {H, maps:get(port, U, Default)};
         _ -> none
     end.
 
-%% Tools for development (Studio, hot reload) answer only this computer, directly: not through a proxy, not under
-%% another host name (DNS rebinding), not for another site's page.
+%% Tools for development (hot reload) answer only this computer (lyn_devguard:local/1: not for a tunnel's or a proxy's
+%% visitors), under one of its names (not another one, as DNS rebinding would), and not for another site's page.
 -spec dev_access(#lyn_req{}) -> boolean().
-dev_access(#lyn_req{remote_ip = Ip, headers = H} = Req) ->
-    Proxied = lists:any(fun(K) -> maps:is_key(K, H) end,
-                        [<<"x-forwarded-for">>, <<"x-forwarded-host">>, <<"forwarded">>, <<"x-real-ip">>]),
-    {Name, _} = case host_port(Req, 0) of none -> {<<>>, 0}; HP -> HP end,
-    loopback(Ip) andalso not Proxied
-        andalso (Name =:= <<"localhost">> orelse loopback(Name))
-        andalso not cross_site(Req).
-
-loopback(Ip) ->
-    case inet:parse_address(binary_to_list(string:trim(Ip, both, "[]"))) of
-        {ok, {127, _, _, _}} -> true;
-        {ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true;
-        {ok, {0, 0, 0, 0, 0, 16#FFFF, A, _}} -> A bsr 8 =:= 127;
-        _ -> false
-    end.
+dev_access(Req) ->
+    lyn_devguard:local(Req) andalso lyn_devguard:asks_for_this_computer(Req) andalso not cross_site(Req).
 
 refuse() ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Cross-site request refused">>}, 403).
 
 header(Req, Key) ->
-    string:lowercase(string:trim(lyn_request:header(Req, Key, <<>>))).
+    lowercase(string:trim(lyn_request:header(Req, Key, <<>>))).
+
+%% (ASCII letters only in a value that isn't UTF-8)
+lowercase(B) ->
+    try string:lowercase(B) catch error:_ -> << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= B >> end.
