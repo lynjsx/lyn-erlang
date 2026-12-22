@@ -34,7 +34,7 @@ may_change(Req, Token) ->
 has_session(#lyn_req{session_id = Sid}) -> Sid =/= undefined.
 
 same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
-    case uri_string:parse(Origin) of
+    case parse(Origin) of
         #{scheme := OS, host := OH} = O when OH =/= <<>> ->
             Default = case OS of <<"https">> -> 443; _ -> 80 end,
             (OS =:= <<"https">> orelse (OS =:= <<"http">> andalso Scheme =/= <<"https">>))
@@ -44,32 +44,21 @@ same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
     end.
 
 host_port(#lyn_req{host = Host0}, Default) ->
-    case uri_string:parse(<<"x://", (string:lowercase(Host0))/binary>>) of
+    case parse(<<"x://", (lyn_devguard:lowercase(Host0))/binary>>) of
         #{host := H} = U -> {H, maps:get(port, U, Default)};
         _ -> none
     end.
 
-%% Tools for development (Studio, hot reload) answer only this computer, directly: not through a proxy, not under
-%% another host name (DNS rebinding), not for another site's page.
+%% Tools for development (Studio, hot reload) answer only the developer at this computer, and not for another site's page
 -spec dev_access(#lyn_req{}) -> boolean().
-dev_access(#lyn_req{remote_ip = Ip, headers = H} = Req) ->
-    Proxied = lists:any(fun(K) -> maps:is_key(K, H) end,
-                        [<<"x-forwarded-for">>, <<"x-forwarded-host">>, <<"forwarded">>, <<"x-real-ip">>]),
-    {Name, _} = case host_port(Req, 0) of none -> {<<>>, 0}; HP -> HP end,
-    loopback(Ip) andalso not Proxied
-        andalso (Name =:= <<"localhost">> orelse loopback(Name))
-        andalso not cross_site(Req).
-
-loopback(Ip) ->
-    case inet:parse_address(binary_to_list(string:trim(Ip, both, "[]"))) of
-        {ok, {127, _, _, _}} -> true;
-        {ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true;
-        {ok, {0, 0, 0, 0, 0, 16#FFFF, A, _}} -> A bsr 8 =:= 127;
-        _ -> false
-    end.
+dev_access(Req) ->
+    lyn_devguard:developer(Req) andalso not cross_site(Req).
 
 refuse() ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Cross-site request refused">>}, 403).
 
 header(Req, Key) ->
-    string:lowercase(string:trim(lyn_request:header(Req, Key, <<>>))).
+    lyn_devguard:lowercase(lyn_devguard:trim(lyn_request:header(Req, Key, <<>>))).
+
+%% (it stops with an error on bytes that aren't UTF-8)
+parse(Uri) -> try uri_string:parse(Uri) catch error:_ -> error end.

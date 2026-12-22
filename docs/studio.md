@@ -2,7 +2,31 @@
 
 `lyne dev`, then http://127.0.0.1:8080/_lyn/studio: pages, routes and functions, the component graph, a form to call functions, the database with an SQL field, jobs, recent requests with their times, signing in as a test user, and a page generated from a table.
 
-It is for development on this computer only. Production has none. It refuses other computers, requests through a proxy, other host names than `localhost` and `127.0.0.1`, and calls from other sites' pages. From elsewhere, use a tunnel:
+## Who can open it
+
+Studio, hot reloading and source maps (they hold the text of your `.lyne` files) are for you, at this computer. In production they don't exist.
+
+- The address bar says `localhost`, a name that ends in `.localhost`, `127.0.0.1` or `[::1]`.
+- Other computers and other sites' pages are refused.
+- So are visitors of a tunnel or proxy that says whom it connects for, as ngrok and cloudflared do. It connects from this computer too, so Lyn also reads the address it passes on, in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP` or `Forwarded`, and the name in `X-Forwarded-Host`. Studio's 403 says which header it was. `trustedProxies` changes nothing here.
+
+### Tunnels and proxies
+
+**What passes on no address opens Studio to everybody it lets in**: Lyn can't tell its visitors from you. Never put one of these in front of `lyne dev` where others can reach it:
+
+- a raw TCP forward: `ssh -R`, `ngrok tcp`, or a port forwarded in a router
+- a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`
+
+A proxy on this computer has to send the name you browse to and the visitor's address. In nginx:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Apache passes the address on by itself; add `ProxyPreserveHost On`.
+
+To use Studio on another machine, bring its port to your own computer and open `http://localhost:8080/_lyn/studio`:
 
 ```bash
 ssh -L 8080:127.0.0.1:8080 yourserver

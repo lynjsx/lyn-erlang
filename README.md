@@ -24,9 +24,11 @@ tickets() ->
 
 ## Quick Start
 
-You need Erlang/OTP 27 or newer, `rebar3`, a C compiler and SQLite's headers.
+You need Erlang/OTP 27 or newer, `rebar3`, a C compiler and SQLite's headers. Lyn Erlang isn't on Hex: you use it from a clone.
 
 ```bash
+git clone https://github.com/lynjsx/lyn-erlang
+cd lyn-erlang
 rebar3 compile
 ./bin/lyne new ../my_app
 cd ../my_app

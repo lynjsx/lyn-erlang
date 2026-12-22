@@ -471,7 +471,21 @@ s14_headers_take_no_line_breaks_test() ->
     ?assertEqual(<<"a\r\n..\r\nMAIL FROM:<x>\r\n.\r\n">>, lyn_mail:data_section(<<"a\n.\nMAIL FROM:<x>">>)),
     ?assertError(_, lyn_response:with_header(lyn_response:text(<<"x">>), <<"x-name">>, <<"a\r\nSet-Cookie: evil=1">>)),
     ?assertError(_, lyn_response:redirect(<<"/next\r\nSet-Cookie: evil=1">>, 302)),
-    [?assertError(_, lyn_response:redirect(U, 302)) || U <- [<<"https://evil.example/">>, <<"//evil.example">>, <<"/\\evil.example">>, <<"javascript:alert(1)">>]].
+    [?assertError(_, lyn_response:redirect(U, 302)) || U <- [<<"https://evil.example/">>, <<"//evil.example">>, <<"/\\evil.example">>, <<"/\t/evil.example">>, <<"javascript:alert(1)">>]].
+
+%% ?next= from a link that someone sent: browsers skip tabs and newlines in a URL, and read a backslash as a slash
+redirects_stay_on_this_site_test() ->
+    Files = #{"ui/next.lyne" => <<"-module(hard_next).\n-page(\"/next\").\nnext(#{<<\"next\">> := N}) -> lyn_page:redirect(N).\n\n"
+                                  "-route({get, \"/go\"}).\ngo(#{<<\"next\">> := N}) -> lyn_response:redirect(N).\n">>},
+    with_app(Files, fun(C, _) ->
+        [begin
+             Go = fun(To) -> R = lyn_test:get(C, <<Path/binary, "?next=", To/binary>>), {status_of(R), maps:get(<<"location">>, maps:get(headers, R), none)} end,
+             ?assertEqual({302, <<"/a?b=c#d">>}, Go(<<"/a%3Fb=c%23d">>)),
+             [?assertEqual({Path, To, {500, none}}, {Path, To, Go(To)})
+              || To <- [<<"/%09/evil.example">>, <<"%09//evil.example">>, <<"/%09%09\\\\evil.example">>, <<"%09https://evil.example">>, <<"h%09ttps://evil.example">>,
+                        <<"/%0A/evil.example">>, <<"//evil.example">>, <<"/%5Cevil.example">>]]
+         end || Path <- [<<"/next">>, <<"/go">>]]
+    end).
 
 %% A server on this computer with a certificate for `localhost` from an authority of its own
 tls_files(Dir) ->
@@ -666,7 +680,7 @@ s19_studio_is_for_this_computer_test() ->
         ?assertEqual(200, Get(#{})),
         ?assertEqual(403, Get(#{headers => #{<<"host">> => <<"evil.example">>}})),
         ?assertEqual(403, Get(#{headers => #{<<"sec-fetch-site">> => <<"cross-site">>}})),
-        ?assertEqual(403, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1">>}})),
+        ?assertEqual(403, Get(#{headers => #{<<"x-forwarded-for">> => <<"203.0.113.5">>}})),
         os:putenv("LYN_STUDIO_ALLOW_REMOTE", "1"),
         try ?assertEqual(403, Get(#{remote_ip => <<"203.0.113.5">>})) after os:unsetenv("LYN_STUDIO_ALLOW_REMOTE") end,
         Sql = fun(H) -> status_of(lyn_test:post_json(C, <<"/_lyn/studio/api/sql">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H})) end,
