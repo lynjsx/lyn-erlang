@@ -239,6 +239,8 @@ collect_forms([{function, Line, Name, Arity, Clauses} | Rest], ModName, Preamble
         name_bin => atom_to_binary(Name, utf8),
         arity => Arity,
         line => line(Line),
+        %% where its attributes start: the %% comment above them describes it (the Admin Console shows it)
+        doc_line => line(maps:get(line, PendingAnn, Line)),
         clauses => Clauses,
         annotations => maps:remove(line, PendingAnn)
     },
@@ -334,7 +336,7 @@ clauses_return_jsx(Clauses, JsxNodes) ->
         Clauses
     ).
 
-compile_fn(#{name := Name, name_bin := NameBin, arity := Arity, clauses := Clauses, annotations := Ann, line := Line}, ModBin, JsxNodes, CompMap, SFns, RawSource, File) ->
+compile_fn(#{name := Name, name_bin := NameBin, arity := Arity, clauses := Clauses, annotations := Ann, line := Line} = Spec, ModBin, JsxNodes, CompMap, SFns, RawSource, File) ->
     Fqn = <<ModBin/binary, ":", NameBin/binary>>,
     IsComp =
         maps:get(component, Ann, false) =:= true orelse
@@ -347,7 +349,8 @@ compile_fn(#{name := Name, name_bin := NameBin, arity := Arity, clauses := Claus
         true ->
             compile_component(Name, NameBin, Arity, Clauses, Ann, Line, Fqn, ModBin, JsxNodes, CompMap, SFns, RawSource, File);
         false ->
-            compile_server_fn(Name, NameBin, Arity, Clauses, Ann, Line, Fqn, JsxNodes, CompMap)
+            #{meta := FnMeta} = Fn = compile_server_fn(Name, NameBin, Arity, Clauses, Ann, Line, Fqn, JsxNodes, CompMap),
+            Fn#{meta => FnMeta#{doc_line => maps:get(doc_line, Spec, Line)}}
     end.
 
 compile_component(Name, NameBin, Arity, Clauses, Ann, Line, Fqn, ModBin, JsxNodes, CompMap, {ServerFnMap, RpcFns}, RawSource, File) ->

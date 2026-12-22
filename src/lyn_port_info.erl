@@ -9,7 +9,7 @@
 -include("lyn.hrl").
 
 -export([framework/0, studio_features/0, admin_features/0, studio_text/0, admin_text/0, admin_docs/0,
-         components_repo/0, ui_file/1, page/2]).
+         components_repo/0, ui_file/1, page/2, script_json/1]).
 
 -define(COMPONENTS_REPO, <<"lynjsx/erlang-components">>).
 
@@ -127,3 +127,17 @@ fill(Bin, Keys, Vars, Acc) ->
             <<Before:Pos/binary, Key:Len/binary, Rest/binary>> = Bin,
             fill(Rest, Keys, Vars, [maps:get(Key, Vars), Before | Acc])
     end.
+
+%% JSON that can stand inside a <script>: <, >, &, ' and " (inside strings) as \u003C, \u003E, \u0026, \u0027 and
+%% \u0022; / stays as it is (docs/studio-api.md, __BASE_JSON__ and __LOGIN_JSON__)
+script_json(Term) ->
+    iolist_to_binary(safe(lyn_json:encode(Term), [])).
+
+safe(<<>>, Acc) -> lists:reverse(Acc);
+safe(<<"\\", "\"", Rest/binary>>, Acc) -> safe(Rest, [<<"\\u0022">> | Acc]);
+safe(<<"\\", C, Rest/binary>>, Acc) -> safe(Rest, [<<"\\", C>> | Acc]);
+safe(<<"<", Rest/binary>>, Acc) -> safe(Rest, [<<"\\u003C">> | Acc]);
+safe(<<">", Rest/binary>>, Acc) -> safe(Rest, [<<"\\u003E">> | Acc]);
+safe(<<"&", Rest/binary>>, Acc) -> safe(Rest, [<<"\\u0026">> | Acc]);
+safe(<<"'", Rest/binary>>, Acc) -> safe(Rest, [<<"\\u0027">> | Acc]);
+safe(<<C, Rest/binary>>, Acc) -> safe(Rest, [C | Acc]).

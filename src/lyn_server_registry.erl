@@ -23,7 +23,10 @@
     clear/0,
     dispatch_rpc/3,
     dispatch_endpoint/3,
-    respond/4
+    respond/4,
+    invoke/3,
+    args_from_map/2,
+    snake/1
 ]).
 
 -define(NS_FN, server_fns).
@@ -111,10 +114,12 @@ respond(Via, Fqn, Args, #lyn_req{} = Req) ->
     case find_for(Via, Fqn) of
         undefined ->
             rpc_response(not_found());
-        Entry ->
-            Given = case Via =:= admin andalso is_list(Args) andalso length(Args) < maps:get(arity, Entry) of
-                true -> pad_or_trim_args(Args, maps:get(arity, Entry));
-                false -> Args
+        Entry0 ->
+            Entry = Entry0,
+            Args1 = case is_map(Args) of true -> args_from_map(Entry, Args); false -> Args end,
+            Given = case Via =:= admin andalso is_list(Args1) andalso length(Args1) < maps:get(arity, Entry) of
+                true -> pad_or_trim_args(Args1, maps:get(arity, Entry));
+                false -> Args1
             end,
             lyn_pipeline:run(maps:get(middleware, Entry, []), Req, fun(R) ->
                 rpc_response(invoke_entry(Entry, Given, R))
@@ -149,6 +154,27 @@ rpc_response({error, Status, Msg, Errors}) ->
     end;
 rpc_response({exception, Class, Reason, Stack}) ->
     erlang:raise(Class, Reason, Stack).
+
+%% Runs a function's guards and the function itself (not its middleware): `{ok, Result}`, `{error, ...}`, `{exception, ...}`
+invoke(Entry, Args, Req) ->
+    invoke_entry(Entry, Args, Req).
+
+%% Named arguments (`{"title": ..., "dry_run": ...}`, as the Admin Console sends them) in the function's order: each
+%% name is its argument's variable name in snake_case (`DryRun` is `dry_run`), or the variable name itself
+args_from_map(#{params := Names, arity := Arity}, Map) when length(Names) =:= Arity ->
+    [case maps:find(snake(N), Map) of
+         {ok, V} -> V;
+         error -> maps:get(N, Map, undefined)
+     end || N <- Names];
+args_from_map(#{arity := Arity}, _Map) ->
+    lists:duplicate(Arity, undefined).
+
+%% `DryRun` -> `dry_run`, `_Req` -> `req`
+snake(Name0) ->
+    Name = string:trim(to_bin(Name0), leading, "_"),
+    S = re:replace(re:replace(Name, <<"([a-z0-9])([A-Z])">>, <<"\\1_\\2">>, [global, {return, binary}]),
+                   <<"([A-Z]+)([A-Z][a-z])">>, <<"\\1_\\2">>, [global, {return, binary}]),
+    string:lowercase(S).
 
 dispatch_endpoint(Entry, Params, #lyn_req{} = Req) ->
     Arity = maps:get(arity, Entry, 0),

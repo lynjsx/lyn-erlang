@@ -9,7 +9,8 @@
 
 -export([
     render_page/4,
-    render_not_found/2
+    render_not_found/2,
+    render_component_document/5
 ]).
 
 render_page(Route, Params, #lyn_req{} = Req, #{config := Cfg, router := Router}) ->
@@ -29,6 +30,17 @@ render_page(Route, Params, #lyn_req{} = Req, #{config := Cfg, router := Router})
         undefined -> {ok, finalize_document(Html, Cfg, Req)};
         Redirect -> Redirect
     end.
+
+%% One component as a whole page, without layouts (Lyn Studio's component demos)
+render_component_document(Mod, Name, Title, #lyn_req{} = Req, Cfg) ->
+    lyn_component_registry:reset_page_usage(),
+    lyn_page:reset(),
+    lyn_ui:z_reset(),
+    lyn_context:clear(),
+    lyn_page:set_request(Req),
+    lyn_page:title(Title),
+    Html = invoke_component(#{fqn => Name, module => Mod, name => Name}, #{}),
+    finalize_document(lyn_raw_html:new(lyn_html:render_children(Html)), Cfg, Req).
 
 render_not_found(#lyn_req{} = Req, #{config := Cfg, router := Router}) ->
     lyn_component_registry:reset_page_usage(),
