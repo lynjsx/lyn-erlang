@@ -1,8 +1,9 @@
 -module(lyn_studio).
 
 %% Lyn Studio (`/_lyn/studio`):
-%%   - Development only, and only for this computer: never in production, not through a proxy, not under another host
-%%     name, not for another site's page. From elsewhere, use a tunnel: ssh -L 8080:127.0.0.1:8080 yourserver
+%%   - Development only, and only for the developer at this computer (lyn_devguard): never in production, not for the
+%%     visitors of a tunnel or proxy, not under another host name, not for another site's page. From elsewhere:
+%%     ssh -L 8080:127.0.0.1:8080 yourserver
 %%   - Overview, Routes & Pages, the component graph (Components), Interactive RPC Playground, Database Browser + SQL Runner,
 %%     Queue Inspector, Request Profiler, Sign-in Tester, and CRUD Generator!
 
@@ -11,11 +12,13 @@
 -export([handle/2]).
 
 handle(#lyn_req{method = Method, path = Path} = Req, #{config := Cfg} = Project) ->
-    Open = Cfg#lyn_config.studio =:= true andalso not lyn_config:is_prod(Cfg) andalso lyn_origin:dev_access(Req),
+    On = Cfg#lyn_config.studio =:= true andalso not lyn_config:is_prod(Cfg),
+    Open = On andalso lyn_origin:dev_access(Req),
     Changes = Method =/= <<"GET">> andalso Method =/= <<"HEAD">>,
     case Open of
         false ->
-            lyn_response:html(<<"<h1>403 Lyn Studio is only available in local development</h1>">>, 403);
+            Why = case On of true -> lyn_html:escape(lyn_devguard:reason(Req)); false -> <<>> end,
+            lyn_response:html(<<"<h1>403 Lyn Studio is only available in local development</h1><p>", Why/binary, "</p>">>, 403);
         true when Changes ->
             case lyn_auth:verify_csrf(Req, lyn_request:header(Req, <<"x-csrf-token">>, <<>>)) of
                 true -> route_studio(Method, Path, Req, Project);

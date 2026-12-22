@@ -13,4 +13,6 @@ Dispatch = cowboy_router:compile([{'_', [
 
 In an Elli handler: `handle(Req, Project) -> lyn_cowboy:handle_elli(Req, Project).`
 
-Then the host server's limits hold for connections and headers instead of [Lyn's](security.md), and bodies end at 16 MB. There is no event stream at `/_lyn/live`; pages don't need it. The adapter is tested with stand-ins for both servers, not with the real ones.
+Then the host server's limits hold for connections and headers instead of [Lyn's](security.md), and bodies end at 16 MB. There is no event stream at `/_lyn/live`; pages don't need it. An adapter of your own gives `lyn_request:new/1` the address that connected as `remote_ip`, never one from a header: without it, or from another computer, [Studio](studio.md#who-can-open-it) stays shut. It passes on every header, also one that was sent twice.
+
+The adapter is tested with stand-ins for both servers, not with the real ones.

@@ -68,7 +68,7 @@ location(Url, Status) ->
 
 %% Browsers skip tabs and newlines in a URL and read a backslash as a slash
 local_url(Url) ->
-    not has_control(Url)
+    not has_control(Url) andalso binary:match(Url, <<"\t">>) =:= nomatch
         andalso re:run(Url, <<"^\\s*([a-z][a-z0-9+.-]*:|[/\\\\]{2})">>, [caseless]) =:= nomatch.
 
 sse(StreamFun) when is_function(StreamFun, 1) ->

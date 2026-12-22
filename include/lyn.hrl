@@ -1,7 +1,7 @@
 -ifndef(LYN_HRL).
 -define(LYN_HRL, true).
 
--define(LYN_VERSION, <<"0.2.0">>).
+-define(LYN_VERSION, <<"0.2.1">>).
 
 -record(lyn_raw, {
     html = <<>> :: binary()
@@ -46,7 +46,9 @@
     session_id = undefined :: binary() | undefined,
     csrf_token = <<>> :: binary(),
     start_us = 0 :: integer(),
-    socket = undefined :: term()
+    socket = undefined :: term(),
+    %% The address that connected, before trustedProxies made remote_ip the visitor's (lyn_devguard)
+    peer = undefined :: binary() | undefined
 }).
 
 -record(lyn_res, {

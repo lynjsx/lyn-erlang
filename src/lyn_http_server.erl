@@ -249,7 +249,7 @@ parse_header_lines([Line | Rest], Acc) ->
     case re:run(Line, <<"^([A-Za-z0-9!#$%&'*+.^_`|~-]+):[ \\t]*([^\\x00-\\x08\\x0a-\\x1f\\x7f]*)\\z">>, [{capture, all_but_first, binary}]) of
         {match, [Name, Val0]} ->
             K = string:lowercase(Name),
-            Val = string:trim(Val0),
+            Val = lyn_devguard:trim(Val0),
             case Acc of
                 #{K := _} when K =:= <<"content-length">>; K =:= <<"transfer-encoding">>; K =:= <<"host">>;
                                K =:= <<"origin">>; K =:= <<"authorization">> ->

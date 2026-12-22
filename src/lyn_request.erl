@@ -47,6 +47,7 @@ new(Map) when is_map(Map) ->
         scheme = to_bin(maps:get(scheme, Map, <<"http">>)),
         host = to_bin(maps:get(host, Map, maps:get(<<"host">>, Headers, <<"127.0.0.1">>))),
         port = maps:get(port, Map, 8080),
+        peer = to_bin(maps:get(remote_ip, Map, undefined)),
         start_us = erlang:monotonic_time(microsecond)
     }.
 
@@ -290,15 +291,21 @@ strip_trailing_crlf(Bin) ->
         true -> Bin
     end.
 
+%% A name sent more than once (Elli gives a list) keeps every value, joined as HTTP joins them: a proxy's
+%% X-Forwarded-For must not be lost behind the visitor's
 normalize_headers(Map) when is_map(Map) ->
-    maps:fold(
-        fun(K, V, Acc) -> Acc#{string:lowercase(to_bin(K)) => to_bin(V)} end,
-        #{},
-        Map
-    );
+    normalize_headers(maps:to_list(Map));
 normalize_headers(List) when is_list(List) ->
     lists:foldl(
-        fun({K, V}, Acc) -> Acc#{string:lowercase(to_bin(K)) => to_bin(V)} end,
+        fun({K0, V0}, Acc) ->
+            K = string:lowercase(to_bin(K0)),
+            V = to_bin(V0),
+            case Acc of
+                #{K := Prev} when K =:= <<"cookie">> -> Acc#{K => <<Prev/binary, "; ", V/binary>>};
+                #{K := Prev} -> Acc#{K => <<Prev/binary, ", ", V/binary>>};
+                _ -> Acc#{K => V}
+            end
+        end,
         #{},
         List
     ).

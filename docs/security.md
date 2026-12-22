@@ -71,6 +71,8 @@ A request whose end is unclear (a length and chunks, two lengths, a bad chunk si
 
 `X-Forwarded-For` and `X-Forwarded-Proto` count only from an address in `trustedProxies`; without it every visitor has the proxy's address, also for rate limits.
 
+In front of a development server, some tunnels and proxies pass on no address (`ssh -R`, `ngrok tcp`, nginx with only `proxy_pass`). Lyn can't tell their visitors from you and opens Studio to them: [tunnels and proxies](studio.md#tunnels-and-proxies).
+
 ## Left to you
 
 - **A content security policy.** None is sent until you set `csp`. Pages hold their data in an inline JSON script and their component code in an inline module, so a policy without `'unsafe-inline'` for scripts stops interactive components.

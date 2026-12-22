@@ -70,11 +70,12 @@ wrap_layouts(Layouts, Content0, _Req) ->
     ),
     lyn_raw_html:new(lyn_html:render_children(Res)).
 
-finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload = Hot}, #lyn_req{csrf_token = Csrf, user = User}) ->
+finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload = Hot}, #lyn_req{csrf_token = Csrf, user = User} = Req) ->
     Html = lyn_html:render_children(Html0),
     Ver = lyn_browser_runtime:version(),
     CompJs = lyn_component_registry:page_js(#{
-        debug => Debug,
+        %% With source maps, which hold the text of the .lyne files
+        debug => Debug andalso lyn_devguard:developer(Req),
         rpc_url => <<"/_lyn/rpc">>,
         hmr_url => case Hot of true -> <<"/_lyn/hmr">>; false -> undefined end
     }),

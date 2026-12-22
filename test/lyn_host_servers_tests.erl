@@ -65,18 +65,53 @@ cowboy_test() ->
         ?assertMatch({413, _, _}, Ask(<<"POST">>, <<"/echo">>, Json, lists:duplicate(18, binary:copy(<<"x">>, 1024 * 1024)))),
         lyn_live:allow_channel(<<"host">>, fun(_, _) -> true end),
         ?assertMatch({406, _, _}, Ask(<<"GET">>, <<"/_lyn/live?channels=host">>, #{<<"accept">> => <<"text/event-stream">>}, [])),
-        ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/live?channels=host">>, #{}, []))
+        ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/live?channels=host">>, #{}, [])),
+        %% Studio: Cowboy's peer is the connection's, and a header names the visitor in any spelling
+        Studio = fun(H) -> element(1, Ask(<<"GET">>, <<"/_lyn/studio">>, H#{<<"host">> => <<"localhost">>}, [])) end,
+        ?assertEqual(200, Studio(#{})),
+        ?assertEqual(200, Studio(#{<<"x-forwarded-for">> => <<"127.0.0.1">>})),
+        ?assertEqual(403, Studio(#{<<"x_forwarded_for">> => <<"203.0.113.9">>})),
+        ?assertEqual(403, Studio(#{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.9">>}))
     end).
 
+%% Elli's `peer/1` may believe X-Forwarded-For: the stand-in's says what `peer` holds, as if a header had told it
 elli_test() ->
-    stand_in(elli_request, "method(#{m := M}) -> M. raw_path(#{p := P}) -> P. headers(#{h := H}) -> H. body(_) -> <<>>. peer(_) -> <<\"127.0.0.1\">>."),
+    stand_in(elli_request, "method(#{m := M}) -> M. raw_path(#{p := P}) -> P. headers(#{h := H}) -> H. body(_) -> <<>>."
+                           " peer(#{peer := P}) -> P; peer(_) -> <<\"127.0.0.1\">>."
+                           " to_proplist(#{s := S}) -> [{method, 'GET'}, {socket, S}]; to_proplist(_) -> [{method, 'GET'}]."),
     app(fun(Dir, _) ->
         Project = lyn_project:load(Dir),
         Ask = fun(P, H) -> lyn_cowboy:handle_elli(#{m => 'GET', p => P, h => H}, Project) end,
         {200, _, Page} = Ask(<<"/">>, []),
         ?assertMatch({_, _}, binary:match(iolist_to_binary(Page), <<"Tea: 12">>)),
-        %% Who writes X-Forwarded-For isn't this computer
         Host = {<<"Host">>, <<"127.0.0.1:8080">>},
-        ?assertMatch({200, _, _}, Ask(<<"/_lyn/studio">>, [Host])),
-        ?assertMatch({403, _, _}, Ask(<<"/_lyn/studio">>, [Host, {<<"X-Forwarded-For">>, <<"127.0.0.1">>}]))
+        Studio = fun(Extra, H) -> element(1, lyn_cowboy:handle_elli(Extra#{m => 'GET', p => <<"/_lyn/studio">>, h => [Host | H]}, Project)) end,
+        %% Without the connection: Elli's peer/1, unless a header names an address (in any spelling)
+        ?assertEqual(200, Studio(#{}, [])),
+        [?assertEqual({H, 403}, {H, Studio(#{}, [{H, <<"127.0.0.1">>}])})
+         || H <- [<<"X-Forwarded-For">>, <<"X_Forwarded_For">>, <<"x.real.ip">>, <<"Forwarded">>, <<"CF-Connecting-IP">>]],
+        ?assertEqual(403, Studio(#{peer => undefined}, [])),
+        ?assertEqual(403, Studio(#{peer => <<"203.0.113.9">>}, [])),
+        %% With it: the address that connected, whatever peer/1 says
+        {ok, L} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}, binary, {active, false}]),
+        {ok, Port} = inet:port(L),
+        {ok, Out} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+        {ok, S} = gen_tcp:accept(L),
+        try
+            Sock = #{s => {plain, S}, peer => <<"203.0.113.9">>},
+            ?assertEqual(200, Studio(Sock, [])),
+            ?assertEqual(200, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}])),
+            %% Every line of a name counts, whichever comes first
+            ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"203.0.113.9">>}, {<<"X-Forwarded-For">>, <<"127.0.0.1">>}])),
+            ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}, {<<"x-forwarded-for">>, <<"203.0.113.9">>}])),
+            ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}, {<<"X_Forwarded_For">>, <<"203.0.113.9">>}])),
+            %% A connection that can't be asked: as without one
+            ?assertEqual(403, Studio(#{s => {ssl, not_a_socket}, peer => <<"203.0.113.9">>}, [])),
+            ok = gen_tcp:close(S),
+            ?assertEqual(403, Studio(#{s => {plain, S}, peer => <<"203.0.113.9">>}, [])),
+            ?assertEqual(200, Studio(#{s => {plain, S}}, []))
+        after
+            gen_tcp:close(Out),
+            gen_tcp:close(L)
+        end
     end).

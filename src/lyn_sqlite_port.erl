@@ -4,6 +4,10 @@
 %% Zero-dependency SQLite 3 Port Driver GenServer speaking 4-byte length-prefixed
 %% binary frames (`{packet, 4}`) to `priv/lyn_sqlite_port`.
 %% Serializes transactions per owner process and rolls back automatically on crash.
+%%
+%% How long a query may run is decided in that program, which stops it (`query_ms` in start_link/1, 30 seconds unless
+%% set). This process always waits for the answer: if it gave up first, the late one would answer the next query,
+%% and one visitor would get another one's rows.
 
 -export([
     start_link/1,
@@ -27,6 +31,7 @@
 -define(TYPE_BLOB, 4).
 
 -define(MAX_WAIT, 30000).
+-define(QUERY_MS, 30000).
 
 start_link(Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
@@ -67,7 +72,8 @@ init(Opts) ->
     case send_and_recv(Port, Frame) of
         {ok, _} ->
             _ = send_and_recv(Port, raw_frame(<<"PRAGMA foreign_keys = ON;">>)),
-            {ok, #{port => Port, path => Path, owner => undefined, waiting => queue:new()}};
+            {ok, #{port => Port, path => Path, owner => undefined, waiting => queue:new(),
+                   query_ms => maps:get(query_ms, Opts, ?QUERY_MS)}};
         {error, Reason} ->
             safe_close_port(Port),
             {stop, Reason}
@@ -130,9 +136,9 @@ drain_waiting(State) ->
 
 run_op({exec_raw, Sql}, _Pid, #{port := Port} = State) ->
     {send_and_recv(Port, raw_frame(Sql)), State};
-run_op({query, Sql, Bindings}, _Pid, #{port := Port} = State) ->
+run_op({query, Sql, Bindings}, _Pid, #{port := Port, query_ms := Ms} = State) ->
     Frame = iolist_to_binary([
-        <<?OP_QUERY, (byte_size(Sql)):32/big-unsigned>>,
+        <<?OP_QUERY, Ms:32/big-unsigned, (byte_size(Sql)):32/big-unsigned>>,
         Sql,
         <<(length(Bindings)):32/big-unsigned>>,
         [encode_binding(B) || B <- Bindings]
@@ -170,8 +176,6 @@ send_and_recv(Port, Frame) ->
             decode_response(Resp);
         {Port, {exit_status, Status}} ->
             {error, {Status, iolist_to_binary(io_lib:format("SQLite port exited with status ~p", [Status]))}}
-    after 30000 ->
-        {error, {-1, <<"SQLite port query timed out">>}}
     end.
 
 encode_binding(undefined) -> <<?TYPE_NULL>>;

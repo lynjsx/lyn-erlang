@@ -34,6 +34,32 @@ sqlite_query_builder_transactions_and_hooks_test() ->
     ?assertEqual(2, lyn_query:count(lyn_query:from(<<"items">>))),
     ?assertEqual(500, maps:get(<<"price">>, lyn_query:find(lyn_query:from(<<"items">>), Id1))).
 
+%% A query that takes too long is stopped where it runs. Its answer never goes to the next one, which may be another
+%% visitor's.
+a_query_that_takes_too_long_test() ->
+    Endless = <<"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) AS c FROM n">>,
+    {ok, Pid} = lyn_sqlite_port:start_link(#{path => <<":memory:">>, query_ms => 100}),
+    Rows = fun(Sql) -> {ok, #{rows := R}} = lyn_sqlite_port:query(Pid, Sql), R end,
+    [] = Rows(<<"CREATE TABLE t (v)">>),
+    ?assertMatch({error, {9, <<"Stopped: the query took too long">>}}, lyn_sqlite_port:query(Pid, Endless)),
+    ?assertEqual([#{<<"mine">> => 1}], Rows(<<"SELECT 1 AS mine">>)),
+    ?assertEqual([#{<<"mine">> => 2}], Rows(<<"SELECT 2 AS mine">>)),
+    %% An error of another kind keeps its own words
+    [] = Rows(<<"CREATE TABLE once (id INTEGER PRIMARY KEY)">>),
+    [] = Rows(<<"INSERT INTO once VALUES (1)">>),
+    ?assertMatch({error, {_, <<"UNIQUE constraint failed: once.id">>}}, lyn_sqlite_port:query(Pid, <<"INSERT INTO once VALUES (1)">>)),
+    %% A write that is stopped leaves nothing behind, and its transaction ends
+    {ok, _} = lyn_sqlite_port:begin_tx(Pid, <<"BEGIN IMMEDIATE">>),
+    ?assertMatch({error, {9, _}}, lyn_sqlite_port:query(Pid, <<"INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n">>)),
+    _ = lyn_sqlite_port:finish_tx(Pid, <<"ROLLBACK">>),
+    ?assertEqual([#{<<"n">> => 0}], Rows(<<"SELECT COUNT(*) AS n FROM t">>)),
+    %% A caller that is gone before its query ends
+    Gone = spawn(fun() -> lyn_sqlite_port:query(Pid, Endless) end),
+    timer:sleep(30),
+    exit(Gone, kill),
+    ?assertEqual([#{<<"mine">> => 3}], Rows(<<"SELECT 3 AS mine">>)),
+    ok = lyn_sqlite_port:close(Pid).
+
 one_statement_with_its_own_values_test() ->
     {ok, _} = application:ensure_all_started(lyn),
     {ok, _} = lyn_db:connect(<<":memory:">>),
