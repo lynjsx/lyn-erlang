@@ -411,6 +411,18 @@ env_reveal(Req, _Project) ->
 need_db() ->
     lyn_db:is_connected() orelse throw({studio_error, 400, <<"Database is not connected">>}).
 
+%% A query or a migration opens lyn.json's database (making the file), as the app's first query would
+open_db(#lyn_config{db_path = Path} = Cfg) ->
+    case lyn_db:is_connected() of
+        true -> true;
+        false when is_binary(Path), Path =/= <<>> ->
+            case lyn_db:connect(lyn_config:resolve_path(Cfg, Path)) of
+                {ok, _} -> true;
+                _ -> need_db()
+            end;
+        false -> need_db()
+    end.
+
 columns(Table) ->
     [#{<<"name">> => maps:get(<<"name">>, C), <<"type">> => maps:get(<<"type">>, C, <<>>),
        <<"nullable">> => maps:get(<<"notnull">>, C, 0) =:= 0, <<"default">> => maps:get(<<"dflt_value">>, C, null),
@@ -442,8 +454,8 @@ db_rows(#lyn_req{query = Q}, _Project) ->
     json(#{<<"items">> => Items, <<"total">> => Total, <<"page">> => Page, <<"perPage">> => PerPage,
            <<"lastPage">> => Last, <<"hasMore">> => Page < Last, <<"columns">> => columns(Table)}).
 
-db_query(Req, _Project) ->
-    need_db(),
+db_query(Req, #{config := Cfg}) ->
+    open_db(Cfg),
     Body = body(Req),
     Sql = string:trim(to_text(maps:get(<<"sql">>, Body, <<>>))),
     AllowWrite = maps:get(<<"allowWrite">>, Body, false) =:= true,
@@ -488,7 +500,7 @@ migrations(_Req, #{config := Cfg}) ->
     end.
 
 migrations_run(_Req, #{config := Cfg}) ->
-    need_db(),
+    open_db(Cfg),
     #{applied := Applied} = lyn_migrator:migrate(migrations_dir(Cfg)),
     json(#{<<"ok">> => true, <<"applied">> => Applied, <<"migrations">> => migration_status(Cfg)}).
 
