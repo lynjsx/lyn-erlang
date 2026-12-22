@@ -274,15 +274,20 @@ cmd_build(Opts) ->
     ),
     %% 3. Write standalone runnable production server launcher (`dist/server`)
     PkgRoot = case os:getenv("LYN_PACKAGE_ROOT") of false -> ""; V -> V end,
+    %% (the app is the folder dist/ is in, wherever that is moved; one built elsewhere names the app's folder)
+    Quoted = fun(Path) -> re:replace(unicode:characters_to_binary(Path), <<"[\\\\\"$`]">>, <<"\\\\&">>, [global, {return, binary}]) end,
+    AppRoot = case filename:dirname(OutDir) =:= filename:absname(Dir) of
+        true -> <<"$DIR/..">>;
+        false -> Quoted(filename:absname(Dir))
+    end,
     ServerScript = iolist_to_binary([
         <<"#!/usr/bin/env bash\nset -euo pipefail\n">>,
         <<"DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n">>,
-        <<"APP_ROOT=\"$(cd \"$DIR/..\" && pwd)\"\n">>,
-        <<"LYN_ROOT=\"${LYN_PACKAGE_ROOT:-">>, unicode:characters_to_binary(PkgRoot), <<"}\"\n">>,
+        <<"LYN_ROOT=\"${LYN_PACKAGE_ROOT:-">>, Quoted(PkgRoot), <<"}\"\n">>,
         <<"export LYN_ENV=prod\n">>,
         <<"export LYN_HOT=0\n">>,
         <<"export LYN_STUDIO=0\n">>,
-        <<"export LYN_CALLER_CWD=\"$APP_ROOT\"\n">>,
+        <<"cd \"">>, AppRoot, <<"\"\n">>,
         <<"exec \"$LYN_ROOT/bin/lyne\" serve --prod \"$@\"\n">>
     ]),
     ServerPath = filename:join(OutDir, "server"),

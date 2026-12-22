@@ -43,6 +43,34 @@ folders_of_the_project_test() ->
         has(<<"Migrated batch 1: []">>, binary:replace(run(["migrate", Dir]), <<"batch 2">>, <<"batch 1">>))
     end).
 
+%% What `build` makes starts the app it was built from, whatever folder it is started from (as a service manager does)
+built_server_test() ->
+    with_dir(#{"bin/lyne" => <<"#!/bin/sh\necho \"in $(pwd): $*, $LYN_ENV\"\n">>}, fun(Lyn) ->
+        ok = file:change_mode(filename:join(Lyn, "bin/lyne"), 8#755),
+        App = filename:join(Lyn, "my \"shop\" $HOME é"),
+        ok = filelib:ensure_dir(filename:join(App, "ui/pages/x")),
+        ok = file:write_file(filename:join(App, "ui/pages/index.lyne"), <<"-page(\"/\").\nindex() -> <p>x</p>.\n">>),
+        Was = os:getenv("LYN_PACKAGE_ROOT"),
+        os:putenv("LYN_PACKAGE_ROOT", Lyn),
+        try
+            [begin
+                 has(<<"Built 1 modules">>, run(["build", App | Out])),
+                 Port = open_port({spawn_executable, Server}, [{args, ["--port=81"]}, {cd, "/"}, exit_status, binary, stderr_to_stdout]),
+                 Said = said(Port, <<>>),
+                 has(<<"serve --prod --port=81, prod\nexit 0">>, Said),
+                 has(<<"/my \"shop\" $HOME é: serve"/utf8>>, Said)
+             end || {Out, Server} <- [{[], filename:join(App, "dist/server")}, {["--out", filename:join(Lyn, "elsewhere")], filename:join(Lyn, "elsewhere/server")}]]
+        after
+            case Was of false -> os:unsetenv("LYN_PACKAGE_ROOT"); _ -> os:putenv("LYN_PACKAGE_ROOT", Was) end
+        end
+    end).
+
+said(Port, Acc) ->
+    receive
+        {Port, {data, D}} -> said(Port, <<Acc/binary, D/binary>>);
+        {Port, {exit_status, S}} -> <<Acc/binary, "exit ", (integer_to_binary(S))/binary>>
+    after 20000 -> error({still_running, Acc}) end.
+
 commands_test() ->
     with_dir(#{"lyn.json" => <<"{}">>, "ui/pages/index.lyne" => <<"-page(\"/\").\nindex() -> <p>x</p>.\n">>}, fun(Dir) ->
         [has(<<"Usage: lyne <command>">>, run(A)) || A <- [[], ["help"], ["--help"], ["-h"]]],
