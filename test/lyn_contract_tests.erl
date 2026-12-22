@@ -6,7 +6,7 @@
 %% names and types of the contract (test/fixtures/studio-api.shapes, from lyn-php's docs/studio-api.md): nothing
 %% missing, nothing more, numbers as numbers. The same for an app without a database, pages or .env.
 %%
-%% With LYN_ANSWERS=<dir> the answers go there as JSON too: test/pages.mjs opens the shared pages with them.
+%% Then test/pages.mjs opens every view of the pages, as they are served, with these answers.
 
 -define(SHA, <<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>).
 
@@ -54,6 +54,7 @@ with_app(Files, Fun) ->
     lyn_profiler:clear(),
     lyn_ui_kit:set_fetcher(fun github/1),
     erase(answers),
+    erase(said),
     try Fun(lyn_test:new(Dir), Dir)
     after
         [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
@@ -102,14 +103,38 @@ answer(C, Area, Prefix, Headers, Action, Body) ->
     ?assertEqual({Action, []}, {Action, lyn_contract:check(Area, Name, Json)}),
     Kept = case get(answers) of undefined -> #{}; M -> M end,
     put(answers, maps:update_with({Area, Name}, fun(L) -> [Json | L] end, [Json], Kept)),
-    case os:getenv("LYN_ANSWERS") of
-        false -> ok;
-        Out ->
-            File = filename:join(Out, binary_to_list(<<Area/binary, "-", (binary:replace(Action, [<<"/">>, <<"?">>, <<"=">>, <<"&">>], <<"_">>, [global]))/binary, ".json">>)),
-            ok = filelib:ensure_dir(File),
-            ok = file:write_file(File, lyn_json:encode(Json))
-    end,
+    %% (of the answers to one question, the one that says most goes to the pages)
+    Said = case get(said) of undefined -> #{}; S -> S end,
+    put(said, maps:update_with({Area, Action}, fun(O) -> case byte_size(lyn_json:encode(O)) > byte_size(lyn_json:encode(Json)) of true -> O; false -> Json end end, Json, Said)),
     Json.
+
+%% A page as it is served, what its API answered and a text that each view has to show
+page(C, Area, Says) ->
+    #{status := 200, body := Html} = lyn_test:get(C, <<"/_lyn/", Area/binary>>),
+    #{<<"html">> => Html, <<"says">> => Says, <<"answers">> => maps:from_list([{Action, Json} || {{A, Action}, Json} <- maps:to_list(get(said)), A =:= Area])}.
+
+open_pages(Dir, Pages) ->
+    File = filename:join(Dir, "answers.json"),
+    ok = file:write_file(File, lyn_json:encode(Pages)),
+    case os:find_executable("node") of
+        false ->
+            %% (GitHub's CI sets CI: there it has to run)
+            ?assertEqual(false, os:getenv("CI")),
+            io:format(user, "~nStudio's and the Admin Console's views were NOT opened: node isn't installed~n", []);
+        Node ->
+            Port = erlang:open_port({spawn_executable, Node}, [{args, ["test/pages.mjs", File]}, exit_status, stderr_to_stdout, binary]),
+            {Status, Out} = finished(Port, <<>>),
+            [io:format(user, "~nThe pages with these answers:~n~ts~n", [Out]) || Status =/= 0],
+            ?assertEqual(0, Status),
+            io:format(user, "~nStudio and the Admin Console: ~ts", [Out])
+    end.
+
+finished(Port, Out) ->
+    receive
+        {Port, {data, D}} -> finished(Port, <<Out/binary, D/binary>>);
+        {Port, {exit_status, S}} -> {S, Out}
+    after 60000 -> {timeout, Out}
+    end.
 
 %% The fields of the contract that no answer had a value in
 unseen(Area) ->
@@ -239,7 +264,15 @@ studio_answers() ->
             <<"impersonation/stop.impersonatorId">>,           %% (nobody any more)
             <<"overview.phpVersion">>,                         %% (lyn-php's own, as are these)
             <<"routes.endpoints[].params[].byRef">>, <<"routes.endpoints[].params[].nullable">>, <<"routes.endpoints[].params[].variadic">>
-        ])
+        ]),
+        open_pages(Dir, #{<<"studio">> => page(C, <<"studio">>, #{
+            <<"overview/summary">> => <<"sqlite (4 tables)">>, <<"overview/env">> => <<"CONTRACT_TOKEN">>, <<"overview/cache">> => <<"contract:a">>,
+            <<"routes/pages">> => <<"/staff/:id">>, <<"routes/endpoints">> => <<"/api/items/:id">>, <<"routes/rpc">> => <<"hello">>, <<"routes/services">> => <<"billing">>,
+            <<"auth/impersonation">> => <<"al@example.com">>, <<"auth/matrix">> => <<"/staff/:id">>, <<"auth/builtin">> => <<"-permission">>,
+            <<"db/tables">> => <<"notes">>, <<"db/table:notes">> => <<"9007199254740993">>, <<"db/migrations">> => <<"create_notes">>, <<"db/queue">> => <<"c_fails">>,
+            <<"ui/catalog">> => <<"Pagination">>, <<"ui/remote">> => <<"Badge">>, <<"ui/export">> => <<"shop.lyne">>,
+            <<"profiler/all">> => <<"/api/items/5">>, <<"diagnostics">> => <<"broken.lyne">>
+        })})
     end).
 
 admin_test_() -> {timeout, 60, fun admin_answers/0}.
@@ -261,6 +294,16 @@ admin_answers() ->
         admin(C, <<"rbac/inspect?userId=9007199254740993">>),
         ?assertEqual([], unseen(<<"admin">>) -- [<<"schema.phpVersion">>, <<"schema.items[].params[].phpType">>,
                                                  <<"rbac/roles.deleted">>, <<"rbac/groups.deleted">>, <<"rbac/permissions.deleted">>]),
+        #{<<"items">> := Items} = admin(C, <<"schema">>),
+        [Counts] = [maps:get(<<"id">>, I) || #{<<"title">> := <<"Counts">>} = I <- Items],
+        %% (these two aren't in the contract's shapes)
+        #{json := #{<<"ok">> := true} = Ran} = lyn_test:post_json(C, <<"/_lyn/admin/api/invoke">>, #{<<"id">> => Counts, <<"args">> => []}, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
+        #{json := #{<<"sections">> := [_ | _]} = Docs} = lyn_test:get(C, <<"/_lyn/admin/api/docs">>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
+        put(said, maps:merge(get(said), #{{<<"admin">>, <<"docs">>} => Docs, {<<"admin">>, <<"invoke">>} => Ran})),
+        open_pages(Dir, #{<<"admin">> => page(C, <<"admin">>, #{
+            <<"overview">> => <<"Counts">>, <<"notes">> => <<"Counts">>, <<"rbac/roles">> => <<"Editor">>, <<"rbac/groups">> => <<"Staff">>,
+            <<"rbac/permissions">> => <<"reports.view">>, <<"rbac/inspect">> => <<"al@example.com">>
+        })}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/groups">>, {delete, #{<<"id">> => G1}}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/roles">>, {delete, #{<<"id">> => R1}}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/permissions">>, {delete, #{<<"key">> => <<"custom.key">>}}),
