@@ -452,6 +452,11 @@ serve() ->
         %% Nor does a second line of it
         ?assertEqual(403, Status(["X-Forwarded-For: 127.0.0.1", "X-Forwarded-For: 203.0.113.9"])),
         ?assertEqual(403, Status(["X-Forwarded-For: 203.0.113.9", "X-Forwarded-For: 127.0.0.1"])),
+        %% Sec-Fetch-Site, too, counts each time it is sent; bytes that aren't text are no 500
+        ?assertEqual(200, Status(["Sec-Fetch-Site: same-origin"])),
+        ?assertEqual(403, Status(["Sec-Fetch-Site: same-origin", "Sec-Fetch-Site: cross-site"])),
+        ?assertEqual(403, Status(["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-origin"])),
+        [?assertEqual({H, 403}, {H, Status([[H, ": ", <<255, 254>>]])}) || H <- ["Origin", "Sec-Fetch-Site", "X-Forwarded-For", "X-Forwarded-Host"]],
         %% Lines a server could read as part of another header: refused whole
         ?assertEqual(400, Status(["X-A: b", " c", "X-Forwarded-For: 203.0.113.9"])),
         ?assertEqual(400, Status(["X-A", "X-Forwarded-For: 203.0.113.9"])),
@@ -463,12 +468,22 @@ serve() ->
         ?assertEqual(200, status_of(first_line({127, 0, 0, 1}, Port, <<"/_lyn/hmr">>))),
         %% From this computer's address on the network, with the server on 0.0.0.0: another computer, whatever it says
         case lan_address() of
-            none -> ok;
+            none ->
+                %% (GitHub's machines have an address, and set CI: there it has to run)
+                io:format(user, "~nThe requests from the network's side did NOT run: this machine has no address on a network~n", []),
+                ?assertEqual(false, os:getenv("CI"));
             Lan ->
+                io:format(user, "~nThe requests from the network's side ran, from ~s~n", [inet:ntoa(Lan)]),
                 Remote = fun(Lines) -> status_of(raw(Lan, Port, <<"/_lyn/studio/api/overview">>, Lines)) end,
                 ?assertEqual(403, Remote([])),
                 ?assertEqual(403, Remote(["X-Forwarded-For: 127.0.0.1"])),
-                ?assertEqual(403, status_of(raw(Lan, Port, <<"/_lyn/admin/api/schema">>, ["X-Lyn-Admin: 1"])))
+                %% (a second Host line)
+                ?assertEqual(400, Remote(["Host: localhost"])),
+                ?assertEqual(403, status_of(raw(Lan, Port, <<"/_lyn/admin/api/schema">>, ["X-Lyn-Admin: 1"]))),
+                ?assertEqual(403, status_of(raw(Lan, Port, <<"/_lyn/admin/login">>, []))),
+                ?assertEqual(404, status_of(raw(Lan, Port, <<"/_lyn/hmr">>, []))),
+                %% The app itself is there for them
+                ?assertEqual(200, status_of(raw(Lan, Port, <<"/">>, [])))
         end
     after
         os:cmd("kill " ++ integer_to_list(Pid)),
