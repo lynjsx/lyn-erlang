@@ -124,6 +124,43 @@ odd_guard_headers_test() ->
         ?assertEqual({200, 200, 403}, Ask(Local#{<<"sec-fetch-site">> => <<>>}))
     end).
 
+%% Each action that changes something, shows a secret or runs code from elsewhere: only POST (`405` otherwise), only with
+%% X-Lyn-Studio, only from Studio's own page. The list is docs/studio-api.md's, so that a new action can't be left out
+%% of it by the port's own table
+every_call_is_guarded_test() ->
+    with_app((app_files())#{".env" => <<"EDGE_GUARDED=left alone\n">>}, fun(C, Dir) ->
+        connect(Dir),
+        lyn_ui_kit:set_fetcher(fun(U) -> self() ! {?MODULE, fetched, U}, {404, <<>>} end),
+        Mutations = [<<"impersonation/start">>, <<"impersonation/stop">>, <<"env/reveal">>, <<"db/query">>, <<"migrations/run">>,
+                     <<"migrations/rollback">>, <<"queue/work">>, <<"queue/retry">>, <<"queue/forget">>, <<"cache/forget">>, <<"cache/flush">>,
+                     <<"profiler/clear">>, <<"ui/remote/install">>, <<"ui/add">>, <<"ui/crud">>, <<"ui/export">>, <<"ui/install">>],
+        Calls = [<<"ui/remote">>, <<"ui/remote/preview">>],
+        Here = #{<<"host">> => <<"localhost:8080">>},
+        Refused = [Here, Here#{<<"x-lyn-studio">> => <<>>}, Here#{<<"x-lyn-studio">> => <<"0">>}, Here#{<<"x-lyn-studio">> => <<"1, 1">>}
+                   | [maps:merge(maps:merge(?STUDIO, Here), H) || H <- [
+                       #{<<"sec-fetch-site">> => <<"cross-site">>}, #{<<"sec-fetch-site">> => <<"same-site">>}, #{<<"sec-fetch-site">> => <<>>},
+                       #{<<"origin">> => <<"http://evil.example">>}, #{<<"origin">> => <<"http://localhost:8081">>},
+                       #{<<"host">> => <<"evil.example">>}, #{<<"x-forwarded-for">> => <<"203.0.113.9">>}, #{<<"x-forwarded-host">> => <<"a.tunnel.example">>}]]],
+        %% (what `reveal`, `add` and the SQL Runner would do with it if they ran)
+        Body = #{<<"key">> => <<"EDGE_GUARDED">>, <<"name">> => <<"badge">>, <<"sql">> => <<"SELECT 1">>, <<"id">> => 1},
+        [?assertMatch({A, H, 403, #{<<"error">> := _}}, {A, H, status(R), json(R)})
+         || A <- Mutations, H <- Refused, R <- [spost(C, A, Body, H)]],
+        [?assertEqual({A, 405, <<"POST">>}, {A, status(R), header(R, <<"allow">>)})
+         || A <- Mutations, R <- [sget(C, A, maps:merge(?STUDIO, Here))]],
+        [?assertMatch({A, H, 403, #{<<"error">> := _}}, {A, H, status(R), json(R)})
+         || A <- Calls, H <- Refused, R <- [sget(C, A, H), spost(C, A, Body, H)]],
+        %% The demo's page: only as a frame of Studio itself, also with the header
+        [?assertEqual({H, 403}, {H, status(sget(C, <<"ui/remote/demo?file=a.lyne&demo=a.demo.lyne">>, maps:merge(Here, H)))})
+         || H <- [#{}, ?STUDIO, #{<<"sec-fetch-site">> => <<"none">>}, #{<<"sec-fetch-site">> => <<"same-site">>}, #{<<"sec-fetch-site">> => <<"cross-site">>},
+                  #{<<"sec-fetch-site">> => <<"same-origin, same-origin">>}, #{<<"sec-fetch-site">> => <<"same-origin">>, <<"x-real-ip">> => <<"203.0.113.9">>}]],
+        %% None of them did anything
+        ?assertEqual([], filelib:wildcard(filename:join(Dir, "ui/components/*"))),
+        ?assertEqual(none, receive {?MODULE, fetched, U} -> U after 0 -> none end),
+        %% And the same one with everything right does
+        ?assertMatch(#{<<"value">> := <<"left alone">>}, json(spost(C, <<"env/reveal">>, Body, maps:merge(?STUDIO, Here))))
+    end),
+    lyn_ui_kit:set_fetcher(undefined).
+
 production_has_no_studio_test() ->
     Files = (app_files())#{"lyn.json" => <<"{\"env\": \"production\", \"studio\": true, \"secret\": \"0123456789abcdef0123456789abcdef\"}">>},
     with_app(Files, fun(C, _) ->

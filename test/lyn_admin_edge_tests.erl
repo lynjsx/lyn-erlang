@@ -1012,6 +1012,55 @@ quick_session_and_its_account_test() ->
         after lyn_auth:set_accounts_resolver(undefined) end
     end).
 
+%% Once something else decides who gets in, a quick sign-in from before that is over, and stays so
+quick_session_after_a_password_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        [begin
+             S = client(apost(C, <<"dev-login">>, #{<<"id">> => 1})),
+             ?assertEqual(200, status(aget(S, <<"schema">>))),
+             Set(),
+             ?assertEqual({What, 401}, {What, status(aget(S, <<"schema">>))}),
+             Unset(),
+             ?assertEqual({What, 401}, {What, status(aget(S, <<"schema">>))})
+         end || {What, Set, Unset} <- [
+             {password, fun() -> os:putenv("LYN_ADMIN_PASSWORD", "a long enough password") end, fun() -> os:unsetenv("LYN_ADMIN_PASSWORD") end},
+             {authenticator, fun() -> lyn_admin:configure(#{authenticate => fun(_, _, _) -> false end}) end, fun() -> lyn_admin:configure(#{}) end}]]
+    end).
+
+%% Every route of the console's API, signed in: only with X-Lyn-Admin, only from the console's own page
+every_route_is_guarded_test() ->
+    with_app(fun(C0, Dir) ->
+        users(Dir),
+        C = client(apost(C0, <<"dev-login">>, #{<<"id">> => 1})),
+        Here = #{<<"host">> => <<"localhost:8080">>},
+        Refused = [Here, Here#{<<"x-lyn-admin">> => <<>>}, Here#{<<"x-lyn-admin">> => <<"0">>}
+                   | [maps:merge(maps:merge(?ADMIN, Here), H) || H <- [
+                       #{<<"sec-fetch-site">> => <<"cross-site">>}, #{<<"sec-fetch-site">> => <<"same-site">>}, #{<<"sec-fetch-site">> => <<>>},
+                       #{<<"origin">> => <<"http://evil.example">>}, #{<<"origin">> => <<"http://localhost:8081">>},
+                       #{<<"host">> => <<"evil.example">>}, #{<<"x-forwarded-for">> => <<"203.0.113.9">>}]]],
+        Body = #{<<"id">> => <<"admin_rpc:admin_ops:purge_cache">>, <<"email">> => <<"al@example.com">>, <<"password">> => <<"right-password">>,
+                 <<"name">> => <<"Made elsewhere">>, <<"slug">> => <<"made.elsewhere">>},
+        Path = fun(A) -> <<"/_lyn/admin/api/", A/binary>> end,
+        [?assertMatch({A, H, 403, #{<<"ok">> := false, <<"error">> := _}}, {A, H, status(R), json(R)})
+         || A <- [<<"schema">>, <<"docs">>, <<"invoke">>, <<"login">>, <<"logout">>, <<"dev-login">>, <<"rbac">>, <<"rbac/permissions">>, <<"rbac/roles">>,
+                  <<"rbac/groups">>, <<"rbac/inspect">>],
+            H <- Refused, R <- [lyn_test:get(C, Path(A), #{headers => H}), lyn_test:post_json(C, Path(A), Body, #{headers => H})]],
+        %% Still signed in, and nothing was made
+        Rbac = aget(C, <<"rbac">>, #{headers => Here}),
+        ?assertEqual(200, status(Rbac)),
+        ?assertEqual(nomatch, binary:match(maps:get(body, Rbac), <<"elsewhere">>))
+    end).
+
+%% The page that says no names the ability: as text
+forbidden_page_text_test() ->
+    with_app(fun(C, _) ->
+        lyn_admin:configure(#{ability => <<"<img src=x onerror=alert(1)>">>}),
+        Page = lyn_test:get(signed_in(C, #{<<"id">> => 2, <<"role">> => <<"member">>}), <<"/_lyn/admin">>),
+        ?assertEqual({403, nomatch}, {status(Page), binary:match(maps:get(body, Page), <<"<img">>)}),
+        ?assertNotEqual(nomatch, binary:match(maps:get(body, Page), <<"&lt;img src=x onerror=alert(1)&gt;">>))
+    end).
+
 %% The developer at another name of this computer: no list, and the page says where the quick sign-in works
 open_at_localhost_test() ->
     with_app(fun(C, Dir) ->
