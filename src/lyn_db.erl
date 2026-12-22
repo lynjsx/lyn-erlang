@@ -11,6 +11,7 @@
     connect/1, connect/2,
     close/0, close/1,
     connection/0, connection/1,
+    is_connected/0,
     query/1, query/2, query/3,
     query_one/1, query_one/2,
     execute/1, execute/2, execute/3,
@@ -63,6 +64,21 @@ connection(Name) ->
             end;
         _ ->
             auto_connect(Name)
+    end.
+
+%% Is there a database to look at: a connection, or the project's database file (opening it would create it)
+is_connected() ->
+    case lyn_state:get_global(?NS, default) of
+        Pid when is_pid(Pid) -> is_process_alive(Pid);
+        _ ->
+            case lyn_state:get_global(?NS, {path, default}) of
+                undefined ->
+                    case lyn_project:current() of
+                        #{config := Cfg} -> filelib:is_regular(lyn_config:resolve_path(Cfg, element(9, Cfg)));
+                        _ -> false
+                    end;
+                _ -> true
+            end
     end.
 
 auto_connect(Name) ->

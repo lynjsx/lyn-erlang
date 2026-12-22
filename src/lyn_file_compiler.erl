@@ -928,13 +928,14 @@ compile_server_fn(Name, NameBin, Arity, Clauses, Ann, Line, Fqn, JsxNodes, CompM
         Clauses
     ),
     Erl = <<(iolist_to_binary(lists:join(<<";\n">>, ClauseCodes)))/binary, ".">>,
-    [{clause, _, FirstParams, _, _} | _] = Clauses,
+    [{clause, _, FirstParams, FirstGuards, _} | _] = Clauses,
     ParamNames = [case P of {var, _, V} -> atom_to_binary(V, utf8); _ -> <<"arg">> end || P <- FirstParams],
     Meta = #{
         name => NameBin,
         fun_atom => Name,
         arity => Arity,
         params => ParamNames,
+        param_types => [guard_type(P, FirstGuards) || P <- FirstParams],
         fqn => Fqn,
         line => Line,
         rpc => maps:get(rpc, Ann, false),
@@ -956,6 +957,26 @@ compile_server_fn(Name, NameBin, Arity, Clauses, Ann, Line, Fqn, JsxNodes, CompM
         rpc_calls => [],
         meta => Meta
     }.
+
+%% What the first clause's guard says a parameter is (`when is_integer(N)`): for the Admin Console's forms and
+%% Studio's signatures. `mixed` when nothing says.
+guard_type({var, _, V}, Guards) ->
+    Tests = [T || {call, _, {atom, _, T}, [{var, _, V2}]} <- lists:append(Guards), V2 =:= V],
+    case Tests of
+        [T | _] ->
+            case T of
+                is_integer -> <<"int">>;
+                is_float -> <<"float">>;
+                is_number -> <<"float">>;
+                is_boolean -> <<"bool">>;
+                is_binary -> <<"string">>;
+                is_list -> <<"array">>;
+                is_map -> <<"array">>;
+                _ -> <<"mixed">>
+            end;
+        [] -> <<"mixed">>
+    end;
+guard_type(_, _) -> <<"mixed">>.
 
 %% Emit pure server-side Erlang code for an AST node (substituting `'__lyn_jsx_N__'` atoms!)
 emit_server_ast(Ast, JsxNodes, CompMap) ->
