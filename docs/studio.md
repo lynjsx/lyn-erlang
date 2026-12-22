@@ -5,7 +5,7 @@
 
 | Tab | What it shows and does |
 |-----|------------------------|
-| Overview | Counts of files, components, pages, endpoints and functions, the last compile, the database, `.env` (values masked; reveal one), the cache's keys |
+| Overview | Counts of files, components, pages, endpoints and functions, the last compile, the database, `.env` (each value masked, a short one whole; reveal one at a time), the cache's keys |
 | Routes | Pages with their layouts, endpoints, server functions with their callers, services; a playground that calls a function through `/_lyn/rpc` |
 | Components | The component graph (below) |
 | Auth | Sign in as another account of the `users` table (and back), each route's guards, the global and built-in middleware |
@@ -14,6 +14,16 @@
 | Profiler | Recent requests with their time, queries, parameters and answer (secrets redacted) |
 | UI Kit | Add the kit's components (DataTable, Pagination, VirtualList, CrudPanel) to `ui/components`; browse, preview and install components from a GitHub repository (`lynjsx/erlang-components` unless you name another); generate a CRUD page; export a component as a `lyn-ui/v1` bundle and install one |
 | Diagnostics | What `lyne check` finds |
+
+Looking doesn't make anything: a database file that isn't there yet is made by the first SQL you run or the first
+migration, in the place `lyn.json` names. While a file doesn't compile, Studio and the Admin Console go on with what the
+last version that compiled had, and Diagnostics and Components name the file.
+
+A component's Live Demo in the Online Explorer is code from a repository, so it doesn't run in the dev server. An Erlang
+of its own compiles and renders it, with no variable of your environment or `.env`, in a new folder that is removed
+afterwards, with limits on time (10 seconds), output and memory, and only with functions that compute or build a page: a
+demo that calls `os:cmd/1` or opens a file is refused. That is a layer, not a container, so Studio asks before it runs
+one from a repository other than the default one. The browser shows the page in a sandboxed frame.
 
 It is for development on this computer only. Production has none (unless the app turns it on with
 `lyn_studio:configure(#{in_production => true, guard => fun(Req) -> ... end})`). It refuses:

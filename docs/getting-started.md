@@ -55,4 +55,4 @@ export LYN_SECRET="$(openssl rand -hex 32)"     # keep it: a new one signs every
 ./dist/server --port=8080
 ```
 
-`dist/server` starts the app in its folder with the copy of Lyn that built it; `LYN_PACKAGE_ROOT` names another. Put a proxy with HTTPS in front, and read [security](security.md).
+`dist/server` starts the app it was built from, from whatever folder you start it, with the copy of Lyn that built it; `LYN_PACKAGE_ROOT` names another. Put a proxy with HTTPS in front, and read [security](security.md).

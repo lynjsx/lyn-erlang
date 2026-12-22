@@ -50,16 +50,18 @@ loaded at the start (the bootstrap runs on its own, first).
 Every key may be left out; the default is used then. `lyne new` writes them all so they are easy to find and
 change. Paths are relative to the folder lyn.json is in (absolute paths work too).
 
-A key set to `null` is the same as leaving it out, and keys lyn-erlang doesn't know are ignored. A lyn.json that
-isn't a JSON object, or a value of the wrong type (`"port": "http"`, a number where a folder goes), stops every
-`lyne` command and the app with a message naming the key. lyn.json may be saved with Windows line endings and a
-byte order mark.
+A key with a wrong value (`"port": "http"`, a number where a folder goes) is named once on the command line (or in
+the server's log) and its default is used: the other keys still count. `lyne check` and `lyne build` fail until it is
+right. Only a wrong `sources`, `bootstrap` or `env` stops the app: without its bootstrap it would run without its
+sign-in and access rules, and with a wrong `env` a server that meant production would run in development. A lyn.json
+that isn't a JSON object stops every command. A key set to `null` is the same as leaving it out, and keys Lyn doesn't
+know are ignored. lyn.json may be saved with Windows line endings and a byte order mark.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
 | `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
 | `sources` | The source folders. Erlang has no namespaces, so a list (`["ui"]`); an object (`{"ui": "..."}`, as other ports write it) is read as its keys | `["ui"]` |
-| `pages` | The pages folder | `ui/pages` |
+| `pages` | The pages folder: also where `lyne make:page` and the CRUD generator write | `ui/pages` |
 | `components` | The components folder: where Studio's UI kit, `lyne make:component` and the CRUD generator put components | `ui/components` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | Compiled files and the cache's data | `.lyn-cache` |
@@ -71,7 +73,8 @@ byte order mark.
 
 lyn-erlang reads more keys that only it has (`env`, `studio`, `admin`, `hotReload`, `secret`, `trustedProxies`,
 `limits`, `services`, `mail`, `storage`, `storageDir`, ...); see the guides. `.env`'s `LYN_DB_PATH` points the
-default database at another file.
+default database at another file. `APP_ENV=production` there makes the app a production one, whatever `env` says;
+`APP_ENV=dev` doesn't undo an `env` that says production.
 
 ## Folder names and case
 

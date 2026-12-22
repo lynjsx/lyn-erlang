@@ -14,7 +14,7 @@ Production doesn't start without a `LYN_SECRET` (or the `APP_KEY` that `lyne new
 
 | Variable | For |
 |----------|-----|
-| `LYN_ENV=prod` | production; `lyne serve --prod` and `dist/server` set it |
+| `LYN_ENV=prod` | production; `lyne serve --prod` and `dist/server` set it. `APP_ENV=production` in `.env` does the same |
 | `LYN_SECRET` | everything that is signed |
 | `LYN_SERVICE_SECRET` | calls between services |
 | `LYN_ADMIN`, `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_EMAIL`, `LYN_ADMIN_USER`, `LYN_ADMIN_HOSTS` | [the admin console](admin.md) |
@@ -77,7 +77,7 @@ What is only for the developer at this computer ([Studio](studio.md), the [Admin
 ## Left to you
 
 - **A content security policy.** None is sent until you set `csp`. Pages hold their data in an inline JSON script and their component code in an inline module, so a policy without `'unsafe-inline'` for scripts stops interactive components.
-- **The host name.** Lyn answers under any `Host`, except for Studio. Let the proxy accept your names only.
+- **The host name.** Lyn answers under any `Host`, except for Studio, and for the Admin Console in development. Let the proxy accept your names only.
 - **HTTPS** is the proxy's work.
 - **Rate limits** count in the memory of one server.
 - Whether this user may see this very row: guards know users and roles, not your data.

@@ -8,7 +8,7 @@
 | `lyne check [dir]` | Every mistake in the `.lyne` files, with file and line; exit code 1 if there is one |
 | `lyne build [dir] [--out=dist]` | Browser files, `.beam` files and `dist/server` |
 | `lyne migrate`, `migrate:rollback`, `migrate:status` | [Migrations](database.md) |
-| `lyne make:page`, `make:component`, `make:migration <name>` | A file to start from |
+| `lyne make:page`, `make:component`, `make:migration <name>` | A file to start from, in the folder [lyn.json](project-structure.md) names for it |
 | `lyne make:model <name>` | A model in `app/`; with the columns of its table if that is there |
 | `lyne make:crud <model> [--fields=title:string,done:bool] [--virtual] [--auth] [--force]` | The CRUD page Studio's UI Kit tab generates: a list (paged, or virtual for long tables), a form to add and edit, delete; every function needs the permission `<table>.manage`. Without the table it writes its migration too |
 | `lyne queue:work`, `schedule:work`, `schedule:run` | [Jobs and schedules](queue-and-schedule.md) |

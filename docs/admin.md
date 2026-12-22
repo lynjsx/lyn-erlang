@@ -88,8 +88,11 @@ In development, the sign-in page lists the administrators of the `users` table t
   `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP` or `Forwarded` (any spelling, every line)
   isn't this computer's, or `X-Forwarded-Host` names another host than the one asked for. In an app without
   `LYN_ADMIN_PASSWORD` or another rule, the same goes for the whole console, and the refusal names the header.
+- Its session is over when the account is deleted or isn't an administrator any more.
 
-**To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`.** What passes on no address can't be
+**To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and put the tunnel's name in
+`LYN_ADMIN_HOSTS`**: in development a password doesn't switch the check of the host name off, or a page on another site
+could reach the console through DNS rebinding. What passes on no address can't be
 told from you, and opens the console to everyone it lets in while no password is set:
 
 - Raw TCP forwards: `ssh -R`, `ngrok tcp`, a port forwarded in a router.
@@ -126,4 +129,5 @@ A role given to a user, or to a group the user is in, counts in every permission
 
 The console used to browse the database's tables and sign in as another user. Those are in
 [Studio](studio.md) now (Database and Auth tabs), which is for development; in production, write an `-admin`
-function for what you need. The console's form posts with a CSRF token became API calls with `X-Lyn-Admin: 1`.
+function for what you need. The chart of table sizes, the CSV export of a whole table and the CSV import into one are
+gone: a table an `-admin` function shows has its own export, and one with `type => import` takes a CSV file. The console's form posts with a CSRF token became API calls with `X-Lyn-Admin: 1`.
