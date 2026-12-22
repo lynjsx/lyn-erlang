@@ -294,8 +294,21 @@ redis(Fun) ->
 
 redis_accept(L, Tab) ->
     {ok, S} = gen_tcp:accept(L),
+    redis_answer(S, Tab),
+    redis_accept(L, Tab).
+
+redis_answer(S, Tab) ->
+    case redis_args(S) of
+        [<<"AUTH">> | Login] ->
+            ets:insert(Tab, {login, Login, []}),
+            ok = gen_tcp:send(S, <<"+OK\r\n">>),
+            redis_answer(S, Tab);
+        Args -> redis_answer(S, Tab, Args)
+    end.
+
+redis_answer(S, Tab, Args) ->
     Bulk = fun(B) -> [<<"$">>, integer_to_binary(byte_size(B)), <<"\r\n">>, B, <<"\r\n">>] end,
-    Answer = iolist_to_binary(case redis_args(S) of
+    Answer = iolist_to_binary(case Args of
         [<<"PING">>] -> <<"+PONG\r\n">>;
         [<<"GET">>, <<"broken">>] -> <<"$abc">>;
         [<<"GET">>, <<"half">>] -> <<"$10\r\nabc">>;
@@ -310,8 +323,7 @@ redis_accept(L, Tab) ->
     _ = gen_tcp:send(S, A),
     timer:sleep(30),
     _ = gen_tcp:send(S, B),
-    gen_tcp:close(S),
-    redis_accept(L, Tab).
+    gen_tcp:close(S).
 
 redis_args(S) ->
     Line = fun F(Acc) -> case gen_tcp:recv(S, 1, 5000) of {ok, <<"\n">>} -> binary:part(Acc, 0, byte_size(Acc) - 1); {ok, C} -> F(<<Acc/binary, C/binary>>) end end,
@@ -322,6 +334,42 @@ redis_args(S) ->
          {ok, <<V:Size/binary, "\r\n">>} = gen_tcp:recv(S, Size + 2, 5000),
          V
      end || _ <- lists:seq(1, binary_to_integer(N))].
+
+%% The user and password of the address go to the server, whatever they are made of, and into no message
+redis_login_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    redis(fun(Tab) ->
+        {redis, <<"redis://", Place/binary>>} = lyn_state:get_global(cache, driver),
+        [begin
+             ets:delete_all_objects(Tab),
+             lyn_cache:use_driver({redis, <<Scheme/binary, Who/binary, "@", Place/binary, After/binary>>}),
+             ok = lyn_cache:put(<<"k">>, 1, infinity),
+             ?assertEqual({Who, 1, [{login, Login, []}]}, {Who, lyn_cache:get(<<"k">>), ets:lookup(Tab, login)})
+         end || {Who, Login} <- [{<<"app:S3cr/et@1">>, [<<"app">>, <<"S3cr/et@1">>]}, {<<":only%40pass">>, [<<"only@pass">>]}, {<<"alone">>, [<<"alone">>]},
+                                 {<<"%C3%A9:a:b">>, [<<"é"/utf8>>, <<"a:b">>]}], {Scheme, After} <- [{<<"redis://">>, <<>>}, {<<"REDIS://">>, <<"/0?x=y">>}]]
+    end),
+    %% In Studio: an address that isn't one, and a server that doesn't answer
+    Dir = lyn_test:tmp_dir("redis"),
+    ok = filelib:ensure_dir(filename:join(Dir, "ui/pages/x")),
+    ok = file:write_file(filename:join(Dir, "ui/pages/index.lyne"), <<"-page(\"/\").\nindex() -> <p>x</p>.\n">>),
+    C = lyn_test:new(Dir),
+    Opts = #{headers => #{<<"x-lyn-studio">> => <<"1">>}},
+    {ok, L} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+    {ok, Closed} = inet:port(L),
+    gen_tcp:close(L),
+    try
+        [begin
+             lyn_cache:use_driver({redis, Url}),
+             [begin
+                  ?assertEqual({Url, A, 500, nomatch}, {Url, A, maps:get(status, R), binary:match(maps:get(body, R), <<"S3cr">>)}),
+                  ?assertMatch(#{<<"error">> := <<_, _/binary>>}, maps:get(json, R))
+              end || {A, B} <- [{<<"cache/forget">>, #{<<"key">> => <<"k">>}}, {<<"cache/flush">>, #{}}],
+                     R <- [lyn_test:post_json(C, <<"/_lyn/studio/api/", A/binary>>, B, Opts)]]
+         end || Url <- [<<"redis://app:S3cr/et@1@:nowhere">>, <<"app:S3cr/et@1@">>, <<"redis://app:S3cr/et@1@127.0.0.1:", (integer_to_binary(Closed))/binary>>]]
+    after
+        lyn_state:delete_global(cache, driver),
+        file:del_dir_r(Dir)
+    end.
 
 redis_test() ->
     {ok, _} = application:ensure_all_started(lyn),

@@ -92,12 +92,17 @@ key_to_bin(K) -> iolist_to_binary(io_lib:format("~p", [K])).
 sanitize_utf8(Bin) ->
     case unicode:characters_to_binary(Bin) of
         Bin -> Bin;
-        _ -> iolist_to_binary(utf8_parts(Bin))
+        _ -> iolist_to_binary(utf8_parts(Bin, Bin, 0, 0))
     end.
 
-utf8_parts(Bin) ->
-    case unicode:characters_to_binary(Bin) of
-        Valid when is_binary(Valid) -> [Valid];
-        {incomplete, Good, _} -> [Good, <<16#EF, 16#BF, 16#BD>>];
-        {error, Good, <<_, Rest/binary>>} -> [Good, <<16#EF, 16#BF, 16#BD>> | utf8_parts(Rest)]
+%% (in one walk: unicode:characters_to_binary/1 copies the rest at every bad byte, which takes minutes for a megabyte of them)
+utf8_parts(<<C/utf8, Rest/binary>>, Bin, From, Length) ->
+    utf8_parts(Rest, Bin, From, Length + if C < 16#80 -> 1; C < 16#800 -> 2; C < 16#10000 -> 3; true -> 4 end);
+utf8_parts(<<>>, Bin, From, Length) -> [binary:part(Bin, From, Length)];
+utf8_parts(<<_, Rest/binary>> = Bad, Bin, From, Length) ->
+    Good = binary:part(Bin, From, Length),
+    case byte_size(Bad) < 4 andalso unicode:characters_to_binary(Bad) of
+        %% (a character that is cut off at the end is one)
+        {incomplete, <<>>, _} -> [Good, <<16#EF, 16#BF, 16#BD>>];
+        _ -> [Good, <<16#EF, 16#BF, 16#BD>> | utf8_parts(Rest, Bin, From + Length + 1, 0)]
     end.

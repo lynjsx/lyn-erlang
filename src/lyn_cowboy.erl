@@ -71,6 +71,7 @@ handle_elli(ElliReq, #{config := Cfg} = Project) ->
         path => RawPath,
         headers => Headers,
         body => Body,
+        scheme => elli_scheme(ElliReq),
         remote_ip => elli_peer(ElliReq, Headers)
     }),
     #lyn_res{status = Status, headers = Hdrs, cookies = Cookies, body = RespBody} =
@@ -92,9 +93,14 @@ elli_peer(ElliReq, Headers) ->
             end
     end.
 
+socket(ElliReq) -> try proplists:get_value(socket, elli_request:to_proplist(ElliReq)) catch _:_ -> undefined end.
+
+%% (a page's own calls and its session's cookie depend on it)
+elli_scheme(ElliReq) -> case socket(ElliReq) of {ssl, _} -> <<"https">>; _ -> <<"http">> end.
+
 socket_peer(ElliReq) ->
     try
-        Peer = case proplists:get_value(socket, elli_request:to_proplist(ElliReq)) of
+        Peer = case socket(ElliReq) of
             {plain, S} -> inet:peername(S);
             {ssl, S} -> ssl:peername(S);
             S when is_port(S) -> inet:peername(S)

@@ -8,7 +8,7 @@
 %% `{bad_request, Status, Message}`.
 
 -export([body/1, body/2, has/2, text/2, trimmed/2, id/1, id/2, row_id/1, row_id/2, number/5, flag/2, texts/2, row_ids/2]).
--export([same_id/2, cell/1, row/1, refuse/2]).
+-export([same_id/2, cell/1, row/1, refuse/2, address/1]).
 
 -include("lyn.hrl").
 
@@ -32,6 +32,15 @@ body(#lyn_req{body = Raw}, Need) ->
                 {ok, Fields} when is_map(Fields) -> Fields;
                 _ -> refuse(400, <<"Send a JSON object">>)
             end
+    end.
+
+%% An address that a page may link to: a path of this site or http(s), without control characters or a backslash
+%% (browsers read `/\other.example` as another site); else null
+-spec address(binary()) -> binary() | null.
+address(Url) ->
+    case re:run(Url, <<"^(?:https?://(?=[^/?#])|/(?!/))[^\\x00-\\x20\\x7f\\\\]*\\z">>, [caseless, {capture, none}]) of
+        match -> Url;
+        nomatch -> null
     end.
 
 has(Key, Body) -> maps:get(Key, Body, null) =/= null.

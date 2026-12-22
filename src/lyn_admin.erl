@@ -83,7 +83,11 @@ prefix() ->
         undefined -> ?DEFAULT_PREFIX;
         P ->
             Clean = <<"/", (string:trim(text(P), both, "/"))/binary>>,
-            case Clean of <<"/">> -> ?DEFAULT_PREFIX; _ -> Clean end
+            %% (a path of this site: the page and every call to it are at this address)
+            case re:run(Clean, <<"^(?:/[A-Za-z0-9._~!$&'()*+,;=:@%-]+)+\\z">>, [{capture, none}]) of
+                match -> Clean;
+                nomatch -> ?DEFAULT_PREFIX
+            end
     end.
 
 handles(Path) ->
@@ -645,7 +649,7 @@ api(Action, #lyn_req{method = M} = Req, Project) ->
 
 internal_message(Class, Reason) ->
     case allow_loopback_dev() of
-        true -> unicode:characters_to_binary(io_lib:format("~0tp:~0tp", [Class, Reason]));
+        true -> lyn_mask:reason(Class, Reason);
         false -> <<"Internal Server Error">>
     end.
 
@@ -661,14 +665,14 @@ title() ->
 
 studio_url() ->
     case maps:get(studio_url, options(), undefined) of
-        F when is_function(F, 0) -> F();
+        F when is_function(F, 0) -> lyn_dev_json:address(text(F()));
         undefined ->
             case lyn_project:current() of
                 #{config := #lyn_config{studio = true} = Cfg} ->
                     case lyn_config:is_prod(Cfg) of true -> null; false -> <<"/_lyn/studio">> end;
                 _ -> null
             end;
-        U -> text(U)
+        U -> lyn_dev_json:address(text(U))
     end.
 
 page_vars() ->
@@ -681,9 +685,8 @@ login_html(Req, _Project) ->
                   <<"name">> => null_or_text(maps:get(<<"name">>, A, null)),
                   <<"email">> => null_or_text(maps:get(<<"email">>, A, null)),
                   <<"role">> => null_or_text(maps:get(<<"role">>, A, null))} || A <- dev_accounts(Req)],
-    Studio = case studio_url() of S when is_binary(S), S =/= <<>> -> S; _ -> null end,
     lyn_port_info:page("admin-login.html", (page_vars())#{
-        <<"__LOGIN_JSON__">> => lyn_port_info:script_json(open_at_localhost(Req, #{<<"studioUrl">> => Studio, <<"devAccounts">> => Accounts}))}).
+        <<"__LOGIN_JSON__">> => lyn_port_info:script_json(open_at_localhost(Req, #{<<"studioUrl">> => studio_url(), <<"devAccounts">> => Accounts}))}).
 
 %% The developer, at a name such as myapp.test: the quick sign-in works for them at localhost, and the page says so
 open_at_localhost(Req, Login) ->
@@ -743,8 +746,9 @@ discover(#{config := Cfg} = Project, Filter) ->
             #{} = Meta -> {true, build_item(Kind, F, Meta, Source, <<"attribute">>, Files, Cfg)};
             undefined when Plain -> false;
             undefined ->
-                case IncludeAll orelse (AutoDiscover andalso convention(F)) of
+                case AutoDiscover andalso convention(F) of
                     true -> {true, build_item(Kind, F, infer_meta(F), Source, <<"convention">>, Files, Cfg)};
+                    false when IncludeAll -> {true, build_item(Kind, F, infer_meta(F), Source, <<"all">>, Files, Cfg)};
                     false -> false
                 end
         end
@@ -948,10 +952,12 @@ base_item(Meta, Name, Params) ->
                  true -> T; false -> <<"custom">> end
     end,
     HasRequired = lists:any(fun(#{<<"required">> := R, <<"default">> := D}) -> R andalso (D =:= null orelse D =:= <<>>) end, Params),
-    AutoLoad = case maps:get(auto_load, Meta, undefined) of
-        B when is_boolean(B) -> B;
-        _ -> lists:member(Type, [<<"table">>, <<"stats">>, <<"chart">>, <<"log">>, <<"detail">>]) andalso not HasRequired
-    end,
+    %% (what changes something never runs by itself, whatever the app says)
+    AutoLoad = lists:member(Type, [<<"table">>, <<"stats">>, <<"chart">>, <<"log">>, <<"detail">>])
+        andalso case maps:get(auto_load, Meta, undefined) of
+            B when is_boolean(B) -> B;
+            _ -> not HasRequired
+        end,
     DefaultSubmit = case Type of
         <<"table">> -> <<"Load">>; <<"log">> -> <<"Load">>;
         <<"stats">> -> <<"Fetch">>; <<"chart">> -> <<"Fetch">>; <<"detail">> -> <<"Fetch">>;
@@ -1240,14 +1246,18 @@ timed(Fun) ->
         {ok, Value} ->
             lyn_response:json(#{<<"ok">> => true, <<"status">> => 200, <<"result">> => json_value(Value), <<"durationMs">> => Ms});
         {error, 422, Msg, Errors} ->
-            lyn_response:json(#{<<"ok">> => false, <<"status">> => 422, <<"error">> => Msg, <<"errors">> => Errors, <<"durationMs">> => Ms}, 422);
+            lyn_response:json(#{<<"ok">> => false, <<"status">> => 422, <<"error">> => masked(Msg), <<"errors">> => Errors, <<"durationMs">> => Ms}, 422);
         {error, Status, Msg, Data} ->
-            Base = #{<<"ok">> => false, <<"status">> => Status, <<"error">> => Msg, <<"durationMs">> => Ms},
+            Base = #{<<"ok">> => false, <<"status">> => Status, <<"error">> => masked(Msg), <<"durationMs">> => Ms},
             lyn_response:json(case Data of M when is_map(M), map_size(M) > 0 -> Base#{<<"data">> => M}; _ -> Base end, Status);
         {exception, Class, Reason, Stack} ->
             logger:error("Lyn Admin invoke failed: ~p:~p~n~p", [Class, Reason, Stack]),
             lyn_response:json(#{<<"ok">> => false, <<"status">> => 500, <<"error">> => internal_message(Class, Reason), <<"durationMs">> => Ms}, 500)
     end.
+
+%% (the message is a text, or what a middleware answered with)
+masked(Msg) when is_binary(Msg) -> lyn_mask:message(Msg);
+masked(Msg) -> Msg.
 
 %% A named argument; an empty optional field gives its default
 arg_value(#{<<"name">> := N, <<"default">> := Default, <<"required">> := Required}, Args) ->
@@ -1305,16 +1315,17 @@ require_grantable(Perms) ->
             ok
     end.
 
+%% The check and the change in one transaction: a role mustn't get more in between than what was checked
+checked(Check, Change) ->
+    lyn_rbac:ensure_tables(),
+    lyn_db:transaction(fun() -> Check(), Change() end).
+
 method_not_allowed(Allow) ->
     lyn_response:with_header(fail(405, <<"Method Not Allowed">>), <<"allow">>, Allow).
 
 api_rbac(#lyn_req{method = <<"GET">>}, Project) ->
-    Db = lyn_db:is_connected(),
-    case Db andalso not lyn_rbac:has_tables() of
-        true -> try lyn_rbac:ensure_tables() catch _:_ -> ok end;
-        false -> ok
-    end,
-    ok_json(#{<<"dbAvailable">> => Db, <<"permissions">> => lyn_rbac:discover(Project),
+    %% (its tables may be missing: the first change makes them, reading doesn't)
+    ok_json(#{<<"dbAvailable">> => lyn_db:is_connected(), <<"permissions">> => lyn_rbac:discover(Project),
               <<"roles">> => lyn_rbac:list_roles(), <<"groups">> => lyn_rbac:list_groups(), <<"users">> => rbac_users()});
 api_rbac(_, _) -> method_not_allowed(<<"GET">>).
 
@@ -1369,14 +1380,12 @@ api_rbac_roles(#lyn_req{method = <<"POST">>} = Req) ->
     Id = lyn_dev_json:row_id(B),
     Perms = lyn_dev_json:texts(<<"permissions">>, B),
     Slug = slug_field(B),
-    require_grantable(Perms ++ role_permissions(Id)),
-    ok_json(#{<<"role">> => lyn_rbac:save_role(null_to_undefined(Id), lyn_dev_json:text(<<"name">>, B), Slug, lyn_dev_json:text(<<"description">>, B), Perms)});
+    ok_json(#{<<"role">> => checked(fun() -> require_grantable(Perms ++ role_permissions(Id)) end, fun() -> lyn_rbac:save_role(null_to_undefined(Id), lyn_dev_json:text(<<"name">>, B), Slug, lyn_dev_json:text(<<"description">>, B), Perms) end)});
 api_rbac_roles(#lyn_req{method = <<"DELETE">>} = Req) ->
     case lyn_dev_json:row_id(deleted(Req, <<"id">>)) of
         null -> fail(400, <<"Role id is required">>);
         Id ->
-            require_grantable(role_permissions(Id)),
-            ok_json(#{<<"deleted">> => lyn_rbac:delete_role(Id)})
+            ok_json(#{<<"deleted">> => checked(fun() -> require_grantable(role_permissions(Id)) end, fun() -> lyn_rbac:delete_role(Id) end)})
     end;
 api_rbac_roles(_) -> method_not_allowed(<<"POST, DELETE">>).
 
@@ -1386,15 +1395,14 @@ api_rbac_groups(#lyn_req{method = <<"POST">>} = Req) ->
     RoleIds = lyn_dev_json:row_ids(<<"roleIds">>, B),
     Members = lyn_dev_json:texts(<<"memberIds">>, B),
     Slug = slug_field(B),
-    require_grantable(lists:append([role_permissions(R) || R <- RoleIds]) ++ group_permissions(Id)),
-    ok_json(#{<<"group">> => lyn_rbac:save_group(null_to_undefined(Id), lyn_dev_json:text(<<"name">>, B), Slug, lyn_dev_json:text(<<"description">>, B),
-                                                  RoleIds, Members)});
+    ok_json(#{<<"group">> => checked(fun() -> require_grantable(lists:append([role_permissions(R) || R <- RoleIds]) ++ group_permissions(Id)) end,
+                                     fun() -> lyn_rbac:save_group(null_to_undefined(Id), lyn_dev_json:text(<<"name">>, B), Slug, lyn_dev_json:text(<<"description">>, B),
+                                                                      RoleIds, Members) end)});
 api_rbac_groups(#lyn_req{method = <<"DELETE">>} = Req) ->
     case lyn_dev_json:row_id(deleted(Req, <<"id">>)) of
         null -> fail(400, <<"User group id is required">>);
         Id ->
-            require_grantable(group_permissions(Id)),
-            ok_json(#{<<"deleted">> => lyn_rbac:delete_group(Id)})
+            ok_json(#{<<"deleted">> => checked(fun() -> require_grantable(group_permissions(Id)) end, fun() -> lyn_rbac:delete_group(Id) end)})
     end;
 api_rbac_groups(_) -> method_not_allowed(<<"POST, DELETE">>).
 
@@ -1444,7 +1452,8 @@ html(Body, Status) ->
 
 ok_json(Map) -> lyn_response:json(Map#{<<"ok">> => true}, 200).
 
-fail(Status, Msg) -> lyn_response:json(#{<<"ok">> => false, <<"error">> => Msg}, Status).
+%% (a refusal can repeat what was sent, or an address with its password)
+fail(Status, Msg) -> lyn_response:json(#{<<"ok">> => false, <<"error">> => lyn_mask:message(Msg)}, Status).
 
 humanize(Text) ->
     S1 = re:replace(text(Text), <<"([a-z])([A-Z])">>, <<"\\1 \\2">>, [global, {return, binary}]),

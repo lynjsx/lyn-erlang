@@ -207,7 +207,8 @@ sql_columns_test() ->
     ?assertEqual([<<"a">>, M], B(<<"SELECT '?' /* token = ? */ FROM t -- secret = ?\n WHERE a = ? AND token = ?">>, [<<"a">>, <<"b">>])),
     ?assertEqual([<<"a">>, M], B(<<"SELECT * FROM t WHERE token = ?2 AND name = ?1">>, [<<"a">>, <<"b">>])),
     ?assertEqual([M, 5, M, null, M], B(<<"SELECT ?, ?, ?, ?, ?">>, [<<"known">>, 5, <<"$2b$10$abc">>, undefined, <<"pbkdf2_sha256$1$a$b">>])),
-    ?assertEqual([<<"x">>], B(<<"PRAGMA table_info(t)">>, [<<"x">>])),
+    %% (more values than placeholders: nobody knows what they are for)
+    ?assertEqual([?MASK, 5], B(<<"PRAGMA table_info(t)">>, [<<"x">>, 5])),
     ?assertEqual([], B(<<"not sql (((">>, [])).
 
 limits_test() ->

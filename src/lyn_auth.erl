@@ -33,7 +33,7 @@
     verify_token/2, verify_token/3,
     set_user_loader/1,
     set_accounts_resolver/1,
-    accounts/1,
+    accounts/1, with_id/1,
     find_account/2,
     impersonator_id/0,
     constant_time_eq/2
@@ -295,13 +295,35 @@ accounts(Limit) ->
             try
                 %% (asking a database that isn't there would make one)
                 case lyn_db:is_connected() andalso lists:member(<<"users">>, lyn_db:tables()) of
-                    true -> lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT ?">>, [Limit]);
+                    true ->
+                        {Column, Quoted} = id_column(),
+                        [with_id(R, Column) || Column =/= none, R <- lyn_db:query(<<"SELECT * FROM users ORDER BY ", Quoted/binary, " LIMIT ?">>, [Limit])];
                     false -> []
                 end
             catch _:_ -> []
             end
     end,
-    [without_secrets(R) || R <- lists:sublist(Rows, Limit), is_map(R)].
+    [without_secrets(with_id(R)) || R <- lists:sublist(Rows, Limit), is_map(R)].
+
+%% The column that says who a row of the users table is: `id`, or its primary key by another name; and as SQL has it
+id_column() ->
+    Columns = lyn_db:columns(<<"users">>),
+    Name = case [N || #{<<"name">> := N} <- Columns, string:lowercase(N) =:= <<"id">>] of
+        [Id | _] -> Id;
+        [] -> case [N || #{<<"name">> := N, <<"pk">> := P} <- Columns, P > 0] of [Key] -> Key; _ -> none end
+    end,
+    %% (a name in quotes that is no column would be a text)
+    {Name, case Name of none -> <<"NULL">>; _ -> <<"\"", (binary:replace(Name, <<"\"">>, <<"\"\"">>, [global]))/binary, "\"">> end}.
+
+with_id(Row, none) -> Row;
+with_id(Row, Column) -> maps:merge(#{<<"id">> => maps:get(Column, Row, null)}, Row).
+
+%% A user as Studio and the Admin Console know them, by `id`: an app may have it as an atom, or as a token's `sub`
+-spec with_id(map()) -> map().
+with_id(#{<<"id">> := _} = User) -> User;
+with_id(#{id := Id} = User) -> (maps:remove(id, User))#{<<"id">> => Id};
+with_id(#{<<"sub">> := Id} = User) -> User#{<<"id">> => Id};
+with_id(User) -> User.
 
 without_secrets(Row) -> maps:filter(fun(K, _) -> not secret_key(K) end, Row).
 
@@ -327,14 +349,17 @@ is_account(Account, Id, _) -> lyn_dev_json:same_id(maps:get(<<"id">>, Account, n
 
 %% (as text on both sides: SQLite would take '7x' for the number 7)
 account_rows(Id, Email) ->
-    {Where, Value} = case Id of
-        null -> {<<"LOWER(email) = LOWER(?)">>, Email};
-        N when is_integer(N) -> {<<"CAST(id AS TEXT) = ?">>, integer_to_binary(N)};
-        _ -> {<<"CAST(id AS TEXT) = ?">>, Id}
-    end,
-    try lyn_db:is_connected() andalso lyn_db:query(<<"SELECT * FROM users WHERE ", Where/binary, " LIMIT 1">>, [Value]) of
-        false -> [];
-        Rows -> Rows
+    try
+        case lyn_db:is_connected() andalso id_column() of
+            false -> [];
+            {Column, Quoted} ->
+                {Where, Value} = case Id of
+                    null -> {<<"LOWER(email) = LOWER(?)">>, Email};
+                    N when is_integer(N) -> {<<"CAST(", Quoted/binary, " AS TEXT) = ?">>, integer_to_binary(N)};
+                    _ -> {<<"CAST(", Quoted/binary, " AS TEXT) = ?">>, Id}
+                end,
+                [with_id(R, Column) || R <- lyn_db:query(<<"SELECT * FROM users WHERE ", Where/binary, " LIMIT 1">>, [Value])]
+        end
     catch _:_ -> []
     end.
 

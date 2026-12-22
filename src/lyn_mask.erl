@@ -6,7 +6,7 @@
 %%
 %% A text of any size and origin goes in: only its start is ever looked at.
 
--export([message/1, secrets/1, reason/1, reason/2, start/2, cut/2]).
+-export([message/1, secrets/1, urls/1, reason/1, reason/2, start/2, cut/2]).
 
 -include("lyn.hrl").
 
@@ -33,7 +33,8 @@ reason(Term) -> message(unicode:characters_to_binary(io_lib:format("~0tP", [Term
 -spec reason(error | exit | throw, term()) -> binary().
 reason(_, {sql_error, _, _, _} = Reason) -> reason(Reason);
 reason(_, {tx_begin_failed, _} = Reason) -> reason(Reason);
-reason(Class, Reason) -> message([atom_to_binary(Class), $:, reason(Reason)]).
+%% (the class is no user and what follows no password, so it comes after the masking)
+reason(Class, Reason) -> cut(<<(atom_to_binary(Class))/binary, $:, (reason(Reason))/binary>>, ?MESSAGE_CHARS).
 
 %% The text without the values of secret settings, the user and password of an address (also of one that can't be parsed,
 %% or has no scheme), and the values of `password=` and the like
@@ -42,7 +43,7 @@ secrets(Text0) ->
     Text1 = lyn_redact:forget(lyn_json:sanitize_utf8(Text0), known()),
     Text2 = addresses(Text1),
     re:replace(Text2,
-               <<"\\b(password|passwd|pwd)(\"?\\s*=>?\\s*|\"?(?:>>)?\\s*[,:]\\s*(?=<<\"|\"))"
+               <<"\\b(password|passwd|pwd)(\"?(?:>>)?\\s*=>?\\s*|\"?(?:>>)?\\s*[,:]\\s*(?=<<\"|\"))"
                  "(?:<<\"[^\"]*\"?(?:/utf8)?(?:>>)?|\"[^\"]*\"?|'[^']*'?|[^\\s;,&)}\\]]+)">>,
                <<"\\1\\2", (lyn_redact:mask())/binary>>, [global, caseless, {return, binary}]).
 
@@ -67,6 +68,26 @@ addresses(Text) ->
     case binary:match(Text, <<"@">>) of
         nomatch -> Text;
         _ -> iolist_to_binary([address(W) || W <- re:split(Text, <<"(\\s+)">>, [unicode])])
+    end.
+
+%% Only addresses with a scheme, a user and a password: for texts that aren't messages, such as headers and pages, where
+%% `mailto:ann@x.example` and `https://x.example/@ann` stay
+-spec urls(binary()) -> binary().
+urls(Text) ->
+    case binary:match(Text, <<"://">>) =/= nomatch andalso binary:match(Text, <<"@">>) =/= nomatch of
+        false -> Text;
+        true -> iolist_to_binary([url(W) || W <- re:split(Text, <<"([\\s\"'<>]+)">>)])
+    end.
+
+url(Word) ->
+    case {binary:match(Word, <<"://">>), binary:matches(Word, <<"@">>)} of
+        {{S, 3}, [_ | _] = Ats} ->
+            {At, 1} = lists:last(Ats),
+            case At > S andalso binary:match(Word, <<":">>, [{scope, {S + 3, max(0, At - S - 3)}}]) =/= nomatch of
+                true -> <<(binary:part(Word, 0, S + 3))/binary, (lyn_redact:mask())/binary, (binary:part(Word, At, byte_size(Word) - At))/binary>>;
+                false -> Word
+            end;
+        _ -> Word
     end.
 
 address(Word) ->
@@ -97,21 +118,22 @@ user_start(Before, FirstAt) ->
         {{_, E}, _} -> E
     end.
 
-%% The first `:` with something other than another `:` after it
+%% The first `:` with something after it: not `::`, and not the one of {"to":"ann@x.example"}
 plain_colon(Text, From) when From >= byte_size(Text) -> none;
 plain_colon(Text, From) ->
     case binary:match(Text, <<":">>, [{scope, {From, byte_size(Text) - From}}]) of
         nomatch -> none;
         {At, 1} when At + 1 =:= byte_size(Text) -> none;
         {At, 1} ->
-            case binary:at(Text, At + 1) of
-                $: -> plain_colon(Text, At + 2);
+            case {At > 0 andalso binary:at(Text, At - 1) =:= $", binary:at(Text, At + 1)} of
+                {_, $:} -> plain_colon(Text, At + 2);
+                {true, C} when C =:= $"; C =:= ${; C =:= $[ -> plain_colon(Text, At + 1);
                 _ -> At
             end
     end.
 
 name_start(Text, At) ->
-    case binary:matches(binary:part(Text, 0, At), [<<"/">>, <<"@">>, <<"\"">>, <<"'">>, <<"`">>, <<"(">>, <<":">>]) of
+    case binary:matches(binary:part(Text, 0, At), [<<C>> || C <- "\"'`(<[{=,;:"]) of
         [] -> 0;
         Found -> {S, L} = lists:last(Found), S + L
     end.

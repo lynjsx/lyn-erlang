@@ -233,6 +233,12 @@ accounts_test() ->
             ?assertEqual([Zofie, #{<<"id">> => 2, <<"email">> => null}], lyn_auth:accounts(10)),
             ?assertEqual([Zofie, Zofie, #{<<"id">> => 2, <<"email">> => null}, undefined], [lyn_auth:find_account(I, E) || {I, E} <- [{null, <<"žofie@X.Y"/utf8>>}, {<<"u-1">>, null}, {<<"2">>, null}, {null, <<"al@x.y">>}]])
         after lyn_auth:set_accounts_resolver(undefined) end,
+        %% A table with another name for the key: the accounts have an `id` all the same
+        ok = lyn_db:exec_raw(<<"DROP TABLE users; CREATE TABLE users (\"user \"\"no\"\"\" INTEGER PRIMARY KEY, email TEXT); INSERT INTO users VALUES (3, 'c@x.y'), (2, 'b@x.y')">>),
+        ?assertEqual([{2, 2}, {3, 3}], [{I, N} || #{<<"id">> := I, <<"user \"no\"">> := N} <- lyn_auth:accounts(10)]),
+        ?assertMatch({#{<<"id">> := 3}, #{<<"id">> := 2}, undefined}, {lyn_auth:find_account(<<"3">>, null), lyn_auth:find_account(null, <<"B@x.y">>), lyn_auth:find_account(4, null)}),
+        ?assertEqual([#{<<"id">> => 1}, #{<<"id">> => 2}, #{<<"id">> => 3, <<"sub">> => 3}, #{}],
+                     [lyn_auth:with_id(U) || U <- [#{<<"id">> => 1}, #{id => 2}, #{<<"sub">> => 3}, #{}]]),
         %% A table that can't be read: nobody
         ok = lyn_db:exec_raw(<<"DROP TABLE users; CREATE TABLE users (x TEXT)">>),
         ?assertEqual({[], undefined}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"a@x.y">>)})

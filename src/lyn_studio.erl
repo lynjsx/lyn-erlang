@@ -393,7 +393,7 @@ middlewares(_Req, #{config := Cfg, router := Router}) ->
 
 impersonation_state(Extra) ->
     maps:merge(#{
-        <<"currentUser">> => case lyn_auth:user() of User when is_map(User) -> lyn_dev_json:row(User); _ -> null end,
+        <<"currentUser">> => case lyn_auth:user() of User when is_map(User) -> lyn_dev_json:row(lyn_auth:with_id(User)); _ -> null end,
         <<"isImpersonating">> => lyn_auth:is_impersonating(),
         <<"impersonatorId">> => lyn_dev_json:cell(lyn_auth:impersonator_id())
     }, Extra).

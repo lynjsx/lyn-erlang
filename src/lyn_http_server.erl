@@ -22,7 +22,8 @@
 -define(MAX_HEADER_BYTES, 65536).
 -define(MAX_HEADERS, 100).
 
-start(Project) ->
+start(#{config := #lyn_config{port = Wanted}} = Project) ->
+    Other = answers_already(Wanted),
     {ok, Pid, Port} = case start_link(Project) of
         {error, Why} -> error({cannot_start, Why});
         Started -> Started
@@ -30,9 +31,20 @@ start(Project) ->
     #{config := #lyn_config{host = Host, hot_reload = Hot}} = Project,
     HotStr = case Hot of true -> "on"; false -> "off" end,
     io:format("[lyn-erlang] Listening on http://~s:~p (hot reload: ~s)~n", [Host, Port, HotStr]),
+    Other andalso io:format("[lyn-erlang] Another server answered at port ~p before this one started: it listens on other addresses of this "
+                            "computer, and a browser may get either. Stop it, or start this one with --port=.~n", [Port]),
     Ref = monitor(process, Pid),
     receive
         {'DOWN', Ref, process, Pid, _} -> ok
+    end.
+
+%% macOS lets a server listen on 127.0.0.1 although another one has the same port on all addresses, and the other way
+%% round: only asking tells
+answers_already(0) -> false;
+answers_already(Port) ->
+    case gen_tcp:connect({127, 0, 0, 1}, Port, [], 300) of
+        {ok, Sock} -> gen_tcp:close(Sock), true;
+        {error, _} -> false
     end.
 
 start_link(#{config := Cfg} = Project) ->

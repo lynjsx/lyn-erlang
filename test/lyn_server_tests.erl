@@ -41,6 +41,33 @@ serve_test() ->
         ?assertEqual({error, econnrefused}, gen_tcp:connect({127, 0, 0, 1}, Port, []))
     end).
 
+%% A server on all addresses of this computer has the port too: Linux refuses this one, macOS lets both listen, and it says so
+port_of_another_test() ->
+    with_app(#{"ui/pages/index.lyne" => <<"-page(\"/\").\nindex() -> <p>mine</p>.\n">>}, fun(_, Dir) ->
+        {ok, Other} = gen_tcp:listen(0, [{ip, {0, 0, 0, 0}}, {reuseaddr, true}]),
+        {ok, Port} = inet:port(Other),
+        Text = lyn_crud_tests:capture(fun() ->
+            {Pid, Ref} = spawn_monitor(fun() -> lyn:serve(Dir, #{port => Port, host => <<"127.0.0.1">>, hot_reload => false}) end),
+            Answer = (fun Wait(0) -> none;
+                          Wait(N) ->
+                              case process_info(Pid, links) of
+                                  {links, Links} ->
+                                      case [L || L <- Links, is_pid(L)] of
+                                          [Server] -> lyn_http_server:stop(Server), listening;
+                                          _ -> timer:sleep(20), Wait(N - 1)
+                                      end;
+                                  undefined -> refused
+                              end
+                      end)(500),
+            receive {'DOWN', Ref, process, Pid, Why} -> self() ! {Answer, Why} end
+        end),
+        gen_tcp:close(Other),
+        receive
+            {listening, normal} -> ?assertMatch({_, _}, binary:match(iolist_to_binary(Text), <<"Another server answered at port ", (integer_to_binary(Port))/binary>>));
+            {refused, Why} -> ?assertMatch({{cannot_start, eaddrinuse}, _}, Why)
+        end
+    end).
+
 eventually(Fun) -> eventually(Fun, 100).
 eventually(Fun, 0) -> Fun();
 eventually(Fun, N) ->

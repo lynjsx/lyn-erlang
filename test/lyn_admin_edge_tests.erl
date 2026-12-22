@@ -125,6 +125,7 @@ loose(P) -> P.
 -admin(#{fields => [{a, required}, {b, #{options => 5}}, {c, #{<<\"type\">> => <<\"textarea\">>, \"label\" => \"Text key\", 1 => one}}]}).
 odd_fields(P) -> P.
 "/utf8>>,
+        "ui/plain.lyne" => <<"-module(edge_plain).\n-rpc.\nrename_note(Id, Title) -> {Id, Title}.\n">>,
         "ui/admin_first.lyne" => <<"-admin(true).\nfirst_thing() -> ok.\n">>,
         "ui/hidden.lyne" => <<"-module(edge_hidden).
 -admin(#{hidden => true}).
@@ -597,7 +598,12 @@ discovery_test() ->
         ?assert(lists:member(<<"admin_rpc:edge_hidden:plain_admin">>, Off)),
         lyn_admin:configure(#{include_all => true}),
         All = maps:get(<<"items">>, json(aget(C, <<"schema">>))),
-        ?assertMatch([#{<<"discovery">> := <<"convention">>}], [I || #{<<"id">> := <<"admin_rpc:admin_ops:kpi_summary">>} = I <- All])
+        ?assertMatch([#{<<"discovery">> := <<"convention">>}], [I || #{<<"id">> := <<"admin_rpc:admin_ops:kpi_summary">>} = I <- All]),
+        %% What is only there because everything was asked for says so
+        ?assertMatch([#{<<"discovery">> := <<"all">>, <<"type">> := <<"form">>}], [I || #{<<"id">> := <<"admin_rpc:edge_plain:rename_note">>} = I <- All]),
+        ?assertNot(lists:member(<<"admin_rpc:edge_plain:rename_note">>, Ids)),
+        lyn_admin:configure(#{include_all => true, auto_discover => false}),
+        ?assertMatch(#{<<"discovery">> := <<"all">>}, item(C, <<"admin_rpc:admin_ops:kpi_summary">>))
     end).
 
 fields_test() ->
@@ -1095,4 +1101,167 @@ host_check_with_a_password_test() ->
         os:unsetenv("LYN_ADMIN_HOSTS"),
         lyn_admin:configure(#{guard => fun(_) -> true end}),
         ?assertEqual(200, status(aget(C, <<"schema">>, #{headers => #{<<"host">> => <<"ops.example">>}})))
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% The contract's last points
+
+%% Looking at Access Control leaves a database as it is; the first change makes its tables
+reading_makes_no_tables_test() ->
+    with_app(fun(C0, Dir) ->
+        users(Dir),
+        Schema = fun() -> lyn_db:query(<<"SELECT name, sql FROM sqlite_master ORDER BY name">>) end,
+        Before = Schema(),
+        C = client(apost(C0, <<"dev-login">>, #{<<"id">> => 1})),
+        ?assertMatch(#{<<"rbacSummary">> := #{<<"roles">> := 0, <<"groups">> := 0}}, json(aget(C, <<"schema">>))),
+        ?assertMatch(#{<<"dbAvailable">> := true, <<"roles">> := [], <<"groups">> := [], <<"users">> := [_, _, _]}, json(aget(C, <<"rbac">>))),
+        ?assertMatch(#{<<"user">> := #{<<"id">> := 2}, <<"roles">> := [], <<"groups">> := [], <<"check">> := #{<<"allowed">> := false}},
+                     json(aget(C, <<"rbac/inspect?userId=2&check=a.b">>))),
+        [?assertEqual(200, status(lyn_test:get(C, P))) || P <- [<<"/_lyn/admin">>, <<"/_lyn/admin/login">>]],
+        ?assertEqual(Before, Schema()),
+        ?assertMatch(#{<<"role">> := #{<<"id">> := 1}}, json(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"First">>}))),
+        ?assertNotEqual(Before, Schema())
+    end).
+
+%% Rows of a role or a group that isn't there (an earlier version left them, or somebody wrote them) are neither shown nor
+%% counted, and a role made later with that id is the only one that gives anything
+orphan_rows_give_nothing_test() ->
+    with_app(fun(C0, Dir) ->
+        users(Dir),
+        C = client(apost(C0, <<"dev-login">>, #{<<"id">> => 1})),
+        #{<<"role">> := #{<<"id">> := R}} = json(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"Real">>, <<"permissions">> => [<<"real.do">>]})),
+        #{<<"group">> := #{<<"id">> := G}} = json(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"Team">>, <<"roleIds">> => [R]})),
+        [_ = lyn_db:execute(Sql, []) || Sql <- [
+            %% A group that is gone, with a real role and with Ed; a role that is gone, given to Ed and to the real group
+            <<"INSERT INTO lyn_group_roles (group_id, role_id) VALUES (77, 1), (1, 88)">>,
+            <<"INSERT INTO lyn_user_group_members (group_id, user_id) VALUES (77, '2')">>,
+            <<"INSERT INTO lyn_user_roles (user_id, role_id) VALUES ('2', 88)">>,
+            <<"INSERT INTO lyn_role_permissions (role_id, permission_key) VALUES (88, 'gone.do')">>]],
+        Rbac = json(aget(C, <<"rbac">>)),
+        ?assertMatch([#{<<"id">> := R, <<"groupIds">> := [G], <<"groupCount">> := 1}], maps:get(<<"roles">>, Rbac)),
+        ?assertMatch([#{<<"id">> := G, <<"roleIds">> := [R], <<"effectivePermissions">> := [<<"real.do">>]}], maps:get(<<"groups">>, Rbac)),
+        Ed = #{<<"id">> => 2, <<"role">> => <<"member">>},
+        ?assertEqual([], lyn_rbac:db_grants(Ed)),
+        ?assertMatch(#{<<"roles">> := [], <<"groups">> := [], <<"permissions">> := []}, json(aget(C, <<"rbac/inspect?userId=2">>))),
+        %% (Ed in the real group gets its role, and nothing of the other one)
+        _ = lyn_db:execute(<<"INSERT INTO lyn_user_group_members (group_id, user_id) VALUES (1, '2')">>, []),
+        ?assertEqual([<<"real.do">>], lyn_rbac:db_grants(Ed))
+    end).
+
+%% A change is made whole or not at all, and what the caller may give out is checked in the same transaction
+change_and_check_in_one_transaction_test() ->
+    with_app(fun(C0, Dir) ->
+        users(Dir),
+        C = client(apost(C0, <<"dev-login">>, #{<<"id">> => 1})),
+        #{<<"role">> := #{<<"id">> := R}} = json(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"Real">>, <<"permissions">> => [<<"real.do">>]})),
+        #{<<"group">> := #{<<"id">> := G}} = json(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"Team">>, <<"roleIds">> => [R], <<"memberIds">> => [2]})),
+        Now = fun() -> maps:with([<<"roles">>, <<"groups">>], json(aget(C, <<"rbac">>))) end,
+        Before = Now(),
+        %% The database fails halfway
+        [ok = lyn_db:exec_raw(<<"CREATE TRIGGER ", N/binary, " BEFORE INSERT ON ", T/binary, " WHEN NEW.", When/binary, " BEGIN SELECT RAISE(ABORT, 'halfway'); END">>)
+         || {N, T, When} <- [{<<"t1">>, <<"lyn_role_permissions">>, <<"permission_key = 'x.y'">>}, {<<"t2">>, <<"lyn_user_group_members">>, <<"user_id = '9'">>}]],
+        ?assertMatch(#{<<"error">> := <<"halfway">>}, json(apost(C, <<"rbac/roles">>, #{<<"id">> => R, <<"name">> => <<"Half">>, <<"permissions">> => [<<"a.b">>, <<"x.y">>]}))),
+        ?assertEqual(500, status(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"Half new">>, <<"permissions">> => [<<"a.b">>, <<"x.y">>]}))),
+        ?assertEqual(500, status(apost(C, <<"rbac/groups">>, #{<<"id">> => G, <<"name">> => <<"Half">>, <<"memberIds">> => [3, 9]}))),
+        ?assertEqual({422, #{<<"ok">> => false, <<"error">> => <<"Role #9 not found.">>}},
+                     (fun(A) -> {status(A), json(A)} end)(apost(C, <<"rbac/groups">>, #{<<"id">> => G, <<"name">> => <<"Half">>, <<"roleIds">> => [R, 9]}))),
+        ?assertEqual({422, #{<<"ok">> => false, <<"error">> => <<"User group #9 not found.">>}},
+                     (fun(A) -> {status(A), json(A)} end)(apost(C, <<"rbac/groups">>, #{<<"id">> => 9, <<"name">> => <<"Half">>, <<"roleIds">> => [R]}))),
+        ?assertEqual(Before, Now()),
+        %% The order of things, for everyone who may only give out what they have
+        lyn_permissions:define_role(<<"member">>, [<<"admin.rbac">>, <<"real.do">>]),
+        lyn_admin:configure(#{ability => <<"admin.rbac">>}),
+        Ed = signed_in(C, #{<<"id">> => 2, <<"role">> => <<"member">>}),
+        try
+            [begin
+                 {Seen, Status} = calls(fun() -> status(Do()) end),
+                 {Before1, After} = lists:splitwith(fun({_, F}) -> F =/= begin_tx end, Seen),
+                 ?assertEqual({What, 200, true}, {What, Status, lists:member({lyn_permissions, grants_for}, After)}),
+                 %% (nothing about these permissions was read before it began)
+                 ?assertEqual({What, []}, {What, [F || {lyn_rbac, F} <- Before1]})
+             end || {What, Do} <- [
+                {role, fun() -> apost(Ed, <<"rbac/roles">>, #{<<"id">> => R, <<"name">> => <<"Same">>, <<"permissions">> => [<<"real.do">>]}) end},
+                {group, fun() -> apost(Ed, <<"rbac/groups">>, #{<<"id">> => G, <<"name">> => <<"Same">>, <<"roleIds">> => [R]}) end},
+                {no_group, fun() -> araw(Ed, <<"DELETE">>, <<"rbac/groups">>, iolist_to_binary(["{\"id\": ", integer_to_binary(G), "}"])) end},
+                {no_role, fun() -> araw(Ed, <<"DELETE">>, <<"rbac/roles">>, iolist_to_binary(["{\"id\": ", integer_to_binary(R), "}"])) end}]]
+        after lyn_permissions:clear()
+        end
+    end).
+
+%% The calls that matter here, in the order in which this process makes them
+calls(Fun) ->
+    Self = self(),
+    Tracer = spawn_link(fun() -> trace_loop(Self, []) end),
+    Mfas = [{lyn_sqlite_port, begin_tx, 2}, {lyn_permissions, grants_for, 1}, {lyn_rbac, get_role, 1}],
+    [1 = erlang:trace_pattern(Mfa, true, []) || Mfa <- Mfas],
+    1 = erlang:trace(self(), true, [call, {tracer, Tracer}]),
+    Result = try Fun()
+    after
+        1 = erlang:trace(self(), false, [call]),
+        [1 = erlang:trace_pattern(Mfa, false, []) || Mfa <- Mfas]
+    end,
+    Ref = erlang:trace_delivered(self()),
+    receive {trace_delivered, Self, Ref} -> ok end,
+    Tracer ! {done, Self},
+    receive {seen, Seen} -> {Seen, Result} end.
+
+trace_loop(Asks, Seen) ->
+    receive
+        {trace, _, call, {M, F, _}} -> trace_loop(Asks, [{M, F} | Seen]);
+        {done, Asks} -> Asks ! {seen, lists:reverse(Seen)}
+    end.
+
+%% What a driver says, a refusal that repeats it, and what a middleware answers
+errors_are_masked_test() ->
+    with_app(fun(C, _) ->
+        Address = <<"can't reach app:S3cr/et@1@cache.example:6379">>,
+        Named = [{<<"boom">>, fun() -> error({redis, Address}) end, 500}, {<<"gone">>, fun() -> lyn_rpc_error:raise(Address, 410) end, 410},
+                 {<<"form">>, fun() -> lyn_rpc_error:raise(Address, 422, #{<<"email">> => [<<"is missing">>]}) end, 422}],
+        [ok = lyn_admin:register(N, F, #{}) || {N, F, _} <- Named],
+        try
+            [begin
+                 A = invoke(C, <<"registered:", N/binary>>),
+                 Error = maps:get(<<"error">>, json(A)),
+                 ?assertEqual({N, Status, nomatch}, {N, status(A), binary:match(maps:get(body, A), <<"S3cr">>)}),
+                 ?assertNotEqual(nomatch, binary:match(Error, <<"••••••••@cache.example:6379"/utf8>>))
+             end || {N, _, Status} <- Named]
+        after [lyn_admin:unregister(N) || {N, _, _} <- Named]
+        end,
+        Unknown = invoke(C, <<"redis://a:S3cr/et@1@h">>),
+        ?assertEqual({404, nomatch}, {status(Unknown), binary:match(maps:get(body, Unknown), <<"S3cr">>)})
+    end).
+
+%% A panel that changes something never runs by itself, and one that shows something does as the app says
+auto_load_test() ->
+    with_app(fun(C, _) ->
+        Types = [<<"form">>, <<"action">>, <<"import">>, <<"custom">>, <<"table">>, <<"stats">>, <<"chart">>, <<"log">>, <<"detail">>],
+        Loads = fun(Meta) ->
+            [ok = lyn_admin:register(<<"al_", T/binary>>, fun() -> ok end, Meta#{type => T}) || T <- Types],
+            try [T || T <- Types, maps:get(<<"autoLoad">>, item(C, <<"registered:al_", T/binary>>))]
+            after [lyn_admin:unregister(<<"al_", T/binary>>) || T <- Types]
+            end
+        end,
+        Shows = lists:nthtail(4, Types),
+        ?assertEqual(Shows, Loads(#{})),
+        ?assertEqual(Shows, Loads(#{auto_load => true})),
+        ?assertEqual([], Loads(#{auto_load => false}))
+    end).
+
+%% Addresses that the pages link to or call: paths of this site, or http(s)
+addresses_test() ->
+    with_app(fun(C, _) ->
+        Studio = fun(U) -> lyn_admin:configure(#{studio_url => U}), maps:get(<<"studioUrl">>, json(aget(C, <<"schema">>))) end,
+        [?assertEqual({U, U}, {U, Studio(U)}) || U <- [<<"/">>, <<"/studio?x=1#y">>, <<"https://studio.example/a">>, <<"HTTP://studio.example">>]],
+        Bad = [<<"javascript:alert(1)">>, <<"//evil.example">>, <<"/\\evil.example">>, <<"/a\nb">>, <<"/a", 0>>, <<1, "/a">>, <<" /a">>, <<"https://">>, <<"https:///x">>,
+               <<"data:text/html,x">>, <<"studio">>, <<>>, <<"https://\\evil.example">>, <<"/", 255, " x">>],
+        [?assertEqual({U, null}, {U, Studio(U)}) || U <- Bad],
+        ?assertEqual(null, Studio(fun() -> <<"javascript:alert(1)">> end)),
+        ?assertEqual(null, Studio(fun() -> undefined end)),
+        %% A prefix that isn't a path leaves the console where it always is
+        [begin
+             lyn_admin:configure(#{prefix => P}),
+             ?assertEqual({P, <<"/_lyn/admin">>}, {P, lyn_admin:prefix()})
+         end || P <- [<<"ops console">>, <<"a//b">>, <<"/a\nb">>, <<"\\\\evil.example">>, <<"a?b">>, <<"a#b">>, <<"\"><b>">>, <<"ä"/utf8>>, <<0>>, <<>>]],
+        lyn_admin:configure(#{prefix => "team/ops-1/"}),
+        ?assertEqual(<<"/team/ops-1">>, lyn_admin:prefix())
     end).

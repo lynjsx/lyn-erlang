@@ -64,6 +64,7 @@ db_grants(User) when is_map(User) ->
     end;
 db_grants(_) -> [].
 
+%% (rows of a role or a group that no longer exists give nothing: the lists don't show them either)
 role_ids(User) ->
     Uid = case maps:get(<<"id">>, User, maps:get(id, User, maps:get(<<"sub">>, User, undefined))) of
         undefined -> undefined;
@@ -74,8 +75,10 @@ role_ids(User) ->
         undefined -> [];
         _ ->
             [R || #{<<"role_id">> := R} <- lyn_db:query(
-                <<"SELECT gr.role_id FROM lyn_user_group_members m JOIN lyn_group_roles gr ON gr.group_id = m.group_id WHERE m.user_id = ?">>, [Uid])]
-            ++ [R || #{<<"role_id">> := R} <- lyn_db:query(<<"SELECT role_id FROM lyn_user_roles WHERE user_id = ?">>, [Uid])]
+                <<"SELECT gr.role_id FROM lyn_user_group_members m JOIN lyn_user_groups g ON g.id = m.group_id "
+                  "JOIN lyn_group_roles gr ON gr.group_id = g.id JOIN lyn_roles r ON r.id = gr.role_id WHERE m.user_id = ?">>, [Uid])]
+            ++ [R || #{<<"role_id">> := R} <- lyn_db:query(
+                <<"SELECT ur.role_id FROM lyn_user_roles ur JOIN lyn_roles r ON r.id = ur.role_id WHERE ur.user_id = ?">>, [Uid])]
     end,
     FromRole = case maps:get(<<"role">>, User, maps:get(role, User, undefined)) of
         Role when is_binary(Role), Role =/= <<>> ->
@@ -182,7 +185,7 @@ list_roles() ->
                                 #{}, lyn_db:query(<<"SELECT role_id, permission_key FROM lyn_role_permissions">>, [])),
             Groups = case lists:member(<<"lyn_group_roles">>, safe_tables()) of
                 true -> lists:foldl(fun(#{<<"role_id">> := R, <<"group_id">> := G}, A) -> maps:update_with(R, fun(L) -> [G | L] end, [G], A) end,
-                                    #{}, lyn_db:query(<<"SELECT role_id, group_id FROM lyn_group_roles">>, []));
+                                    #{}, lyn_db:query(<<"SELECT gr.role_id, gr.group_id FROM lyn_group_roles gr JOIN lyn_user_groups g ON g.id = gr.group_id">>, []));
                 false -> #{}
             end,
             [begin
@@ -207,10 +210,10 @@ list_groups() ->
             Members = lists:foldl(fun(#{<<"group_id">> := G, <<"user_id">> := U}, A) -> maps:update_with(G, fun(L) -> [text(U) | L] end, [text(U)], A) end,
                                   #{}, lyn_db:query(<<"SELECT group_id, user_id FROM lyn_user_group_members">>, [])),
             [begin
-                 Rids = lists:usort(maps:get(Gid, RoleIds, [])),
+                 Rids = [R || R <- lists:usort(maps:get(Gid, RoleIds, [])), maps:is_key(R, Roles)],
                  Mids = lists:usort(maps:get(Gid, Members, [])),
-                 RoleObjs = [maps:with([<<"id">>, <<"slug">>, <<"name">>, <<"permissionCount">>], maps:get(R, Roles)) || R <- Rids, maps:is_key(R, Roles)],
-                 Eff = norm_list(lists:append([maps:get(<<"permissions">>, maps:get(R, Roles)) || R <- Rids, maps:is_key(R, Roles)])),
+                 RoleObjs = [maps:with([<<"id">>, <<"slug">>, <<"name">>, <<"permissionCount">>], maps:get(R, Roles)) || R <- Rids],
+                 Eff = norm_list(lists:append([maps:get(<<"permissions">>, maps:get(R, Roles)) || R <- Rids])),
                  #{<<"id">> => Gid, <<"slug">> => maps:get(<<"slug">>, G), <<"name">> => maps:get(<<"name">>, G),
                    <<"description">> => text(maps:get(<<"description">>, G, <<>>)), <<"roleIds">> => Rids, <<"roles">> => RoleObjs,
                    <<"memberIds">> => Mids, <<"memberCount">> => length(Mids), <<"effectivePermissions">> => Eff}

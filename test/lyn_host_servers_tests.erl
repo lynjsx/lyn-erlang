@@ -80,7 +80,7 @@ cowboy_test() ->
 
 %% Elli's `peer/1` may believe X-Forwarded-For: the stand-in's says what `peer` holds, as if a header had told it
 elli_test() ->
-    stand_in(elli_request, "method(#{m := M}) -> M. raw_path(#{p := P}) -> P. headers(#{h := H}) -> H. body(_) -> <<>>."
+    stand_in(elli_request, "method(#{m := M}) -> M. raw_path(#{p := P}) -> P. headers(#{h := H}) -> H. body(#{b := B}) -> B; body(_) -> <<>>."
                            " peer(#{peer := P}) -> P; peer(_) -> <<\"127.0.0.1\">>."
                            " to_proplist(#{s := S}) -> [{method, 'GET'}, {socket, S}]; to_proplist(_) -> [{method, 'GET'}]."),
     app(fun(Dir, _) ->
@@ -110,6 +110,14 @@ elli_test() ->
             ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"203.0.113.9">>}, {<<"X-Forwarded-For">>, <<"127.0.0.1">>}])),
             ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}, {<<"x-forwarded-for">>, <<"203.0.113.9">>}])),
             ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}, {<<"X_Forwarded_For">>, <<"203.0.113.9">>}])),
+            %% Over TLS the page's address is https: its own calls are, and its cookie is for that only
+            Echo = fun(Socket) ->
+                Own = [Host, {<<"Origin">>, <<"https://127.0.0.1:8080">>}, {<<"Content-Type">>, <<"application/json">>}],
+                {Status, Out1, _} = lyn_cowboy:handle_elli(#{m => 'POST', p => <<"/echo">>, h => Own, b => <<"{\"text\": \"x\"}">>, s => Socket}, Project),
+                {Status, [ok || {<<"set-cookie">>, C} <- Out1, binary:match(C, <<"; Secure">>) =/= nomatch]}
+            end,
+            ?assertEqual({200, [ok]}, Echo({ssl, S})),
+            ?assertEqual({200, []}, Echo({plain, S})),
             %% A connection that can't be asked: as without one
             ?assertEqual(403, Studio(#{s => {ssl, not_a_socket}, peer => <<"203.0.113.9">>}, [])),
             ok = gen_tcp:close(S),

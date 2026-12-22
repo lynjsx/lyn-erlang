@@ -123,6 +123,8 @@ auto_connect(Name) ->
 
 open_again(Name) ->
     Path = case lyn_state:get_global(?NS, {path, Name}) of
+        %% (closed, or never connected: the default connection's database mustn't stand in for it)
+        undefined when Name =/= default -> error({sql_error, 14, <<"No connection is called \"", (to_text(Name))/binary, "\": connect it first">>, <<"open">>});
         undefined ->
             case lyn_project:current() of
                 #{config := Cfg} ->

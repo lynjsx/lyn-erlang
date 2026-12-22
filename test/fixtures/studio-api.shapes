@@ -1,4 +1,4 @@
-# The answers of Studio's API, then the Admin Console's: the `shapes` blocks of lyn-php's docs/studio-api.md (commit 6879943),
+# The answers of Studio's API, then the Admin Console's: the `shapes` blocks of lyn-php's docs/studio-api.md (commit a04c1a2),
 # unchanged. lyn_contract_tests compares this port's live answers with them.
 
 ## studio

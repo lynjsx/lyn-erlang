@@ -18,6 +18,7 @@
 %% (the patterns below take time that grows with the square of a text's length)
 -define(MAX_SEARCHED, 16384).
 -define(MAX_ENTRIES, 100).
+-define(MAX_STATEMENT, 65536).
 -define(MAX_TEXT, 1024).
 %% A shorter secret is in every text, so only its own place is masked
 -define(MIN_SECRET, 4).
@@ -141,7 +142,8 @@ masked(Text) ->
         T3 = mask_named(T2, <<"((?:^|[?&;\\s])([^=&?;\\s\"<>]{1,200})=)[^&;\\s\"<>]+">>),
         T4 = mask_named(T3, <<"(\\bname=\"([^\"]*)\"[^\\r\\n]*(?:\\r?\\n[^\\r\\n]+)*\\r?\\n\\r?\\n)(?:(?!\\r?\\n--).)+">>),
         T5 = mask_named(T4, <<"(\\bname=\"([^\"]*)\"[^<>]*?\\s(?:value|content)=\")[^\"]+">>),
-        mask_matches(T5, <<"\\$(?:2[abxy]|argon2id?)\\$[^\\s\"'<>&]+|pbkdf2_sha256\\$[^\\s\"'<>&]+|\\beyJ[\\w-]+\\.[\\w-]+\\.[\\w-]*">>)
+        T6 = lyn_mask:urls(T5),
+        mask_matches(T6, <<"\\$(?:2[abxy]|argon2id?)\\$[^\\s\"'<>&]+|pbkdf2_sha256\\$[^\\s\"'<>&]+|\\beyJ[\\w-]+\\.[\\w-]+\\.[\\w-]*">>)
     catch
         %% A pattern that gives up on a text says nothing about it
         throw:gave_up -> ?MASK
@@ -209,18 +211,28 @@ cut(Text, Bytes) ->
 %% ---------------------------------------------------------------------------------------------
 %% SQL
 
+%% (of a statement with a file in it, the start; a secret that the end of that cuts in two is gone before)
 -spec statement(binary(), secrets()) -> binary().
-statement(Sql, Secrets) -> forget(utf8(Sql), Secrets).
+statement(Sql, Secrets) ->
+    case forget(utf8(cut(Sql, ?MAX_STATEMENT + 4096)), Secrets) of
+        Long when byte_size(Sql) > ?MAX_STATEMENT -> <<(cut(Long, ?MAX_STATEMENT))/binary, "… (truncated)"/utf8>>;
+        Whole -> Whole
+    end.
 
-%% The bindings of a statement: masked when they go to a sensitive column (`password = ?`, the column list of an
-%% INSERT), repeat a secret of the request, or are a password hash
+%% The bindings of a statement: masked when they are stored in or compared with a sensitive column, repeat a secret of
+%% the request, or are a password hash; and texts whose column the statement doesn't tell (`INSERT INTO users VALUES (?)`)
 -spec bindings(binary(), [term()], secrets()) -> [term()].
 bindings(Sql, Bindings, Secrets) ->
-    Columns = columns(Sql),
-    [case (Column =/= undefined andalso sensitive(Column)) orelse secret_value(V, Secrets) of
-         true -> ?MASK;
-         false -> value(V, Secrets, 1)
-     end || {N, V} <- lists:enumerate(Bindings), Column <- [maps:get(N, Columns, undefined)]].
+    Read = lyn_sql_columns:of_placeholders(Sql),
+    [begin
+         Columns = case Read of #{N := Cs} -> Cs; _ -> [unknown] end,
+         Hidden = lists:any(fun(unknown) -> not (is_number(V) orelse is_boolean(V) orelse V =:= null orelse V =:= undefined);
+                               (C) -> sensitive(C) end, Columns),
+         case Hidden orelse secret_value(V, Secrets) of
+             true -> ?MASK;
+             false -> value(V, Secrets, 1)
+         end
+     end || {N, V} <- lists:enumerate(Bindings)].
 
 secret_value(V, Secrets) when is_binary(V) -> lists:member(V, Secrets) orelse password_hash(V);
 secret_value(V, Secrets) when is_number(V) -> lists:member(number(V), Secrets);
@@ -228,55 +240,6 @@ secret_value(_, _) -> false.
 
 password_hash(V) ->
     re:run(V, <<"^(?:pbkdf2_sha256|\\$(?:2[abxy]|argon2id?))\\$">>, [{capture, none}]) =:= match.
-
-%% #{the number of a placeholder => the column it is compared with or written to}
-columns(Sql) ->
-    %% Without texts and comments, so that a `?` in one isn't counted
-    Plain = re:replace(Sql, <<"'(?:[^']|'')*+'|--[^\\n]*|/\\*.*?\\*/">>, <<"''">>, [global, dotall, {return, binary}]),
-    {Insert, From} = case re:run(Plain, <<"^\\s*(?:INSERT(?:\\s+OR\\s+\\w+)?|REPLACE)\\s+INTO\\s+[^\\s(]+(?:\\s+AS\\s+\\w+)?\\s*\\(([^)]*)\\)\\s*VALUES">>,
-                                      [caseless, {capture, [1, 0], index}]) of
-        {match, [{S, L}, {S0, L0}]} -> {[unquoted(C) || C <- binary:split(binary:part(Plain, S, L), <<",">>, [global])], S0 + L0};
-        nomatch -> {[], byte_size(Plain)}
-    end,
-    %% The rows of an INSERT end where this starts
-    End = case re:run(Plain, <<"\\b(?:ON\\s+CONFLICT|RETURNING)\\b">>, [caseless, {capture, first, index}, {offset, min(From, byte_size(Plain))}]) of
-        {match, [{E, _}]} -> E;
-        nomatch -> byte_size(Plain)
-    end,
-    {_, Found} = case re:run(Plain, <<"\\?(\\d*)">>, [global, {capture, [0, 1], index}]) of
-        {match, Ms} ->
-            lists:foldl(fun([{At, _}, {DS, DL}], {Last, Acc}) ->
-                N = case DL of 0 -> Last + 1; _ -> binary_to_integer(binary:part(Plain, DS, min(DL, 9))) end,
-                Column = case At >= From andalso At < End of
-                    true -> nth(row_position(binary:part(Plain, From, At - From), 0, 0), Insert);
-                    false -> compared(binary:part(Plain, 0, At))
-                end,
-                {max(N, Last), Acc#{N => Column}}
-            end, {0, #{}}, Ms);
-        nomatch -> {0, #{}}
-    end,
-    Found.
-
-unquoted(Column) -> lyn_bytes:trim(Column, " \t\r\n\"`[]").
-
-nth(I, List) when I < length(List) -> lists:nth(I + 1, List);
-nth(_, _) -> undefined.
-
-%% How many values of the row that is open at the end of this text came before: VALUES (1, lower(?), ?
-row_position(<<>>, _, N) -> N;
-row_position(<<"(", R/binary>>, 0, _) -> row_position(R, 1, 0);
-row_position(<<"(", R/binary>>, D, N) -> row_position(R, D + 1, N);
-row_position(<<")", R/binary>>, D, N) -> row_position(R, max(0, D - 1), N);
-row_position(<<",", R/binary>>, 1, N) -> row_position(R, 1, N + 1);
-row_position(<<_, R/binary>>, D, N) -> row_position(R, D, N).
-
-compared(Before) ->
-    Tail = binary:part(Before, byte_size(Before), -min(200, byte_size(Before))),
-    case re:run(Tail, <<"([A-Za-z_][A-Za-z0-9_]*)[\"`\\]]?\\s*(?:=|==|<>|!=|<=|>=|<|>|\\bLIKE|\\bGLOB|\\bIS(?:\\s+NOT)?|\\bIN\\s*\\((?:\\s*\\?\\d*\\s*,)*)\\s*(?:\\w+\\s*\\(\\s*)?$">>,
-                [caseless, {capture, [1], binary}]) of
-        {match, [Column]} -> Column;
-        nomatch -> undefined
-    end.
 
 %% ---------------------------------------------------------------------------------------------
 

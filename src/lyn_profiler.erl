@@ -141,8 +141,8 @@ record(#lyn_req{method = M, path = P, query_string = Qs, query = Q, remote_ip = 
         <<"totalSqlMs">> => ms(SqlUs),
         <<"queries">> => [shown_query(Query, Secrets) || Query <- lists:reverse(Sqls)],
         <<"error">> => case Error of
-            {Class, Reason, Stack} -> lyn_redact:text(error_text(Class, Reason, Stack), Secrets);
-            undefined when Status >= 500 -> lyn_redact:text(error_of(RespBody), Secrets);
+            {Class, Reason, Stack} -> lyn_mask:secrets(lyn_redact:text(error_text(Class, Reason, Stack), Secrets));
+            undefined when Status >= 500 -> lyn_mask:secrets(lyn_redact:text(error_of(RespBody), Secrets));
             undefined -> null
         end
     },
@@ -246,7 +246,8 @@ is_text(B) -> is_binary(unicode:characters_to_binary(B)).
 
 user_summary(Secrets) ->
     case safe(fun lyn_auth:user/0, undefined) of
-        U when is_map(U) ->
+        U0 when is_map(U0) ->
+            U = lyn_auth:with_id(U0),
             S = maps:with([<<"id">>, <<"name">>, <<"fullName">>, <<"email">>, <<"role">>, <<"status">>], U),
             case map_size(S) of 0 -> null; _ -> lyn_redact:value(S, Secrets) end;
         _ -> null
