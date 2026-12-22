@@ -525,7 +525,7 @@ is_hex(Bin) ->
     lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end, binary_to_list(Bin)).
 
 session_dir(Cfg) ->
-    binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.session_dir)).
+    unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.session_dir)).
 
 session_file_path(Sid, Cfg) ->
     filename:join(session_dir(Cfg), binary_to_list(Sid) ++ ".json").

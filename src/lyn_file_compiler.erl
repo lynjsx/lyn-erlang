@@ -146,7 +146,7 @@ forms(#{erl_code := ErlCode, file := File}) ->
 
 load_beam(Mod, File, Bin) ->
     _ = code:purge(Mod),
-    case code:load_binary(Mod, binary_to_list(File), Bin) of
+    case code:load_binary(Mod, unicode:characters_to_list(File), Bin) of
         {module, Mod} ->
             lyn_component_registry:register_module(Mod),
             lyn_server_registry:register_module(Mod),

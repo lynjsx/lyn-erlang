@@ -147,11 +147,7 @@ split_path_query(Raw) ->
         [P] -> {decode_path(P), <<>>}
     end.
 
-decode_path(P) ->
-    case uri_string:percent_decode(P) of
-        Bin when is_binary(Bin) -> Bin;
-        _ -> P
-    end.
+decode_path(P) -> lyn_bytes:percent_decode(P).
 
 parse_query(<<>>) -> #{};
 parse_query(QS) ->
@@ -168,11 +164,7 @@ parse_query(QS) ->
     ).
 
 url_decode(Bin) ->
-    PlusSpace = binary:replace(Bin, <<"+">>, <<" ">>, [global]),
-    case uri_string:percent_decode(PlusSpace) of
-        D when is_binary(D) -> D;
-        _ -> PlusSpace
-    end.
+    lyn_bytes:percent_decode(binary:replace(Bin, <<"+">>, <<" ">>, [global])).
 
 parse_cookies(<<>>) -> #{};
 parse_cookies(Hdr) ->

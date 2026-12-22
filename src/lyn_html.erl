@@ -178,7 +178,7 @@ element(Tag0, Attrs, Children) ->
                             RawC = render_children(Children),
                             mark_selected_option(RawC, to_bin(V));
                         {<<"style">>, _} ->
-                            re:replace(render_children(Children), <<"</style">>, <<"<\\/style">>, [global, caseless, {return, binary}]);
+                            re:replace(render_children(Children), <<"</style">>, <<"<\\\\/style">>, [global, caseless, {return, binary}]);
                         _ ->
                             render_children(Children)
                     end;

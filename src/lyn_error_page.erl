@@ -40,7 +40,7 @@ render_exception(_Class, _Reason, _Stack, _Req, _Cfg) ->
     lyn_response:html(<<"<h1>500 Internal Server Error</h1>">>, 500).
 
 read_snippet(File, ErrLine) ->
-    case file:read_file(binary_to_list(File)) of
+    case file:read_file(File) of
         {ok, Bin} ->
             Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global]),
             Start = max(1, ErrLine - 3),

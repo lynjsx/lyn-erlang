@@ -240,7 +240,7 @@ normalize_req_path(P) ->
     string:trim(P1, trailing, "/").
 
 normalize_dir(Dir) ->
-    string:trim(to_bin(filename:absname(binary_to_list(to_bin(Dir)))), trailing, "/").
+    string:trim(to_bin(filename:absname(to_bin(Dir))), trailing, "/").
 
 is_under(File, Dir) ->
     case string:prefix(File, <<Dir/binary, "/">>) of

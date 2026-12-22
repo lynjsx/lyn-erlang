@@ -169,7 +169,7 @@ replace(Text, From, []) -> [binary:part(Text, From, byte_size(Text) - From)];
 replace(Text, From, [{S, L} | Rest]) -> [binary:part(Text, From, S - From), ?MASK | replace(Text, S + L, Rest)].
 
 uri_decoded(Name) ->
-    case uri_string:percent_decode(Name) of B when is_binary(B) -> B; _ -> Name end.
+    lyn_bytes:percent_decode(Name).
 
 %% Takes out the values masked elsewhere, also as a URL, JSON or a page would write them
 -spec forget(binary(), secrets()) -> binary().

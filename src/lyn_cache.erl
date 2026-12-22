@@ -33,7 +33,7 @@ current_driver() ->
         undefined ->
             case lyn_project:current() of
                 #{config := #lyn_config{cache_driver = <<"file">>, cache_file_dir = Dir} = Cfg} ->
-                    {file, binary_to_list(lyn_config:resolve_path(Cfg, Dir))};
+                    {file, unicode:characters_to_list(lyn_config:resolve_path(Cfg, Dir))};
                 #{config := #lyn_config{cache_driver = <<"redis">>, redis_url = Url}} when Url =/= undefined ->
                     {redis, Url};
                 _ ->

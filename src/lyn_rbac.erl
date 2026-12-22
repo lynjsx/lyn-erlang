@@ -88,7 +88,7 @@ role_ids(User) ->
 %% The permission objects of the project
 
 discover(#{config := Cfg} = Project) ->
-    Root = filename:absname(binary_to_list(Cfg#lyn_config.root)),
+    Root = filename:absname(unicode:characters_to_list(Cfg#lyn_config.root)),
     Rel = fun(F) ->
         P = unicode:characters_to_binary(filename:absname(F)),
         case string:prefix(P, <<(unicode:characters_to_binary(Root))/binary, "/">>) of nomatch -> P; R -> R end

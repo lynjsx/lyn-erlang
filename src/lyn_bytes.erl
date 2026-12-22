@@ -1,10 +1,10 @@
 -module(lyn_bytes).
 
 %% Text that may not be UTF-8, such as a header's value: `string:trim/1` and `string:lowercase/1` stop with an error
-%% on such bytes, `uri_string:parse/1` too, and one byte in a request must not be a 500. Only ASCII blanks and letters
+%% on such bytes, `uri_string:parse/1` and `uri_string:percent_decode/1` too, and one byte in a request must not be a 500. Only ASCII blanks and letters
 %% count here.
 
--export([trim/1, trim/2, lowercase/1, parse_uri/1]).
+-export([trim/1, trim/2, lowercase/1, parse_uri/1, percent_decode/1]).
 
 -spec trim(binary()) -> binary().
 trim(B) -> trim(B, " \t\r\n").
@@ -37,4 +37,13 @@ parse_uri(Url) ->
         #{} = Parts -> Parts;
         _ -> error
     catch error:_ -> error
+    end.
+
+%% %41 as A; what has an escape that isn't one (%zz), or isn't UTF-8 then, stays as it was sent
+-spec percent_decode(binary()) -> binary().
+percent_decode(B) ->
+    try uri_string:percent_decode(B) of
+        Text when is_binary(Text) -> Text;
+        _ -> B
+    catch _:_ -> B
     end.
