@@ -111,6 +111,89 @@ one_at_a_time_test_() ->
     end}.
 
 %% ---------------------------------------------------------------------------------------------
+%% The system's sandbox alone: another Erlang started as a demo's is, with any code instead of a checked demo
+
+outside(Code, Command) ->
+    Dir = lyn_test:tmp_dir("confined demo"),
+    ok = filelib:ensure_path(Dir),
+    ok = file:write_file(filename:join(Dir, "demo.lyne"), <<"the demo's own source">>),
+    {Program, Args0} = Command(Dir),
+    %% (its last arguments say which function to start)
+    ["child", "lyn_remote_demo", "-s" | Before] = lists:reverse(Args0),
+    Args = lists:reverse(Before) ++ ["-eval", "io:format(user, \"~0tp\", [try " ++ Code ++ " catch C:R -> {C, R} end]), halt()."],
+    try
+        Port = open_port({spawn_executable, Program}, [{args, Args}, {cd, Dir}, {env, lyn_remote_demo:environment(Dir, "mark")}, exit_status, stderr_to_stdout, in, hide]),
+        collect(Port, [])
+    after file:del_dir_r(Dir)
+    end.
+
+collect(Port, Said) ->
+    receive
+        {Port, {data, D}} -> collect(Port, [Said | D]);
+        {Port, {exit_status, S}} -> {S, lists:flatten(Said)}
+    after 20000 -> {timeout, lists:flatten(Said)}
+    end.
+
+confined(Dir) -> lyn_remote_demo:command(os:type(), Dir, 10000).
+%% The same without its sandbox
+open(Dir) ->
+    {Sh, ["-c", _ | Args]} = lyn_remote_demo:command({unix, linux}, Dir, 10000),
+    ["--" | Erlang] = lists:dropwhile(fun(A) -> A =/= "--" end, Args),
+    {Sh, ["-c", "exec \"$0\" \"$@\"" | Erlang]}.
+
+sandbox_test_() ->
+    {timeout, 120, fun() ->
+        {ok, _} = application:ensure_all_started(lyn),
+        Dir = lyn_test:tmp_dir("not the demo's"),
+        Secret = filename:join(Dir, "secret.txt"),
+        ok = filelib:ensure_dir(Secret),
+        ok = file:write_file(Secret, "a secret"),
+        ok = file:change_mode(Dir, 8#777),
+        {ok, Listening} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+        {ok, Port} = inet:port(Listening),
+        P = integer_to_list(Port),
+        New = filename:join(Dir, "new.txt"),
+        try
+            %% What works without the sandbox, and what it says with it
+            [begin
+                 ?assertEqual({Code, {0, Works}}, {Code, outside(Code, fun open/1)}),
+                 {_, Said} = outside(Code, fun confined/1),
+                 ?assertEqual({Code, Said, true}, {Code, Said, lists:any(fun(No) -> string:find(Said, No) =/= nomatch end, ["eperm", "eacces", "badarg", "nouser"])})
+             end || {Code, Works} <- [
+                {"{ok, B} = file:read_file(\"" ++ Secret ++ "\"), binary_to_list(B)", "\"a secret\""},
+                {"{ok, L} = file:list_dir(\"" ++ Dir ++ "\"), length(L)", "1"},
+                {"{ok, S} = gen_tcp:connect({127,0,0,1}, " ++ P ++ ", []), gen_tcp:close(S)", "ok"},
+                {"{ok, S} = gen_udp:open(0), gen_udp:close(S)", "ok"},
+                {"{ok, S} = gen_tcp:listen(0, []), gen_tcp:close(S)", "ok"},
+                {"P = open_port({spawn_executable, \"/bin/echo\"}, [exit_status, in]), (fun F() -> receive {P, {exit_status, 0}} -> started; {P, {exit_status, _}} -> eperm; {P, _} -> F() end end)()", "started"},
+                {"ok = file:write_file(\"" ++ New ++ "\", <<>>), file:delete(\"" ++ New ++ "\")", "ok"},
+                {"ok = file:change_mode(\"" ++ Secret ++ "\", 8#600)", "ok"},
+                {"ok = file:write_file(\"" ++ Secret ++ "\", <<>>), ok = file:write_file(\"" ++ Secret ++ "\", \"a secret\")", "ok"}
+            ]],
+            ?assertEqual({ok, <<"a secret">>}, file:read_file(Secret)),
+            %% Its own source and Lyn's page parts are there, and no program can be started through the shell either
+            ?assertEqual({0, "\"the demo's own source\""}, outside("{ok, B} = file:read_file(\"demo.lyne\"), binary_to_list(B)", fun confined/1)),
+            ?assertEqual({0, "true"}, outside("byte_size(lyn_browser_runtime:script(<<\"lyn\">>)) > 1000", fun confined/1)),
+            {_, Cmd} = outside("os:cmd(\"echo \" ++ \"started\")", fun confined/1),
+            ?assertEqual({Cmd, nomatch}, {Cmd, string:find(Cmd, "started")}),
+            %% It can't become a node that others talk to
+            {_, Node} = outside("net_kernel:start([demo, shortnames])", fun confined/1),
+            ?assertEqual({Node, nomatch}, {Node, string:find(Node, "{ok,")})
+        after
+            gen_tcp:close(Listening),
+            file:del_dir_r(Dir)
+        end
+    end}.
+
+%% A system that has no sandbox: the demo isn't started
+no_sandbox_test() ->
+    {ok, Program} = lyn_package:file(["priv", "lyn_sqlite_port"]),
+    {_, ["-c", _, Program | Args]} = lyn_remote_demo:command({unix, linux}, "/some/where", 10000),
+    ?assertMatch(["--confined" | _], Args),
+    ?assertEqual([lyn_erl:program()], [A || A <- [hd(tl(lists:dropwhile(fun(A) -> A =/= "--" end, Args)))]]),
+    ?assertEqual({unix, linux} =:= os:type(), string:find(os:cmd("'" ++ Program ++ "' --confined / -x /bin/echo -- /bin/echo started"), "started") =/= nomatch).
+
+%% ---------------------------------------------------------------------------------------------
 %% What a demo may call (in this Erlang: nothing is run)
 
 checked(Source) ->

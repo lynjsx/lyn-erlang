@@ -9,8 +9,9 @@
 %%     is refused before any of it runs: files, programs (os:cmd/1, ports), connections and Erlang's distribution, native
 %%     code (erlang:load_nif/2, -on_load), processes, messages, and every call whose module or function is a name that
 %%     the code makes up while it runs (apply/3, M:F()). This holds on every system;
-%%   - on macOS, the system's sandbox on top of it (profile/3): no network, no program but Erlang itself, no file but
-%%     Erlang's, Lyn's and the demo's own source, and nothing written;
+%%   - the system's sandbox on top of it: macOS's (profile/3), or on Linux Landlock and a filter of system calls
+%%     (c_src/lyn_sqlite_port.c). No network, no program but Erlang itself, no file but Erlang's, Lyn's, the system's
+%%     libraries and the demo's own source, and nothing written. On a system without one no demo runs;
 %%   - a folder of its own, removed afterwards, as its HOME, TMPDIR and current folder. It can only read there, and a file
 %%     it wrote anywhere would have no room for a byte (`ulimit -f 0`): no library to load, nothing left behind. The page
 %%     comes back through a pipe, after a mark that only this Erlang and the other one's own code know, never from a file;
@@ -18,8 +19,7 @@
 %%   - a limit on its time, output and memory; the whole process group is killed when it goes over;
 %%   - one run at a time per demo.
 %%
-%% This is not a container: the program runs as the same user, and on Linux nothing but the list of functions keeps it
-%% from the network and that user's files. So Studio asks before it runs code from a repository other than the default
+%% This is not a container: the program runs as the same user, on the same system. So Studio asks before it runs code from a repository other than the default
 %% one, and the browser gets the page in a sandboxed frame (headers/0, and `<iframe sandbox="allow-scripts">`) with no
 %% access to Studio or the app.
 
@@ -34,6 +34,11 @@
 -define(ENVIRONMENT, ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "LD_LIBRARY_PATH", "SYSTEMROOT"]).
 -define(MARK, "LYN_DEMO_MARK").
 -define(SANDBOX, "/usr/bin/sandbox-exec").
+%% What Erlang's own programs read on Linux: libraries (also those of Nix and Guix), the time zone, the processors
+-define(LINUX_FILES, ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/nix/store", "/gnu/store", "/etc/ld.so.cache", "/etc/ssl/openssl.cnf",
+                      "/etc/localtime", "/usr/share/zoneinfo", "/dev/urandom", "/dev/random", "/proc/cpuinfo", "/sys/devices/system/cpu"]).
+%% The exit code of `lyn_sqlite_port --confined` when the system has no sandbox
+-define(CANT_CONFINE, 77).
 -define(MODULE_NAME, <<"lyn_studio_demo">>).
 
 %% For whatever a demo answers: an origin of its own, also when the URL is opened by itself
@@ -102,6 +107,7 @@ run(Dir, #{time := Time} = Limits) ->
                 {page, Html} -> Html;
                 {error, Why} -> fail([<<"The demo doesn't work: ">>, tidy(Why, Dir)]);
                 too_long -> fail([<<"The demo was stopped: it ">>, printed(maps:get(output, Limits))]);
+                none when Status =:= ?CANT_CONFINE -> fail(tidy(Said, Dir));
                 none ->
                     %% (Erlang itself ended: out of memory, killed by a limit)
                     Why = case string:trim(binary:part(Said, 0, min(4000, byte_size(Said)))) of
@@ -121,15 +127,19 @@ run(Dir, #{time := Time} = Limits) ->
     end.
 
 %% The program to start and its arguments. (The shell sets what Erlang can't: processor time, no file that has anything
-%% in it, no core dump.)
+%% in it, no core dump.) Always in a sandbox: there is no way around it for a system without one.
 -spec command({atom(), atom()}, file:filename(), pos_integer()) -> {string(), [string()]}.
 command(System, Dir, Time) ->
     Script = "ulimit -t " ++ integer_to_list(Time div 1000 + 5) ++ "; ulimit -f 0; ulimit -c 0; exec \"$0\" \"$@\"",
     Erlang = [lyn_erl:program() | arguments()],
+    Folders = [Dir, ebin() | [filename:join(package_root(), F) || F <- ["runtime", "priv"]]],
     Command = case System of
         %% (always there on macOS: without it, no demo runs)
-        {unix, darwin} -> [?SANDBOX, "-p", profile(lyn_erl:programs(), [Dir, ebin() | [filename:join(package_root(), F) || F <- ["runtime", "priv"]]], lyn_erl:root()) | Erlang];
-        _ -> Erlang
+        {unix, darwin} -> [?SANDBOX, "-p", profile(lyn_erl:programs(), Folders, lyn_erl:root()) | Erlang];
+        _ ->
+            {ok, Confined} = lyn_package:file(["priv", "lyn_sqlite_port"]),
+            Libraries = [F || F <- string:split(os:getenv("LD_LIBRARY_PATH", ""), ":", all), F =/= ""],
+            [filename:absname(Confined), "--confined", lyn_erl:root() | Folders] ++ ?LINUX_FILES ++ Libraries ++ ["-x" | lyn_erl:programs()] ++ ["--" | Erlang]
     end,
     {"/bin/sh", ["-c", Script | Command]}.
 

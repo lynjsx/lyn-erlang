@@ -49,3 +49,17 @@ jobs:
           for d in board site kanban roster coop forum; do
             ./bin/lyne check "examples/$d"
           done
+
+  # What macOS does in its own way: its sandbox for Studio's demos, file locks, and programs of their own for tasks
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Erlang
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install erlang rebar3
+      - name: Compile the C program, warnings are errors
+        run: cc -O2 -Wall -Wextra -Werror -o /dev/null c_src/lyn_sqlite_port.c -lsqlite3
+      - name: Test
+        run: rebar3 eunit --module=lyn_remote_demo_tests,lyn_run_now_tests,lyn_sqlite_port_tests,lyn_contract_tests
