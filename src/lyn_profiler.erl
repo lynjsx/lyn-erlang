@@ -86,7 +86,6 @@ tool_path(<<"/_lyn/admin", _/binary>>) -> true;
 tool_path(<<"/_lyn/hmr", _/binary>>) -> true;
 tool_path(<<"/_lyn/runtime.js">>) -> true;
 tool_path(<<"/_lyn/nav.js">>) -> true;
-tool_path(<<"/_lyn/hmr.js">>) -> true;
 tool_path(_) -> false.
 
 record(#lyn_req{method = M, path = P, query_string = Qs, query = Q, remote_ip = Ip, headers = H} = Req,

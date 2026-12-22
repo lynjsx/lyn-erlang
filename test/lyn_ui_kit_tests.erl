@@ -166,6 +166,14 @@ registry_test() ->
         ?assertMatch(#{<<"items">> := [#{<<"file">> := <<"a.lyne">>}]}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
         github(#{<<"registry.json">> => <<"{\"components\": 5}">>}),
         ?assertMatch(#{<<"items">> := [], <<"empty">> := true}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
+        %% null is the same as leaving a key out; true and numbers are text
+        github(#{<<"registry.json">> => <<"[{\"file\": \"nulls.lyne\", \"name\": null, \"version\": true, \"category\": null,"
+                                           " \"author\": null, \"description\": null, \"date\": null, \"website\": null,"
+                                           " \"contributor\": {\"name\": null, \"date\": 20260101}}]">>}),
+        ?assertMatch(#{<<"items">> := [#{<<"name">> := <<"nulls">>, <<"version">> := <<"true">>, <<"category">> := <<"General">>,
+                                         <<"author">> := <<"someone">>, <<"description">> := <<>>, <<"contributedAt">> := <<"20260101">>,
+                                         <<"website">> := null}]},
+                     lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
         %% A registry.json that is JSON but not a registry, or not JSON: the repository's files are listed instead
         [?assertMatch({Junk, #{<<"source">> := <<"github-tree">>, <<"items">> := [#{<<"file">> := <<"loose.lyne">>}]}},
                       {Junk, begin
@@ -178,6 +186,11 @@ registry_test() ->
 
 tree_test() ->
     with_app(fun(_Cfg, Dir) ->
+        %% A folder that starts with a capital letter, or not with a letter, is its category as it is
+        github(#{<<"Widgets/knob.lyne">> => <<"x">>, <<"3d/cube.lyne">> => <<"x">>}),
+        ?assertEqual([{<<"3d">>, <<"cube">>}, {<<"Widgets">>, <<"knob">>}],
+                     lists:sort([{Cat, N} || #{<<"category">> := Cat, <<"name">> := N}
+                                                 <- maps:get(<<"items">>, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, filename:join(Dir, "c0"), true))])),
         Files = maps:from_list([{P, <<"x">>} || P <- [
             <<"components/data-display/Badge/component/badge.lyne">>,
             <<"components/data-display/Badge/component/second.lyne">>,

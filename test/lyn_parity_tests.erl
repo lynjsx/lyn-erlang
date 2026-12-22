@@ -197,6 +197,20 @@ served_page_scripts_parse_test_() ->
 placeholders_are_filled_once_and_escaped_test() ->
     ?assertEqual(<<"a __B__ c">>, lyn_port_info:fill(<<"__A__ __B__">>, #{<<"__A__">> => <<"a __B__">>, <<"__B__">> => <<"c">>})),
     ?assertEqual(<<"\"\\u003C/script\\u003E \\u0026 \\u0027 \\u0022/\"">>, lyn_port_info:script_json(<<"</script> & ' \"/">>)),
+    %% Other escapes stay as JSON wrote them; text outside ASCII stays text
+    ?assertEqual(<<"{\"k\\n\":\"a\\\\b\\nc\\u0000 ☕\"}"/utf8>>, lyn_port_info:script_json(#{<<"k\n">> => <<"a\\b\nc", 0, " ☕"/utf8>>})),
+    %% An admin-docs.json that isn't the docs: no sections rather than a crash
+    Pkg = lyn_test:tmp_dir("package"),
+    ok = filelib:ensure_dir(filename:join([Pkg, "priv", "x"])),
+    ok = file:write_file(filename:join([Pkg, "priv", "admin-docs.json"]), <<"[\"not the docs\"]">>),
+    Was = os:getenv("LYN_PACKAGE_ROOT"),
+    os:putenv("LYN_PACKAGE_ROOT", Pkg),
+    try ?assertEqual(#{<<"sections">> => []}, lyn_port_info:admin_docs())
+    after
+        case Was of false -> os:unsetenv("LYN_PACKAGE_ROOT"); _ -> os:putenv("LYN_PACKAGE_ROOT", Was) end,
+        file:del_dir_r(Pkg)
+    end,
+    ?assertMatch(#{<<"sections">> := [_ | _]}, lyn_port_info:admin_docs()),
     try
         with_app(fun(C, _) ->
             lyn_admin:configure(#{title => <<"A & B <i>\"x\"</i>">>}),

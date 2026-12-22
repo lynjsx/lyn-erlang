@@ -748,7 +748,6 @@ int(V, D) when is_binary(V) -> try binary_to_integer(string:trim(V)) catch _:_ -
 int(V, _) when is_float(V) -> trunc(V);
 int(_, D) -> D.
 
-rel(_Cfg, <<>>) -> <<>>;
 rel(#lyn_config{root = Root0}, Path0) ->
     Root = unicode:characters_to_binary(filename:absname(unicode:characters_to_list(Root0))),
     Path = unicode:characters_to_binary(filename:absname(Path0)),

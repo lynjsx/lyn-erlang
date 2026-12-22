@@ -244,3 +244,14 @@ environment_test() ->
     after
         [case Old of false -> os:unsetenv(V); _ -> os:putenv(V, Old) end || {V, Old} <- Saved]
     end.
+
+%% A bootstrap file that doesn't compile: check names it, and the app doesn't start
+broken_bootstrap_test() ->
+    Dir = project("config_badboot", <<"{}">>),
+    ok = filelib:ensure_path(filename:join(Dir, "app")),
+    ok = file:write_file(filename:join([Dir, "app", "bootstrap.erl"]), <<"-module(edge_badboot).\n-export([init/0]).\ninit() -> oops(.\n">>),
+    try
+        #{errors := Errors} = lyn_project:check_all(Dir),
+        ?assertMatch([_ | _], [F || {F, _} <- Errors, binary:match(F, <<"app/bootstrap.erl">>) =/= nomatch]),
+        ?assertThrow({lyn_compile_error, _}, lyn_project:load(Dir))
+    after file:del_dir_r(Dir) end.

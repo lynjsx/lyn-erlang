@@ -40,8 +40,10 @@ jobs:
           git diff --exit-code runtime/dist
       - name: live() in several tabs
         run: node test/live_tabs.mjs
-      - name: Test
-        run: rebar3 eunit
+      - name: Test, measuring line coverage
+        run: rebar3 eunit --cover
+      - name: Coverage is not below its minimums (scripts/coverage.escript)
+        run: escript scripts/coverage.escript
       - name: Check the demos
         run: |
           for d in board site kanban roster coop forum; do

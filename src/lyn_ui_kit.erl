@@ -211,14 +211,16 @@ registry_item(#{<<"file">> := File0} = E, Repo, Commit) when is_binary(File0) ->
             end,
             Contrib = case maps:get(<<"contributor">>, E, #{}) of C when is_map(C) -> C; _ -> #{} end,
             Owner = hd(binary:split(Repo, <<"/">>)),
+            %% (null is the same as leaving a key out)
+            Get = fun(M, K, Default) -> case maps:get(K, M, null) of null -> Default; Given -> Given end end,
             #{
-                <<"name">> => to_text(maps:get(<<"name">>, E, base_name(File))),
-                <<"version">> => to_text(maps:get(<<"version">>, E, <<"1.0.0">>)),
-                <<"description">> => to_text(maps:get(<<"description">>, E, <<>>)),
-                <<"category">> => to_text(maps:get(<<"category">>, E, <<"General">>)),
-                <<"author">> => to_text(maps:get(<<"name">>, Contrib, maps:get(<<"author">>, E, Owner))),
-                <<"website">> => http_url(maps:get(<<"website">>, Contrib, maps:get(<<"website">>, E, <<>>))),
-                <<"contributedAt">> => to_text(maps:get(<<"date">>, Contrib, maps:get(<<"contributedAt">>, E, maps:get(<<"date">>, E, <<>>)))),
+                <<"name">> => to_text(Get(E, <<"name">>, base_name(File))),
+                <<"version">> => to_text(Get(E, <<"version">>, <<"1.0.0">>)),
+                <<"description">> => to_text(Get(E, <<"description">>, <<>>)),
+                <<"category">> => to_text(Get(E, <<"category">>, <<"General">>)),
+                <<"author">> => to_text(Get(Contrib, <<"name">>, Get(E, <<"author">>, Owner))),
+                <<"website">> => http_url(Get(Contrib, <<"website">>, Get(E, <<"website">>, <<>>))),
+                <<"contributedAt">> => to_text(Get(Contrib, <<"date">>, Get(E, <<"contributedAt">>, Get(E, <<"date">>, <<>>)))),
                 <<"tags">> => [to_text(T) || T <- case maps:get(<<"tags">>, E, []) of L when is_list(L) -> L; _ -> [] end],
                 <<"file">> => File,
                 <<"demo">> => Asset(<<"demo">>),
@@ -454,10 +456,9 @@ kind_tag(F) -> case kind(F) of <<"bundle">> -> <<"bundle">>; _ -> <<"lyn">> end.
 
 base_name(F) ->
     B = filename:basename(F),
-    case {suffix(B, ?BUNDLE_EXT), suffix(B, ?EXT)} of
-        {true, _} -> binary:part(B, 0, byte_size(B) - byte_size(?BUNDLE_EXT));
-        {_, true} -> binary:part(B, 0, byte_size(B) - byte_size(?EXT));
-        _ -> B
+    case suffix(B, ?BUNDLE_EXT) of
+        true -> binary:part(B, 0, byte_size(B) - byte_size(?BUNDLE_EXT));
+        false -> filename:basename(B, ?EXT)
     end.
 
 http_url(U) when is_binary(U) ->

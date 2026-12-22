@@ -86,7 +86,8 @@ handles(Path) ->
 prod() ->
     case lyn_project:current() of
         #{config := Cfg} -> lyn_config:is_prod(Cfg);
-        _ -> false
+        %% (no project loaded: the strict answer)
+        _ -> true
     end.
 
 env_str(Key) ->
@@ -671,7 +672,9 @@ discover(#{config := Cfg} = Project, Filter) ->
     AutoDiscover = maps:get(auto_discover, Opts, true) =/= false,
     IncludeAll = maps:get(include_all, Opts, false) =:= true,
     Files = maps:from_list([{M, F} || #{module := M, file := F} <- maps:get(compiled, Project, [])]),
-    Fns = lists:sort(fun(A, B) -> maps:get(fqn, A) =< maps:get(fqn, B) end, lyn_server_registry:all_fns()),
+    %% The project's own functions (not, say, a module Studio compiled for a demo)
+    Fns = lists:sort(fun(A, B) -> maps:get(fqn, A) =< maps:get(fqn, B) end,
+                     [F || #{module := M} = F <- lyn_server_registry:all_fns(), maps:is_key(M, Files)]),
     Found = lists:filtermap(fun(F) ->
         Kind = case {maps:get(route, F, undefined), maps:get(rpc, F, false)} of
             {#{method := _}, _} -> <<"endpoint">>;
@@ -679,7 +682,7 @@ discover(#{config := Cfg} = Project, Filter) ->
             _ -> <<"admin_rpc">>
         end,
         Plain = maps:get(route, F, undefined) =:= undefined andalso maps:get(rpc, F, false) =/= true,
-        Source = source(Cfg, maps:get(maps:get(module, F, undefined), Files, undefined), maps:get(line, F, 0)),
+        Source = source(Cfg, maps:get(maps:get(module, F), Files), maps:get(line, F, 0)),
         case admin_meta(maps:get(admin, F, undefined)) of
             #{hidden := true} -> false;
             #{} = Meta -> {true, build_item(Kind, F, Meta, Source, <<"attribute">>, Files, Cfg)};
@@ -822,7 +825,7 @@ build_item(Kind, F, Meta, Source, Discovery, Files, Cfg) ->
         _ -> fn_params(F, Fields)
     end,
     Description = case text(maps:get(description, Meta, <<>>)) of
-        <<>> -> doc_comment(maps:get(maps:get(module, F, undefined), Files, undefined), maps:get(doc_line, F, maps:get(line, F, 0)));
+        <<>> -> doc_comment(maps:get(maps:get(module, F), Files), maps:get(doc_line, F, maps:get(line, F, 0)));
         D -> D
     end,
     Ability = case maps:get(ability, Meta, undefined) of
@@ -1023,7 +1026,6 @@ placeholders(Path) ->
                    _ -> []
                end].
 
-source(_Cfg, undefined, _Line) -> <<>>;
 source(#lyn_config{root = Root0}, File, Line) ->
     Root = unicode:characters_to_binary(filename:absname(unicode:characters_to_list(Root0))),
     Abs = unicode:characters_to_binary(filename:absname(text(File))),
@@ -1031,7 +1033,6 @@ source(#lyn_config{root = Root0}, File, Line) ->
     case Line of L when is_integer(L), L > 0 -> <<Rel/binary, ":", (integer_to_binary(L))/binary>>; _ -> Rel end.
 
 %% The %% comment line right above a function's attributes
-doc_comment(undefined, _) -> <<>>;
 doc_comment(File, Line) when is_integer(Line), Line > 1 ->
     case file:read_file(text(File)) of
         {ok, Src} ->

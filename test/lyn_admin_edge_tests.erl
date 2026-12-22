@@ -732,6 +732,15 @@ more_discovery_test() ->
         ?assertEqual([{<<"w">>, <<"float">>}, {<<"name">>, <<"mixed">>}, {<<"who">>, <<"string">>}, {<<"flag">>, <<"bool">>},
                       {<<"arg">>, <<"mixed">>}, {<<"opts">>, <<"array">>}],
                      [{N, V} || {N, _, V} <- P(<<"admin_rpc:admin_ops:weigh">>)]),
+        %% On this computer in development, without accounts: items that name an ability are there too
+        ?assertMatch(#{<<"ability">> := <<"zeta.use">>}, item(C, <<"admin_rpc:edge_hidden:ordered">>)),
+        ?assertEqual(200, status(invoke(C, <<"admin_rpc:edge_hidden:ordered">>))),
+        %% Only the project's own functions: not a module compiled from elsewhere (as Studio does for a demo)
+        _ = lyn_file_compiler:compile_and_load(<<"-module(edge_elsewhere).\n-admin(\"Far away\").\nfar() -> <<\"ran\">>.\n">>,
+                                               #{file => <<"/nowhere/elsewhere.lyne">>}),
+        ?assertEqual([], [I || #{<<"id">> := Id} = I <- maps:get(<<"items">>, json(aget(C, <<"schema">>))),
+                               binary:match(Id, <<"edge_elsewhere">>) =/= nomatch]),
+        ?assertEqual(404, status(invoke(C, <<"admin_rpc:edge_elsewhere:far">>))),
         %% A path with nothing but api/admin, fields that aren't a list, a group with nothing for a slug
         ?assertMatch(#{<<"group">> := <<"General">>}, item(C, <<"endpoint:GET:/api/admin">>)),
         ?assertMatch(#{<<"params">> := [], <<"group">> := <<"🎉"/utf8>>, <<"groupSlug">> := <<"general">>}, item(C, <<"endpoint:POST:/api/admin/loose">>)),
@@ -822,16 +831,31 @@ more_accounts_test() ->
         ?assertEqual(401, status(aget(S4, <<"schema">>)))
     end).
 
+%% Without a loaded project the console can't tell development from production: it acts as in production
+no_project_is_strict_test() ->
+    with_app(fun(C, _) ->
+        ?assertEqual(200, status(aget(C, <<"schema">>))),
+        Current = lyn_project:current(),
+        lyn_state:delete_global(project, current),
+        try
+            R = aget(C, <<"schema">>),
+            ?assertMatch({401, #{<<"ok">> := false}}, {status(R), json(R)})
+        after lyn_state:put_global(project, current, Current) end,
+        ?assertEqual(200, status(aget(C, <<"schema">>)))
+    end).
+
 more_dev_accounts_test() ->
     with_app(fun(C, Dir) ->
         users(Dir),
         _ = lyn_db:execute(<<"INSERT INTO users (id, name, email, role) VALUES (4, NULL, NULL, 'admin')">>, []),
         Page = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>)),
         [?assertNotEqual({F, nomatch}, {F, binary:match(Page, F)}) || F <- [<<"\"id\":\"4\"">>, <<"\"name\":null">>, <<"\"email\":null">>]],
-        lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"r-1">>, <<"name">> => null, <<"role">> => <<"Admin">>}] end),
+        lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"r-1">>, <<"name">> => null, <<"role">> => <<"Admin">>},
+                                                  #{<<"id">> => undefined, <<"email">> => undefined, <<"role">> => <<"admin">>}] end),
         try
             Page2 = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>)),
-            [?assertNotEqual({F, nomatch}, {F, binary:match(Page2, F)}) || F <- [<<"\"id\":\"r-1\"">>, <<"\"role\":\"Admin\"">>]],
+            [?assertNotEqual({F, nomatch}, {F, binary:match(Page2, F)}) || F <- [<<"\"id\":\"r-1\"">>, <<"\"role\":\"Admin\"">>,
+                                                                              <<"{\"email\":null,\"id\":\"\"">>]],
             ?assertEqual(nomatch, binary:match(Page2, <<"\"id\":\"4\"">>)),
             ?assertMatch(#{<<"user">> := #{<<"id">> := <<"r-1">>}}, json(apost(C, <<"dev-login">>, #{<<"id">> => <<"r-1">>})))
         after lyn_auth:set_accounts_resolver(undefined) end

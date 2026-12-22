@@ -229,6 +229,11 @@ twice_at_once_test() ->
         connect(Dir),
         ok = filelib:ensure_dir(filename:join(Dir, "database/migrations/x")),
         ok = file:write_file(filename:join(Dir, "database/migrations/20260101000000_t.sql"), <<"CREATE TABLE t (id INTEGER);\n-- down\nDROP TABLE t;\n">>),
+        %% Windows line endings, and a migration written in Erlang
+        ok = file:write_file(filename:join(Dir, "database/migrations/20260102000000_crlf.sql"),
+                             <<"CREATE TABLE crlf (id INTEGER);\r\n-- down\r\nDROP TABLE crlf;\r\n">>),
+        ok = file:write_file(filename:join(Dir, "database/migrations/20260103000000_erl.erl"),
+                             <<"-module(edge_mig_erl).\r\n-export([up/0]).\r\nup() -> lyn_db:exec_raw(<<\"CREATE TABLE from_erl (id INTEGER)\">>).\r\n">>),
         Self = self(),
         Run = fun(Action, Body) ->
             [spawn(fun() -> Self ! {done, status(spost(C, Action, Body))} end) || _ <- [1, 2]],
@@ -237,7 +242,17 @@ twice_at_once_test() ->
         [S1, S2] = Run(<<"migrations/run">>, #{}),
         ?assertEqual([200, 200], lists:sort([S1, S2])),
         %% Applied once
-        ?assertMatch(#{<<"migrations">> := [#{<<"status">> := <<"ran">>, <<"batch">> := 1}]}, json(sget(C, <<"migrations">>))),
+        ?assertMatch(#{<<"migrations">> := [#{<<"status">> := <<"ran">>, <<"batch">> := 1}, #{<<"status">> := <<"ran">>, <<"batch">> := 1},
+                                            #{<<"migration">> := <<"20260103000000_erl.erl">>, <<"status">> := <<"ran">>, <<"batch">> := 1}]},
+                     json(sget(C, <<"migrations">>))),
+        ?assertEqual([<<"crlf">>, <<"from_erl">>, <<"t">>], lists:sort([T || T <- lyn_db:tables(), lists:member(T, [<<"crlf">>, <<"from_erl">>, <<"t">>])])),
+        %% Rolled back: the CRLF migration's down part runs; the Erlang one has none
+        ?assertEqual(200, status(spost(C, <<"migrations/rollback">>, #{}))),
+        ?assertEqual([<<"from_erl">>], [T || T <- lyn_db:tables(), lists:member(T, [<<"crlf">>, <<"from_erl">>, <<"t">>])]),
+        %% Run again, the Erlang migration fails (its table is still there): said, as a JSON error
+        Again = spost(C, <<"migrations/run">>, #{}),
+        ?assertMatch({500, _}, {status(Again), binary:match(err(Again), <<"from_erl already exists">>)}),
+        ?assertNotEqual(nomatch, binary:match(err(Again), <<"from_erl already exists">>)),
         %% Adding the same kit component twice: one wins, the other is told the file is there
         [A1, A2] = Run(<<"ui/add">>, #{<<"name">> => <<"Pagination">>}),
         ?assertEqual([200, 400], lists:sort([A1, A2]))
@@ -268,7 +283,13 @@ queue_test() ->
         #{<<"failed">> := [#{<<"id">> := F2}]} = json(sget(C, <<"queue">>)),
         ?assertMatch(#{<<"ok">> := true, <<"removed">> := 1}, json(spost(C, <<"queue/forget">>, #{<<"id">> => F2}))),
         ?assertMatch(#{<<"ok">> := false, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"id">> => F2}))),
-        ?assertMatch(#{<<"ok">> := true, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"all">> => true})))
+        ?assertMatch(#{<<"ok">> := true, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"all">> => true}))),
+        %% At most maxJobs; a payload that someone wrote into the table by hand is shown as it is
+        [lyn_queue:enqueue(<<"edge_works">>, #{<<"n">> => N}) || N <- [1, 2, 3]],
+        ?assertMatch(#{<<"processed">> := 1}, json(spost(C, <<"queue/work">>, #{<<"maxJobs">> => 1}))),
+        _ = lyn_db:execute(<<"UPDATE lyn_jobs SET payload = 'not json </script>' WHERE status = 'pending'">>, []),
+        ?assertMatch([<<"not json </script>">>, <<"not json </script>">>],
+                     [P || #{<<"payload">> := P} <- maps:get(<<"jobs">>, json(sget(C, <<"queue">>)))])
     end).
 
 keys(Keys, Map) -> [?assertEqual({K, true}, {K, maps:is_key(K, Map)}) || K <- Keys], ok.
@@ -362,6 +383,12 @@ impersonation_test() ->
             ?assertMatch(#{<<"currentUser">> := #{<<"name">> := <<"Loaded">>}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 78})))
         after lyn_auth:set_user_loader(undefined) end,
         ?assertMatch(#{<<"ok">> := true, <<"isImpersonating">> := false}, json(spost(C, <<"impersonation/stop">>, #{}))),
+        %% Signed in as someone: Studio says who started it, and stopping gives that account back
+        Me = signed_in(C, #{<<"id">> => 1, <<"name">> => <<"Zoë"/utf8>>, <<"role">> => <<"admin">>}),
+        Started = spost(Me, <<"impersonation/start">>, #{<<"id">> => <<"9007199254740993">>}),
+        Me2 = maps:get(client, Started),
+        ?assertMatch(#{<<"isImpersonating">> := true, <<"impersonatorId">> := 1}, json(sget(Me2, <<"impersonation">>))),
+        ?assertMatch(#{<<"isImpersonating">> := false, <<"currentUser">> := #{<<"id">> := 1}}, json(spost(Me2, <<"impersonation/stop">>, #{}))),
         %% An accounts resolver that fails: an error answer, not a crash
         lyn_auth:set_accounts_resolver(fun(_) -> error(resolver_down) end),
         try
@@ -370,6 +397,17 @@ impersonation_test() ->
             ?assertMatch(<<"resolver_down">>, err(Down))
         after lyn_auth:set_accounts_resolver(undefined) end
     end).
+
+signed_in(Client, User) ->
+    #{project := #{config := Cfg}} = Client,
+    lyn_state:clear_req(),
+    {Req, Meta} = lyn_auth:hydrate_request(lyn_request:new(#{method => <<"GET">>, path => <<"/">>}), Cfg),
+    lyn_auth:login(User),
+    #lyn_res{cookies = [Cookie | _]} = lyn_auth:persist_request_session(Req, lyn_response:text(<<>>), Meta, Cfg),
+    [Pair | _] = binary:split(Cookie, <<";">>),
+    [Name, Value] = binary:split(Pair, <<"=">>),
+    lyn_state:clear_req(),
+    Client#{cookies => maps:put(Name, Value, maps:get(cookies, Client))}.
 
 env_test() ->
     with_app(fun(C, Dir) ->
@@ -460,7 +498,10 @@ remote_failures_test() ->
 
 odds_and_ends_test() ->
     Files = (app_files())#{"ui/pages/open.lyne" => <<"-module(edge_open).\n-page(\"/open\").\n-auth(false).\nopen() -> <p>open</p>.\n">>,
-                           "lyn.json" => <<"{\"name\": \"Edge\", \"components\": \"../shared components\"}">>},
+                           "ui/pages/staff.lyne" => <<"-module(edge_staff).\n-page(\"/staff\").\n-permission(staff_area).\nstaff() -> <p>staff</p>.\n">>,
+                           "ui/ledger.lyne" => <<"-module(edge_ledger).\n-service(#{name => ledger}).\npost_entry(X) -> X.\n">>,
+                           "lyn.json" => <<"{\"name\": \"Edge\", \"components\": \"../shared components\","
+                                           " \"services\": {\"ledger\": \"http://127.0.0.1:9/_lyn/rpc\"}}">>},
     with_app(Files, fun(C, Dir) ->
         connect(Dir),
         lyn_queue:ensure_table(),
@@ -471,6 +512,16 @@ odds_and_ends_test() ->
         %% -auth(false) is no guard to show
         #{<<"pages">> := Pages} = json(sget(C, <<"routes">>)),
         ?assertMatch([#{<<"attributes">> := []}], [P || #{<<"path">> := <<"/open">>} = P <- Pages]),
+        %% A service named by an atom
+        ?assertMatch([#{<<"prefixes">> := [<<"edge_ledger:post_entry">>], <<"url">> := <<"http://127.0.0.1:9/_lyn/rpc">>}],
+                     [Sv || #{<<"name">> := <<"ledger">>} = Sv <- maps:get(<<"services">>, json(sget(C, <<"services">>)))]),
+        %% A permission named by an atom
+        ?assertMatch([#{<<"attributes">> := [<<"-permission(<<\"staff_area\">>)">>]}], [P || #{<<"path">> := <<"/staff">>} = P <- Pages]),
+        %% Export: details of the wrong type are left out or written as text
+        Exported = json(spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"name">> => <<"Opened">>, <<"version">> => 1.5,
+                                                       <<"author">> => true, <<"description">> => #{<<"x">> => 1}})),
+        ?assertMatch(#{<<"bundle">> := #{<<"name">> := <<"opened">>, <<"version">> := <<"1.5">>, <<"author">> := <<"true">>,
+                                         <<"description">> := <<"Shareable Lyn UI component (opened)">>}}, Exported),
         %% Components kept outside the project: their folder from the project's, or as it is when it is absolute
         ?assertEqual(<<"../shared components">>, maps:get(<<"componentsDir">>, json(sget(C, <<"ui/catalog">>)))),
         Shared = filename:join(filename:dirname(Dir), "shared components"),
@@ -489,6 +540,10 @@ odds_and_ends_test() ->
         ok = file:write_file(filename:join(Dir, "ui/pages/open.lyne"), <<"-page(\"/open\").\nopen() -> <p>.\n">>),
         Broken = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),
         ?assertMatch({500, <<_/binary>>}, {status(Broken), err(Broken)}),
+        %% Diagnostics name the file and the line
+        #{<<"problems">> := Problems} = json(sget(C, <<"diagnostics">>)),
+        ?assertMatch([#{<<"file">> := <<"ui/pages/open.lyne">>, <<"line">> := L, <<"message">> := <<_, _/binary>>} | _] when is_integer(L),
+                     [Pr || #{<<"file">> := <<"ui/pages/open.lyne">>} = Pr <- Problems]),
         %% ...or that was deleted since: not found
         ok = file:delete(filename:join(Dir, "ui/pages/open.lyne")),
         Gone = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),

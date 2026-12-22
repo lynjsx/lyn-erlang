@@ -119,7 +119,14 @@ twice_and_read_only_test() ->
                          err(fun() -> lyn_crud:generate(<<"tag">>, Cfg, #{fields => <<"name">>}) end)),
             ?assertEqual(<<"Could not write ui/pages/notes.lyne: permission denied">>,
                          err(fun() -> lyn_crud:generate(<<"note">>, Cfg, #{fields => <<"body:text">>, force => true}) end))
-        after file:change_mode(Pages, 8#755), file:change_mode(filename:join(Pages, "notes.lyne"), 8#644) end
+        after file:change_mode(Pages, 8#755), file:change_mode(filename:join(Pages, "notes.lyne"), 8#644) end,
+        %% A pages folder that can't be made
+        ok = filelib:ensure_path(filename:join(Dir, "locked")),
+        ok = file:change_mode(filename:join(Dir, "locked"), 8#555),
+        try
+            ?assertMatch(<<"Could not write locked/pages/tags.lyne: ", _/binary>>,
+                         err(fun() -> lyn_crud:generate(<<"tag">>, Cfg#lyn_config{pages = <<"locked/pages">>}, #{fields => <<"name">>}) end))
+        after file:change_mode(filename:join(Dir, "locked"), 8#755) end
     end).
 
 names_test() ->
