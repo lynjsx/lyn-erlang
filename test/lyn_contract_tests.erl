@@ -8,6 +8,8 @@
 %%
 %% Then test/pages.mjs opens every view of the pages, as they are served, with these answers.
 
+%% A text that is a picture with a script when it is taken for markup
+-define(EVIL, <<"<img src=x onerror=alert(1)>">>).
 -define(SHA, <<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>).
 
 files() ->
@@ -180,8 +182,8 @@ studio_answers() ->
         #{<<"rolledBack">> := [_], <<"migrations">> := [#{<<"batch">> := 1}, #{<<"batch">> := null}]} = studio(C, <<"migrations/rollback">>, #{}),
         studio(C, <<"migrations/run">>, #{}),
         ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT, role TEXT)">>),
-        _ = lyn_db:execute(<<"INSERT INTO users VALUES (1, 'Al', 'al@example.com', 'h', 'admin'), (9007199254740993, 'Big', NULL, NULL, NULL)">>, []),
-        _ = lyn_db:execute(<<"INSERT INTO notes (title, big, data) VALUES ('a', 9007199254740993, x'00ff'), ('b', 5, NULL)">>, []),
+        _ = lyn_db:execute(<<"INSERT INTO users VALUES (1, 'Al', 'al@example.com', 'h', 'admin'), (9007199254740993, 'Big', NULL, NULL, NULL), (3, ?, NULL, NULL, NULL)">>, [?EVIL]),
+        _ = lyn_db:execute(<<"INSERT INTO notes (title, big, data) VALUES ('a', 9007199254740993, x'00ff'), ('b', 5, NULL), (?, 6, NULL)">>, [?EVIL]),
 
         %% Requests of every kind, one of them with an error
         lyn_test:get(C, <<"/?q=1">>),
@@ -204,7 +206,7 @@ studio_answers() ->
         studio(C, <<"graph">>),
         #{<<"services">> := [_ | _]} = studio(C, <<"services">>),
         #{<<"routes">> := [_ | _]} = studio(C, <<"middlewares">>),
-        #{<<"accounts">> := [#{<<"id">> := 1}, #{<<"id">> := <<"9007199254740993">>}]} = studio(C, <<"impersonation">>),
+        #{<<"accounts">> := [#{<<"id">> := 1}, #{<<"id">> := 3}, #{<<"id">> := <<"9007199254740993">>}]} = studio(C, <<"impersonation">>),
         %% Signed in as 1, seeing the app as the other
         Me = signed_in(C, #{<<"id">> => 1, <<"name">> => <<"Al">>}),
         #{<<"impersonatorId">> := 1} = studio(signed_in(C, #{<<"id">> => 1}), <<"impersonation/start">>, #{<<"id">> => <<"9007199254740993">>}),
@@ -268,8 +270,8 @@ studio_answers() ->
         open_pages(Dir, #{<<"studio">> => page(C, <<"studio">>, #{
             <<"overview/summary">> => <<"sqlite (4 tables)">>, <<"overview/env">> => <<"CONTRACT_TOKEN">>, <<"overview/cache">> => <<"contract:a">>,
             <<"routes/pages">> => <<"/staff/:id">>, <<"routes/endpoints">> => <<"/api/items/:id">>, <<"routes/rpc">> => <<"hello">>, <<"routes/services">> => <<"billing">>,
-            <<"auth/impersonation">> => <<"al@example.com">>, <<"auth/matrix">> => <<"/staff/:id">>, <<"auth/builtin">> => <<"-permission">>,
-            <<"db/tables">> => <<"notes">>, <<"db/table:notes">> => <<"9007199254740993">>, <<"db/migrations">> => <<"create_notes">>, <<"db/queue">> => <<"c_fails">>,
+            <<"auth/impersonation">> => ?EVIL, <<"auth/matrix">> => <<"/staff/:id">>, <<"auth/builtin">> => <<"-permission">>,
+            <<"db/tables">> => <<"notes">>, <<"db/table:notes">> => ?EVIL, <<"db/migrations">> => <<"create_notes">>, <<"db/queue">> => <<"c_fails">>,
             <<"ui/catalog">> => <<"Pagination">>, <<"ui/remote">> => <<"Badge">>, <<"ui/export">> => <<"shop.lyne">>,
             <<"profiler/all">> => <<"/api/items/5">>, <<"diagnostics">> => <<"broken.lyne">>
         })})
@@ -280,13 +282,13 @@ admin_answers() ->
     with_app(files(), fun(C0, Dir) ->
         {ok, _} = lyn_db:connect(filename:join(Dir, "database/app.sqlite")),
         ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT, role TEXT)">>),
-        _ = lyn_db:execute(<<"INSERT INTO users VALUES (1, 'Al', 'al@example.com', 'h', 'admin'), (9007199254740993, NULL, NULL, NULL, NULL)">>, []),
-        lyn_permissions:define(<<"reports.view">>, #{label => <<"View reports">>, description => <<"See them">>}),
+        _ = lyn_db:execute(<<"INSERT INTO users VALUES (1, 'Al', 'al@example.com', 'h', 'admin'), (9007199254740993, NULL, NULL, NULL, NULL), (3, ?, NULL, NULL, NULL)">>, [?EVIL]),
+        lyn_permissions:define(<<"reports.view">>, #{label => <<"View reports ", ?EVIL/binary>>, description => <<"See them">>}),
         lyn_admin:register(<<"contract-item">>, fun(_) -> ok end, #{title => "Registered", fields => [{"a", #{}}]}),
         C = maps:get(client, lyn_test:post_json(C0, <<"/_lyn/admin/api/dev-login">>, #{<<"id">> => 1}, #{headers => #{<<"x-lyn-admin">> => <<"1">>}})),
         admin(C, <<"rbac/permissions">>, #{<<"key">> => <<"custom.key">>, <<"label">> => <<"Custom">>}),
         #{<<"role">> := #{<<"id">> := Role}} = admin(C, <<"rbac/roles">>, #{<<"name">> => <<"Editor">>, <<"permissions">> => [<<"custom.key">>, <<"cards.see">>], <<"description">> => <<"d">>}),
-        admin(C, <<"rbac/groups">>, #{<<"name">> => <<"Staff">>, <<"roleIds">> => [Role], <<"memberIds">> => [1, <<"9007199254740993">>]}),
+        admin(C, <<"rbac/groups">>, #{<<"name">> => <<"Staff ", ?EVIL/binary>>, <<"roleIds">> => [Role], <<"memberIds">> => [1, <<"9007199254740993">>]}),
         #{<<"role">> := #{<<"groupIds">> := [_]}} = admin(C, <<"rbac/roles">>, #{<<"id">> => Role, <<"name">> => <<"Editor">>, <<"permissions">> => [<<"cards.see">>]}),
         admin(C, <<"schema">>),
         #{<<"roles">> := [#{<<"id">> := R1, <<"groupCount">> := 1}], <<"groups">> := [#{<<"id">> := G1}]} = admin(C, <<"rbac">>),
@@ -301,7 +303,7 @@ admin_answers() ->
         #{json := #{<<"sections">> := [_ | _]} = Docs} = lyn_test:get(C, <<"/_lyn/admin/api/docs">>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
         put(said, maps:merge(get(said), #{{<<"admin">>, <<"docs">>} => Docs, {<<"admin">>, <<"invoke">>} => Ran})),
         open_pages(Dir, #{<<"admin">> => page(C, <<"admin">>, #{
-            <<"overview">> => <<"Counts">>, <<"notes">> => <<"Counts">>, <<"rbac/roles">> => <<"Editor">>, <<"rbac/groups">> => <<"Staff">>,
+            <<"overview">> => <<"Counts">>, <<"notes">> => <<"Counts">>, <<"rbac/roles">> => <<"Editor">>, <<"rbac/groups">> => <<"Staff ", ?EVIL/binary>>,
             <<"rbac/permissions">> => <<"reports.view">>, <<"rbac/inspect">> => <<"al@example.com">>
         })}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/groups">>, {delete, #{<<"id">> => G1}}),

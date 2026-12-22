@@ -34,6 +34,8 @@ async function open(page, main, [tab, sub], says) {
   // (`undefined` is a value in Erlang: the docs may say it)
   const odd = text.match(tab === 'docs' ? /.{0,80}(\{\{|\[object Object\]).{0,40}/ : /.{0,80}(\{\{|undefined|\[object Object\]|NaN).{0,40}/);
   assert.ok(!odd, `${name}: ${odd?.[0]}`);
+  // Text from the database and the code is text here, never markup
+  assert.ok(!page.find('[onerror]'), `${name} took a text for markup`);
   if (says) assert.ok(text.includes(says), `${name} shows "${says}": ${text.slice(0, 600)}`);
 }
 

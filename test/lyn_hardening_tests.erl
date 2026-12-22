@@ -674,6 +674,9 @@ s19_studio_is_for_this_computer_test() ->
         ?assertEqual(200, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1">>}})),
         ?assertEqual(403, Get(#{headers => #{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.5">>}})),
         ?assertEqual(403, Get(#{remote_ip => <<"203.0.113.5">>})),
+        %% No setting opens it to others
+        os:putenv("LYN_STUDIO_ALLOW_REMOTE", "1"),
+        try ?assertEqual(403, Get(#{remote_ip => <<"203.0.113.5">>})) after os:unsetenv("LYN_STUDIO_ALLOW_REMOTE") end,
         Sql = fun(H) -> status_of(lyn_test:post_json(C, <<"/_lyn/studio/api/db/query">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H})) end,
         ?assertEqual(403, Sql(#{})),
         ?assertEqual(403, Sql(#{<<"x-lyn-studio">> => <<"1">>, <<"sec-fetch-site">> => <<"same-site">>})),
