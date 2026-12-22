@@ -34,7 +34,7 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     PagesDir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
     Path = filename:join(PagesDir, binary_to_list(Table) ++ ".lyne"),
     _ = filelib:is_file(Path) andalso not Force
-        andalso error({crud, <<"CRUD page already exists: ", (rel(Cfg, Path))/binary, " (tick Overwrite to replace it)">>}),
+        andalso error({crud, <<(rel(Cfg, Path))/binary, " is there already (tick Overwrite in Studio, or pass --force, to replace it)">>}),
     ok = filelib:ensure_dir(Path),
     ok = file:write_file(Path, source(Table, Fields, Virtual, Auth)),
     Migration = case Exists of

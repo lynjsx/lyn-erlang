@@ -13,8 +13,7 @@
 -include("lyn.hrl").
 
 -export([
-    main/1,
-    generate_crud_for_table/2
+    main/1
 ]).
 
 main([]) ->
@@ -94,22 +93,40 @@ caller_cwd() ->
         D -> D
     end.
 
+%% The standard layout of every Lyn port (docs/project-structure.md)
 cmd_new(Dir0, Opts) ->
     Dir = filename:absname(Dir0, caller_cwd()),
-    ok = filelib:ensure_dir(filename:join([Dir, "ui", "pages", "x"])),
-    ok = filelib:ensure_dir(filename:join([Dir, "public", "x"])),
-    ok = filelib:ensure_dir(filename:join([Dir, "database", "migrations", "x"])),
-    AppName = unicode:characters_to_binary(filename:basename(Dir)),
-    ok = write_new(filename:join(Dir, "lyn.json"), lyn_json:encode_pretty(#{
-        <<"name">> => AppName,
-        <<"sources">> => [<<"ui">>],
-        <<"pages">> => <<"ui/pages">>,
-        <<"public">> => <<"public">>,
-        <<"cache">> => <<".lyn-cache">>,
-        <<"navigation">> => <<"spa">>,
-        <<"database">> => <<"database/app.sqlite">>
-    })),
-    _ = file:write_file(filename:join(Dir, ".gitignore"), <<"/.lyn-cache/\n/dist/\n/storage/\n/database/*.sqlite*\n.env\n">>, [exclusive]),
+    [ok = filelib:ensure_dir(filename:join([Dir | F] ++ ["x"])) || F <- [["ui", "pages"], ["ui", "components"], ["public"],
+                                                                     ["database", "migrations"], ["app"]]],
+    AppName = app_name(filename:basename(Dir)),
+    ok = write_new(filename:join(Dir, "lyn.json"), project_json(AppName)),
+    _ = file:write_file(filename:join(Dir, ".env"), iolist_to_binary([
+        <<"APP_ENV=dev\n">>,
+        <<"APP_KEY=">>, binary:encode_hex(crypto:strong_rand_bytes(32), lowercase), <<"\n">>,
+        <<"APP_NAME=\"">>, AppName, <<"\"\n">>,
+        <<"# The SQLite database lyn.json names; LYN_DB_PATH points at another file\n">>,
+        <<"# LYN_DB_PATH=database/app.sqlite\n">>
+    ]), [exclusive]),
+    _ = file:write_file(filename:join(Dir, ".gitignore"),
+                        <<".env\n/.lyn-cache/\n/dist/\n/storage/\n/database/*.sqlite\n/database/*.sqlite-*\n">>, [exclusive]),
+    _ = file:write_file(filename:join([Dir, "database", "migrations", ".gitkeep"]), <<>>, [exclusive]),
+    ok = write_new(filename:join([Dir, "app", "bootstrap.erl"]),
+        <<"-module(bootstrap).\n\n"
+          "%% Runs once when the app starts, before the first request: connect databases, configure auth, the Admin\n"
+          "%% Console (lyn_admin:configure/1), permissions (lyn_permissions:define/2), queues and schedules here.\n"
+          "%% Without a connection here, the first query opens lyn.json's \"database\" (database/app.sqlite).\n"
+          "-export([init/1]).\n\n"
+          "init(_Cfg) ->\n"
+          "    ok.\n">>),
+    ok = write_new(filename:join([Dir, "ui", "components", "counter.lyne"]),
+        <<"-component.\n\n"
+          "counter(Props) ->\n"
+          "    Count = state(maps:get(<<\"start\">>, Props, 0)),\n"
+          "    <div class=\"counter\">\n"
+          "        <button disabled={Count =:= 0} onClick={fun() -> Count := Count - 1 end}>-</button>\n"
+          "        <span>{Count}</span>\n"
+          "        <button onClick={fun() -> Count := Count + 1 end}>+</button>\n"
+          "    </div>.\n">>),
     ok = write_new(filename:join([Dir, "ui", "pages", "layout.lyne"]),
         <<"-layout.\n\n"
           "layout(#{<<\"children\">> := Children, <<\"title\">> := Title}) ->\n"
@@ -125,16 +142,10 @@ cmd_new(Dir0, Opts) ->
     ok = write_new(filename:join([Dir, "ui", "pages", "index.lyne"]),
         <<"-page(\"/\").\n\n"
           "index() ->\n"
-          "    Qty = state(2),\n"
           "    <main class=\"app\">\n"
           "        <h1>Welcome to Lyn Erlang</h1>\n"
           "        <p>Server-first reactive JSX with zero Node.js build step.</p>\n"
-          "        <div class=\"counter\">\n"
-          "            <button disabled={Qty =:= 0} onClick={fun() -> Qty := Qty - 1 end}>-</button>\n"
-          "            <span>{Qty}</span>\n"
-          "            <button onClick={fun() -> Qty := Qty + 1 end}>+</button>\n"
-          "        </div>\n"
-          "        <p>Total: ${Qty * 25}</p>\n"
+          "        <Counter start={2} />\n"
           "    </main>.\n">>),
     ok = write_new(filename:join([Dir, "public", "style.css"]),
         <<"body{font-family:system-ui,sans-serif;background:#080812;color:#f1f5f9;margin:0;padding:40px}\n"
@@ -144,6 +155,32 @@ cmd_new(Dir0, Opts) ->
           "button:disabled{opacity:.4;cursor:not-allowed}\n">>),
     _ = Opts,
     io:format("Created Lyn Erlang app in ~s~nNext steps:~n  cd ~s~n  lyne dev~n", [Dir, Dir0]).
+
+%% "my-shop" is "My Shop"
+app_name(Base) ->
+    Words = [W || W <- string:lexemes(unicode:characters_to_binary(Base), "-_ ."), W =/= <<>>],
+    case Words of
+        [] -> <<"Lyn App">>;
+        _ -> iolist_to_binary(lists:join(<<" ">>, [string:titlecase(W) || W <- Words]))
+    end.
+
+%% Every standard key, in the standard order
+project_json(Name) ->
+    iolist_to_binary([
+        <<"{\n">>,
+        <<"    \"name\": ">>, lyn_json:encode(Name), <<",\n">>,
+        <<"    \"sources\": [\"ui\"],\n">>,
+        <<"    \"pages\": \"ui/pages\",\n">>,
+        <<"    \"components\": \"ui/components\",\n">>,
+        <<"    \"public\": \"public\",\n">>,
+        <<"    \"cache\": \".lyn-cache\",\n">>,
+        <<"    \"navigation\": \"spa\",\n">>,
+        <<"    \"bootstrap\": \"app/bootstrap.erl\",\n">>,
+        <<"    \"database\": \"database/app.sqlite\",\n">>,
+        <<"    \"migrations\": \"database/migrations\",\n">>,
+        <<"    \"port\": 8080\n">>,
+        <<"}\n">>
+    ]).
 
 cmd_serve(Opts, IsDev) ->
     %% Before the settings are read: production has other defaults, and refuses some things that development allows
@@ -285,7 +322,7 @@ cmd_make_component(Name, Opts) ->
 cmd_make_model(Name, Opts) ->
     Dir = maps:get(dir, Opts, caller_cwd()),
     Slug = scaffold_name(Name),
-    Path = filename:join([Dir, "lib", Slug ++ "_model.erl"]),
+    Path = filename:join([Dir, "app", Slug ++ "_model.erl"]),
     ok = filelib:ensure_dir(Path),
     Table = list_to_binary(Slug ++ "s"),
     Cols = table_columns(Table, Dir),
@@ -344,50 +381,22 @@ stop(Format, Args) ->
     io:format(standard_error, "lyne: " ++ Format ++ "~n", Args),
     halt(1).
 
-cmd_make_crud(Table, Opts) ->
+%% lyne make:crud <model> [--fields=title:string,done:bool] [--virtual] [--auth] [--force]: the same generator as
+%% Studio's CRUD tab (lyn_crud)
+cmd_make_crud(Model, Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
     _ = lyn_db:connect(lyn_config:resolve_path(Cfg, Cfg#lyn_config.db_path)),
-    try io:format("Generated CRUD page ~ts~n", [generate_crud_for_table(list_to_binary(Table), Cfg)])
+    try lyn_crud:generate(list_to_binary(Model), Cfg, maps:with([fields, virtual, auth, force], Opts)) of
+        #{path := Path, route := Route, mode := Mode} = R ->
+            io:format("Generated ~ts (~ts) at ~ts~n", [Path, Mode, Route]),
+            case maps:get(migration, R, null) of
+                null -> ok;
+                M -> io:format("Wrote the migration ~ts: run lyne migrate~n", [M])
+            end
     catch error:{crud, Why} ->
         io:format(standard_error, "lyne: ~ts~n", [Why]),
         halt(1)
     end.
-
-%% A page that lists, adds and deletes rows of a table, for users with the permission `<table>.manage`
-generate_crud_for_table(Table0, #lyn_config{} = Cfg) ->
-    Table = to_bin(Table0),
-    _ = lists:member(Table, lyn_db:tables()) andalso re:run(Table, <<"^[a-z][a-z0-9_]*\\z">>) =/= nomatch
-        orelse error({crud, <<"There is no table of that name (lower case letters, digits and _)">>}),
-    FirstCol = case [N || #{<<"name">> := N} <- lyn_db:columns(Table), N =/= <<"id">>] of
-        [H | _] -> H;
-        [] -> error({crud, <<"The table has no column besides id">>})
-    end,
-    Path = filename:join([binary_to_list(Cfg#lyn_config.root), "ui", "pages", binary_to_list(Table) ++ ".lyne"]),
-    _ = filelib:is_file(Path) andalso error({crud, <<"ui/pages/", Table/binary, ".lyne is there already">>}),
-    ok = filelib:ensure_dir(Path),
-    Guard = <<"-permission(<<\"", Table/binary, ".manage\">>).\n">>,
-    Code = iolist_to_binary([
-        <<"-module(">>, Table, <<"_crud).\n\n">>,
-        <<"%% Every function checks the permission itself: a browser can call them without the page.\n">>,
-        <<"%% Give it to a role: lyn_permissions:define_role(<<\"editor\">>, [<<\"">>, Table, <<".manage\">>]).\n\n">>,
-        <<"list_rows() ->\n    lyn_query:get(lyn_query:order_by(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, <<\"DESC\">>)).\n\n">>,
-        <<"-rpc.\n">>, Guard, <<"create_row(Val) ->\n    lyn_query:insert(lyn_query:from(<<\"">>, Table, <<"\">>), #{<<\"">>, FirstCol, <<"\">> => Val}),\n    list_rows().\n\n">>,
-        <<"-rpc.\n">>, Guard, <<"delete_row(Id) ->\n    lyn_query:delete(lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id)),\n    list_rows().\n\n">>,
-        <<"-page(\"/">>, Table, <<"\").\n">>, Guard,
-        Table, <<"_page() ->\n">>,
-        <<"    Rows = state(list_rows()),\n">>,
-        <<"    Draft = state(<<\"\">>),\n">>,
-        <<"    <main>\n">>,
-        <<"        <h1>">>, Table, <<"</h1>\n">>,
-        <<"        <form onSubmit={fun(E) -> E.preventDefault(), Rows := create_row(Draft), Draft := <<\"\">> end}>\n">>,
-        <<"            <input value={Draft} onInput={fun(E) -> Draft := E.target.value end} placeholder=\"New ", FirstCol/binary, "...\" />\n">>,
-        <<"            <button type=\"submit\">Add</button>\n">>,
-        <<"        </form>\n">>,
-        <<"        <ul>{[ <li key={maps:get(<<\"id\">>, R)}>{maps:get(<<\"">>, FirstCol, <<"\">>, R, <<\"\">>)} <button onClick={fun() -> Rows := delete_row(maps:get(<<\"id\">>, R)) end}>Delete</button></li> || R <- Rows ]}</ul>\n">>,
-        <<"    </main>.\n">>
-    ]),
-    ok = file:write_file(Path, Code),
-    list_to_binary(Path).
 
 cmd_queue_work(Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
@@ -406,6 +415,11 @@ parse_opts(["--out", O | Rest], Acc) -> parse_opts(Rest, Acc#{out => O});
 parse_opts(["--out=" ++ O | Rest], Acc) -> parse_opts(Rest, Acc#{out => O});
 parse_opts(["--queue", Q | Rest], Acc) -> parse_opts(Rest, Acc#{queue => list_to_binary(Q)});
 parse_opts(["--steps", S | Rest], Acc) -> parse_opts(Rest, Acc#{steps => list_to_integer(S)});
+parse_opts(["--fields", F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => list_to_binary(F)});
+parse_opts(["--fields=" ++ F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => list_to_binary(F)});
+parse_opts(["--virtual" | Rest], Acc) -> parse_opts(Rest, Acc#{virtual => true});
+parse_opts(["--auth" | Rest], Acc) -> parse_opts(Rest, Acc#{auth => true});
+parse_opts(["--force" | Rest], Acc) -> parse_opts(Rest, Acc#{force => true});
 parse_opts([Dir | Rest], Acc) ->
     case Dir of
         "-" ++ _ ->
@@ -432,7 +446,7 @@ print_help() ->
         "  make:component <name>     Scaffold a .lyne component~n"
         "  make:model <name>         Scaffold a model module~n"
         "  make:migration <name>     Scaffold a SQL migration~n"
-        "  make:crud <table>         Generate a live CRUD page from a DB table~n"
+        "  make:crud <model>         Generate a CRUD page (--fields=a:string,b:int --virtual --auth --force)~n"
         "  queue:work                Run the durable background job worker~n"
         "  schedule:run              Run due cron tasks once~n"
         "  schedule:work             Run the cron scheduler daemon~n"
