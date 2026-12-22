@@ -56,6 +56,10 @@ listen(#{config := #lyn_config{host = HostBin, port = Port}} = Project) ->
     case gen_tcp:listen(Port, Opts) of
         {ok, LSock} ->
             {ok, ActualPort} = inet:port(LSock),
+            case Project of
+                #{config := #lyn_config{studio = true} = Cfg} -> lyn_activity:start(Cfg);
+                #{config := Cfg} -> lyn_activity:keep_in(Cfg)
+            end,
             Pid = spawn_link(fun() -> accept_loop(LSock, Project, ActualPort, #{}) end),
             {ok, Pid, ActualPort};
         {error, Reason} ->

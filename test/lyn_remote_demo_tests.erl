@@ -54,11 +54,11 @@ page_test_() ->
 environment_test() ->
     os:putenv("LYN_DEMO_T_SECRET", "s3cret"),
     try
-        Env = maps:from_list(lyn_remote_demo:environment("/some/where")),
+        Env = maps:from_list(lyn_remote_demo:environment("/some/where", "a mark")),
         ?assertEqual(false, maps:get("LYN_DEMO_T_SECRET", Env)),
         ?assertMatch(#{"HOME" := "/some/where", "TMPDIR" := "/some/where", "PATH" := "/usr/bin:/bin"}, Env),
         Kept = [N || {N, V} <- maps:to_list(Env), V =/= false],
-        ?assertEqual(["ERL_CRASH_DUMP_BYTES", "HOME", "LYN_PACKAGE_ROOT", "PATH", "TMPDIR"], lists:sort(Kept)),
+        ?assertEqual(["BINDIR", "EMU", "ERL_CRASH_DUMP_BYTES", "HOME", "LYN_DEMO_MARK", "LYN_PACKAGE_ROOT", "PATH", "PROGNAME", "ROOTDIR", "TMPDIR"], lists:sort(Kept)),
         %% Everything else that this program has is taken away, but for the language and the time zone
         ?assertEqual([], [N || {N, _} <- os:env(), not is_map_key(N, Env), not lists:member(N, ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "LD_LIBRARY_PATH", "SYSTEMROOT"])])
     after os:unsetenv("LYN_DEMO_T_SECRET") end.
@@ -74,7 +74,7 @@ limits_test_() ->
             ?assertEqual(<<"The demo was stopped: it made more than 100000 bytes">>,
                          Run(<<"<p>{binary:copy(<<\"a\">>, 200000)}</p>">>, #{output => 100000})),
             ?assertEqual(<<"The demo was stopped: it made more than 50000 bytes">>,
-                         Run(<<"[io:format(\"~s\", [binary:copy(<<\"a\">>, 1000)]) || _ <- lists:seq(1, 200)], <p>x</p>">>, #{output => 50000})),
+                         Run(<<"[io:put_chars(user, binary:copy(<<\"a\">>, 1000)) || _ <- lists:seq(1, 200)], <p>x</p>">>, #{output => 50000})),
             %% All the memory there is
             ?assertMatch(<<"The demo ", _/binary>>, Run(<<"X = (fun F(L) -> F([L, L | L]) end)([1]), <p>{X}</p>">>, #{})),
             %% Nothing goes on running

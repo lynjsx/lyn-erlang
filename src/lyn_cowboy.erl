@@ -15,7 +15,8 @@
 ]).
 
 %% Cowboy handler callback (`cowboy_handler`)
-init(CowboyReq0, State) ->
+init(CowboyReq0, #{project := #{config := Cfg}} = State) ->
+    lyn_activity:keep_in(Cfg),
     case read_cowboy_body(CowboyReq0, <<>>) of
         {ok, Body, CowboyReq1} -> answer(Body, CowboyReq1, State);
         {too_large, CowboyReq1} -> {ok, cowboy_req:reply(413, #{}, <<"Payload Too Large">>, CowboyReq1), State}
@@ -59,7 +60,8 @@ read_cowboy_body(Req0, Acc) ->
     end.
 
 %% Elli handler helper
-handle_elli(ElliReq, Project) ->
+handle_elli(ElliReq, #{config := Cfg} = Project) ->
+    lyn_activity:keep_in(Cfg),
     Method = elli_request:method(ElliReq),
     RawPath = elli_request:raw_path(ElliReq),
     Headers = elli_request:headers(ElliReq),

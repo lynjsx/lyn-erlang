@@ -3,29 +3,37 @@
 %% Compiles and renders a component from a GitHub repository together with its demo, for Studio's Online Explorer.
 %%
 %% That is somebody else's code, so it never runs in the dev server, which holds the app's secrets, its database and
-%% its code. It runs in an Erlang of its own (`erl`, started for this one page) that gets:
+%% its code. It runs in an Erlang of its own (lyn_erl, started for this one page) that gets:
 %%
-%%   - a folder of its own, removed afterwards, as its HOME, TMPDIR and current folder;
+%%   - no functions but those that compute and those that build a page (`check/1`). What may be called is a list; the rest
+%%     is refused before any of it runs: files, programs (os:cmd/1, ports), connections and Erlang's distribution, native
+%%     code (erlang:load_nif/2, -on_load), processes, messages, and every call whose module or function is a name that
+%%     the code makes up while it runs (apply/3, M:F()). This holds on every system;
+%%   - on macOS, the system's sandbox on top of it (profile/3): no network, no program but Erlang itself, no file but
+%%     Erlang's, Lyn's and the demo's own source, and nothing written;
+%%   - a folder of its own, removed afterwards, as its HOME, TMPDIR and current folder. It can only read there, and a file
+%%     it wrote anywhere would have no room for a byte (`ulimit -f 0`): no library to load, nothing left behind. The page
+%%     comes back through a pipe, after a mark that only this Erlang and the other one's own code know, never from a file;
 %%   - only the environment variables in ?ENVIRONMENT: nothing from .env, no keys, no tokens;
-%%   - no functions but those that compute and those that build a page (`check/1`): a demo that would call os:cmd/1,
-%%     read a file, open a connection, start a process or call a module by a name it made up is refused before it runs;
 %%   - a limit on its time, output and memory; the whole process group is killed when it goes over;
 %%   - one run at a time per demo.
 %%
-%% This is not a container: the program runs as the same user, and the list of functions is one layer, not a wall. So
-%% Studio asks before it runs code from a repository other than the default one, and the browser gets the page in a
-%% sandboxed frame (headers/0, and `<iframe sandbox="allow-scripts">`) with no access to Studio or the app.
+%% This is not a container: the program runs as the same user, and on Linux nothing but the list of functions keeps it
+%% from the network and that user's files. So Studio asks before it runs code from a repository other than the default
+%% one, and the browser gets the page in a sandboxed frame (headers/0, and `<iframe sandbox="allow-scripts">`) with no
+%% access to Studio or the app.
 
 -include("lyn.hrl").
--include_lib("kernel/include/file.hrl").
 
 -export([render/3, render/4, headers/0]).
 %% What the other Erlang does
--export([child/0, document/2, check/1, environment/1]).
+-export([child/0, document/2, check/1, environment/2, profile/3, command/3]).
 
 %% Milliseconds, and bytes of output
 -define(LIMITS, #{time => 10000, output => 5000000}).
 -define(ENVIRONMENT, ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "LD_LIBRARY_PATH", "SYSTEMROOT"]).
+-define(MARK, "LYN_DEMO_MARK").
+-define(SANDBOX, "/usr/bin/sandbox-exec").
 -define(MODULE_NAME, <<"lyn_studio_demo">>).
 
 %% For whatever a demo answers: an origin of its own, also when the URL is opened by itself
@@ -54,8 +62,10 @@ render(Component, Demo, Title, Limits0) ->
         try
             ok = file:write_file(filename:join(Dir, "demo.lyne"), source(Component, Demo)),
             ok = file:write_file(filename:join(Dir, "title.txt"), Title),
+            ok = file:change_mode(Dir, 8#500),
             run(Dir, Limits)
         after
+            _ = file:change_mode(Dir, 8#700),
             _ = file:del_dir_r(Dir)
         end
     after
@@ -79,22 +89,27 @@ own_folder() ->
     Dir.
 
 run(Dir, #{time := Time} = Limits) ->
-    %% (the shell sets what Erlang can't: processor time, the size of a file it writes, no core dump)
-    Script = "ulimit -t " ++ integer_to_list(Time div 1000 + 5) ++ "; ulimit -f 40000; ulimit -c 0; exec \"$0\" \"$@\"",
-    Port = open_port({spawn_executable, "/bin/sh"}, [
-        {args, ["-c", Script, erl() | arguments()]}, {cd, Dir}, {env, environment(Dir)},
+    Mark = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(16), lowercase)),
+    {Program, Args} = command(os:type(), Dir, Time),
+    Port = open_port({spawn_executable, Program}, [
+        {args, Args}, {cd, Dir}, {env, environment(Dir, Mark)},
         binary, exit_status, stderr_to_stdout, in, use_stdio, hide
     ]),
     Pid = case erlang:port_info(Port, os_pid) of {os_pid, P} -> P; undefined -> none end,
-    try wait(Port, erlang:monotonic_time(millisecond) + Time, Limits, <<>>) of
-        0 -> page(Dir, Limits);
+    try wait(Port, erlang:monotonic_time(millisecond) + Time, Limits, []) of
         {Status, Said} ->
-            Why = case file:read_file(filename:join(Dir, "error.txt")) of
-                {ok, <<_, _/binary>> = Text} -> Text;
-                _ when Said =/= <<>> -> Said;
-                _ -> io_lib:format("its program ended with code ~p", [Status])
-            end,
-            fail([<<"The demo doesn't work: ">>, without_folder(string:trim(lyn_json:sanitize_utf8(iolist_to_binary(Why))), Dir)])
+            case answer(Said, list_to_binary(Mark), maps:get(output, Limits)) of
+                {page, Html} -> Html;
+                {error, Why} -> fail([<<"The demo doesn't work: ">>, tidy(Why, Dir)]);
+                too_long -> fail([<<"The demo was stopped: it ">>, printed(maps:get(output, Limits))]);
+                none ->
+                    %% (Erlang itself ended: out of memory, killed by a limit)
+                    Why = case string:trim(binary:part(Said, 0, min(4000, byte_size(Said)))) of
+                        <<>> -> io_lib:format("its program ended with code ~p", [Status]);
+                        Text -> Text
+                    end,
+                    fail([<<"The demo doesn't work: ">>, tidy(iolist_to_binary(Why), Dir)])
+            end
     catch
         throw:{over, What} -> fail([<<"The demo was stopped: it ">>, What])
     after
@@ -105,21 +120,77 @@ run(Dir, #{time := Time} = Limits) ->
         flush(Port)
     end.
 
-page(Dir, #{output := Max}) ->
-    File = filename:join(Dir, "page.html"),
-    case file:read_link_info(File) of
-        {ok, #file_info{type = regular, size = Size}} when Size =< Max -> {ok, Html} = file:read_file(File), Html;
-        {ok, #file_info{type = regular}} -> fail([<<"The demo was stopped: it ">>, printed(Max)]);
-        _ -> fail(<<"The demo doesn't work: its program ended without a page">>)
+%% The program to start and its arguments. (The shell sets what Erlang can't: processor time, no file that has anything
+%% in it, no core dump.)
+-spec command({atom(), atom()}, file:filename(), pos_integer()) -> {string(), [string()]}.
+command(System, Dir, Time) ->
+    Script = "ulimit -t " ++ integer_to_list(Time div 1000 + 5) ++ "; ulimit -f 0; ulimit -c 0; exec \"$0\" \"$@\"",
+    Erlang = [lyn_erl:program() | arguments()],
+    Command = case System of
+        %% (always there on macOS: without it, no demo runs)
+        {unix, darwin} -> [?SANDBOX, "-p", profile(lyn_erl:programs(), [Dir, ebin() | [filename:join(package_root(), F) || F <- ["runtime", "priv"]]], lyn_erl:root()) | Erlang];
+        _ -> Erlang
+    end,
+    {"/bin/sh", ["-c", Script | Command]}.
+
+%% What macOS lets the other Erlang do: a list, everything else is refused. No network at all, so neither Studio's own
+%% API nor another Erlang node; no Mach services; nothing is written.
+-spec profile([file:filename()], [file:filename()], file:filename()) -> string().
+profile(Programs, Folders0, Root) ->
+    %% (Homebrew's, MacPorts' and the system's libraries: the crypto module needs OpenSSL)
+    Libraries = ["/opt/homebrew/opt", "/opt/homebrew/lib", "/opt/homebrew/Cellar", "/usr/local/opt", "/usr/local/lib", "/usr/local/Cellar",
+                 "/opt/local/lib", "/usr/lib", "/System", "/private/var/db/dyld", "/usr/share/zoneinfo", "/private/var/db/timezone"],
+    Folders = lists:usort(lists:append([[F, real(F)] || F <- [Root | Folders0]])),
+    Files = ["/", "/dev/null", "/dev/urandom", "/dev/random", "/private/etc/localtime"],
+    Above = lists:usort(lists:append([above(F) || F <- Folders ++ Libraries ++ Programs]) ++ ["/etc", "/tmp", "/var"]),
+    List = fun(Kind, Paths) -> [[" (", Kind, $\s, quoted(P), $)] || P <- Paths] end,
+    unicode:characters_to_list([
+        "(version 1)\n(deny default)\n",
+        "(allow process-exec*", List("literal", lists:usort(lists:append([[P, real(P)] || P <- Programs]))), ")\n",
+        "(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n",
+        "(allow file-read-metadata", List("literal", Above), ")\n",
+        "(allow file-read*", List("literal", Files), List("subpath", Folders ++ Libraries), ")\n",
+        "(allow file-write-data (literal \"/dev/null\"))\n"
+    ]).
+
+quoted(Path) -> [$", [case C of $" -> "\\\""; $\\ -> "\\\\"; _ -> C end || C <- Path], $"].
+
+above(Path) ->
+    case filename:dirname(Path) of
+        Path -> [];
+        Up -> [Up | above(Up)]
+    end.
+
+%% The path without links: the sandbox goes by it
+real(Path) -> real(filename:split(filename:absname(Path)), "", 40).
+
+real([], Done, _) -> Done;
+real([".." | Rest], Done, Links) -> real(Rest, filename:dirname(Done), Links);
+real([Part | Rest], Done, Links) ->
+    Here = filename:join(Done, Part),
+    case file:read_link_all(Here) of
+        {ok, To} when Links > 0 -> real(filename:split(filename:absname(unicode:characters_to_list(To), Done)) ++ Rest, "", Links - 1);
+        _ -> real(Rest, Here, Links)
+    end.
+
+%% What came out of the pipe, after the mark: is it a page or a message, how long, and the text. What the demo printed
+%% before it is left out.
+answer(Said, Mark, Max) ->
+    case binary:split(Said, Mark) of
+        [_, <<Kind, Size:64, _/binary>>] when Size > Max, (Kind =:= $p orelse Kind =:= $e) -> too_long;
+        [_, <<$p, Size:64, Html:Size/binary>>] -> {page, Html};
+        [_, <<$e, Size:64, Why:Size/binary>>] -> {error, Why};
+        _ -> none
     end.
 
 wait(Port, Until, #{time := Time, output := Max} = Limits, Said) ->
     receive
         {Port, {data, Data}} ->
-            byte_size(Said) + byte_size(Data) > Max andalso throw({over, printed(Max)}),
-            wait(Port, Until, Limits, <<Said/binary, Data/binary>>);
-        {Port, {exit_status, 0}} -> 0;
-        {Port, {exit_status, Status}} -> {Status, binary:part(Said, 0, min(4000, byte_size(Said)))}
+            All = [Said | Data],
+            %% (the mark and what is after it aren't the demo's)
+            iolist_size(All) > Max + 1000 andalso throw({over, printed(Max)}),
+            wait(Port, Until, Limits, All);
+        {Port, {exit_status, Status}} -> {Status, iolist_to_binary(Said)}
     after max(0, Until - erlang:monotonic_time(millisecond)) ->
         throw({over, io_lib:format("took longer than ~p seconds", [round(Time / 100) / 10])})
     end.
@@ -129,19 +200,11 @@ printed(Max) -> io_lib:format("made more than ~p bytes", [Max]).
 flush(Port) ->
     receive {Port, _} -> flush(Port) after 0 -> ok end.
 
+tidy(Text, Dir) -> string:trim(without_folder(lyn_json:sanitize_utf8(Text), Dir)).
+
 %% A message that names the temporary folder says nothing to who reads it
 without_folder(Text, Dir) ->
     binary:replace(Text, [unicode:characters_to_binary(Dir ++ "/"), <<"/private">>], <<>>, [global]).
-
-erl() ->
-    Root = code:root_dir(),
-    Found = [F || F <- [filename:join([Root, "bin", "erl"]), filename:join([Root, "erts-" ++ erlang:system_info(version), "bin", "erl"])],
-                  filelib:is_regular(F)],
-    case {Found, os:find_executable("erl")} of
-        {[F | _], _} -> F;
-        {[], F} when is_list(F) -> F;
-        _ -> fail(<<"The demo needs the erl program, and this Erlang has none">>)
-    end.
 
 %% No .erlang file, no distribution, one scheduler; at most 512 MB for all its memory and 128 MB for one process.
 %% (+JMsingle: on Linux, Erlang's compiler to machine code keeps its code in a file in memory, larger than `ulimit -f`
@@ -149,10 +212,14 @@ erl() ->
 arguments() ->
     [F || erlang:system_info(emu_flavor) =:= jit, F <- ["+JMsingle", "true"]] ++
     ["+S", "1:1", "+SDio", "1", "+hmax", "16777216", "+MMscs", "512", "-boot", "no_dot_erlang", "-noshell", "-noinput",
-     "-pa", filename:join(code:lib_dir(lyn), "ebin"), "-s", atom_to_list(?MODULE), "child"].
+     "-pa", ebin(), "-s", atom_to_list(?MODULE), "child"].
 
-environment(Dir) ->
-    Own = #{"HOME" => Dir, "TMPDIR" => Dir, "PATH" => "/usr/bin:/bin", "ERL_CRASH_DUMP_BYTES" => "0", "LYN_PACKAGE_ROOT" => package_root()},
+ebin() -> filename:absname(filename:join(code:lib_dir(lyn), "ebin")).
+
+environment(Dir, Mark) ->
+    Own = maps:merge(maps:from_list(lyn_erl:environment()),
+                     #{"HOME" => Dir, "TMPDIR" => Dir, "PATH" => "/usr/bin:/bin", "ERL_CRASH_DUMP_BYTES" => "0",
+                       "LYN_PACKAGE_ROOT" => package_root(), ?MARK => Mark}),
     Given = [Name || {Name, _} <- os:env(), not lists:member(string:uppercase(Name), ?ENVIRONMENT), not is_map_key(Name, Own)],
     [{Name, false} || Name <- Given] ++ maps:to_list(Own).
 
@@ -164,18 +231,31 @@ package_root() ->
 %% In the other Erlang
 
 child() ->
-    Result = try
-        {ok, Source} = file:read_file("demo.lyne"),
-        {ok, Title} = file:read_file("title.txt"),
-        {"page.html", document(Source, Title)}
-    catch
-        throw:{lyn_compile_error, Err} -> {"error.txt", lyn_compile_error:format(Err)};
-        error:{ui_kit, Message} -> {"error.txt", Message};
-        Class:Reason -> {"error.txt", unicode:characters_to_binary(io_lib:format("~p: ~0tP", [Class, Reason, 30]))}
+    Mark = os:getenv(?MARK),
+    os:unsetenv(?MARK),
+    {ok, Source} = file:read_file("demo.lyne"),
+    {ok, Title} = file:read_file("title.txt"),
+    %% What the demo prints goes nowhere
+    Nowhere = lyn_erl:printer(none),
+    {_, Ref} = spawn_monitor(fun() ->
+        group_leader(Nowhere, self()),
+        exit({made, try
+            {$p, iolist_to_binary(document(Source, Title))}
+        catch
+            throw:{lyn_compile_error, Err} -> {$e, lyn_compile_error:format(Err)};
+            error:{ui_kit, Message} -> {$e, Message};
+            Class:Reason -> {$e, unicode:characters_to_binary(io_lib:format("~p: ~0tP", [Class, Reason, 30]))}
+        end})
+    end),
+    {Kind, Text} = receive
+        {'DOWN', Ref, process, _, {made, Made}} -> Made;
+        {'DOWN', Ref, process, _, killed} -> {$e, <<"it needs too much memory">>};
+        {'DOWN', Ref, process, _, Why} -> {$e, unicode:characters_to_binary(io_lib:format("~0tP", [Why, 30]))}
     end,
-    {File, Text} = Result,
-    ok = file:write_file(File, Text),
-    halt(case File of "page.html" -> 0; _ -> 1 end, [{flush, false}]).
+    Out = open_port({fd, 1, 1}, [out, binary]),
+    port_command(Out, [Mark, Kind, <<(byte_size(Text)):64>>, Text]),
+    %% (waits until all of it is out)
+    halt(0, [{flush, true}]).
 
 %% Compiles, checks what it would call, and renders its component `demo` (or its last one)
 -spec document(binary(), binary()) -> binary().
@@ -222,8 +302,11 @@ check(Forms) ->
      || {attribute, _, compile, Options} <- Forms, O <- lists:flatten([Options]), not lists:member(O, [nowarn_unused_vars, nowarn_unused_function, nowarn_shadow_vars])],
     Functions = maps:from_list([{{N, A}, Clauses} || {function, _, N, A, Clauses} <- Forms]),
     Imported = maps:from_list([{FA, Mod} || {attribute, _, import, {Mod, List}} <- Forms, FA <- List]),
+    Env = {Functions, Imported},
     Roots = [FA || {N, _} = FA <- maps:keys(Functions), string:prefix(atom_to_list(N), "__lyn_") =/= nomatch],
-    reach(Roots, #{}, {Functions, Imported}).
+    %% (`#item{}` runs the defaults of the record's fields, which stand in no function)
+    Defaults = lists:append([calls(Fields, Env, []) || {attribute, _, record, {_, Fields}} <- Forms]),
+    reach(Roots ++ Defaults, #{}, Env).
 
 reach([], _, _) -> ok;
 reach([FA | Rest], Seen, Env) when is_map_key(FA, Seen) -> reach(Rest, Seen, Env);

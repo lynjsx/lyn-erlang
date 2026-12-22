@@ -14,6 +14,7 @@
     remember/3,
     forget/1,
     flush/0,
+    try_forget/1, try_flush/0,
     increment/1, increment/2,
     store/0, entries/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
@@ -89,6 +90,19 @@ flush() ->
         {redis, Url} -> _ = redis_cmd(Url, [<<"FLUSHDB">>]), ok
     end.
 
+%% The same for Studio, which says when the store can't be reached. (To an app a cache that is down is an empty one.)
+-spec try_forget(binary()) -> ok | {error, term()}.
+try_forget(Key) -> tried([<<"DEL">>, Key], fun() -> forget(Key) end).
+
+-spec try_flush() -> ok | {error, term()}.
+try_flush() -> tried([<<"FLUSHDB">>], fun flush/0).
+
+tried(Command, Otherwise) ->
+    case current_driver() of
+        {redis, Url} -> case redis_cmd(Url, Command) of {ok, _} -> ok; {error, _} = Err -> Err end;
+        _ -> Otherwise()
+    end.
+
 increment(Key) -> increment(Key, 1).
 increment(Key0, Delta) ->
     Key = to_bin(Key0),
@@ -108,7 +122,8 @@ store() ->
         {redis, _} -> <<"RedisStore">>
     end.
 
-%% `{ok, [#{key, bytes, expiresAt}]}` (at most Limit), or `unlisted` for a store that can't list its keys (Redis)
+%% `{ok, [#{key, bytes, expiresAt}]}` (at most Limit), `unlisted` for a store that can't list its keys (Redis), or
+%% `{error, Why}` when that can't be reached
 entries(Limit) ->
     Now = erlang:system_time(second),
     Live = fun(Exp) -> Exp =:= infinity orelse Now =< Exp end,
@@ -136,8 +151,11 @@ entries(Limit) ->
                 end
             end, filelib:wildcard(filename:join(Dir, "*.cache"))),
             {ok, lists:sublist(lists:sort(fun(A, B) -> maps:get(<<"key">>, A) =< maps:get(<<"key">>, B) end, All), Limit)};
-        _ ->
-            unlisted
+        {redis, Url} ->
+            case redis_cmd(Url, [<<"PING">>]) of
+                {ok, _} -> unlisted;
+                {error, _} = Err -> Err
+            end
     end.
 
 %% ETS driver
@@ -217,19 +235,47 @@ redis_put(Url, Key, Val, TtlSec) ->
     ok.
 
 redis_cmd(Url, Args) ->
-    #{host := Host0} = Parsed = uri_string:parse(to_bin(Url)),
-    Host = binary_to_list(to_bin(Host0)),
-    Port = maps:get(port, Parsed, 6379),
-    case gen_tcp:connect(Host, Port, [binary, {active, false}], 3000) of
-        {ok, Sock} ->
-            try
-                Frame = encode_resp(Args),
-                ok = gen_tcp:send(Sock, Frame),
-                read_resp(Sock)
-            after
-                gen_tcp:close(Sock)
-            end;
+    case redis_address(to_bin(Url)) of
+        error -> {error, <<"Not a Redis address: ", (to_bin(Url))/binary>>};
+        {Login, Host, Port} ->
+            case gen_tcp:connect(Host, Port, [binary, {active, false}], 3000) of
+                {ok, Sock} ->
+                    try
+                        %% (a server without a password says so, and answers the command all the same)
+                        _ = Login =:= [] orelse redis_ask(Sock, [<<"AUTH">> | Login]),
+                        redis_ask(Sock, Args)
+                    after
+                        gen_tcp:close(Sock)
+                    end;
+                {error, Why} ->
+                    {error, iolist_to_binary(io_lib:format("Redis at ~ts:~p can't be reached: ~p", [Host, Port, Why]))}
+            end
+    end.
+
+redis_ask(Sock, Args) ->
+    case gen_tcp:send(Sock, encode_resp(Args)) of
+        ok -> read_resp(Sock);
         Err -> Err
+    end.
+
+%% `redis://[[user]:password@]host[:port]`: up to the last `@`, as a password may have one, or a `/`
+redis_address(Url) ->
+    Rest = re:replace(Url, <<"^rediss?://">>, <<>>, [caseless, {return, binary}]),
+    {Login, Place} = case binary:matches(Rest, <<"@">>) of
+        [] -> {[], Rest};
+        Ats ->
+            {At, 1} = lists:last(Ats),
+            <<Who:At/binary, "@", P/binary>> = Rest,
+            {case binary:split(Who, <<":">>) of
+                 [<<>>, Password] -> [lyn_bytes:percent_decode(Password)];
+                 [User, Password] -> [lyn_bytes:percent_decode(User), lyn_bytes:percent_decode(Password)];
+                 [Password] -> [lyn_bytes:percent_decode(Password)]
+             end, P}
+    end,
+    case re:run(Place, <<"^(?:\\[([0-9A-Fa-f:.]+)\\]|([^/?#:\\s]+))(?::(\\d{1,5}))?(?:[/?#]|$)">>, [{capture, [1, 2, 3], binary}]) of
+        {match, [Six, Name, Port]} ->
+            {Login, binary_to_list(<<Six/binary, Name/binary>>), case Port of <<>> -> 6379; _ -> binary_to_integer(Port) end};
+        nomatch -> error
     end.
 
 encode_resp(Args) ->

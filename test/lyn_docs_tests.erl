@@ -169,7 +169,7 @@ page_functions_test() ->
     ?assertNot(exported("lyn_admin", "group", 7)).
 
 named(Key, Text) ->
-    case re:run(Text, <<"\\b(lyn(?:_[a-z_]+)?):([a-z_]+)(?:/(\\d))?">>, [global, {capture, all_but_first, list}]) of
+    case re:run(Text, <<"\\b(lyn(?:_[a-z_]+)?):([a-z_0-9]+)(?:/(\\d))?">>, [global, {capture, all_but_first, list}]) of
         {match, L} -> [case Rest of [N] -> {Key, M, F, list_to_integer(N)}; [] -> {Key, M, F, any} end || [M, F | Rest] <- L];
         nomatch -> []
     end.

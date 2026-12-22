@@ -12,16 +12,17 @@
     close/0, close/1,
     connection/0, connection/1,
     is_connected/0,
+    connections/0, registered/1, to_text/1,
     query/1, query/2, query/3,
     query_one/1, query_one/2,
-    read/3,
+    read/3, read/4,
     execute/1, execute/2, execute/3,
     exec_raw/1, exec_raw/2,
     insert_get_id/2,
     transaction/1, transaction/2,
     after_commit/1,
-    tables/0,
-    columns/1,
+    tables/0, tables/1,
+    columns/1, columns/2,
     table/1
 ]).
 
@@ -32,18 +33,25 @@ connect(Path) ->
 
 connect(Name, Path0) ->
     Path = to_bin(Path0),
+    one_at_a_time(Name, fun() -> connect_now(Name, Path) end).
+
+%% Two that open a connection at the same moment get the same one: the second would close it under the first
+one_at_a_time(Name, Fun) ->
+    global:trans({{?MODULE, Name}, self()}, Fun, [node()]).
+
+connect_now(Name, Path) ->
     case lyn_state:get_global(?NS, Name) of
-        Pid when is_pid(Pid) ->
-            case is_process_alive(Pid) of
-                true -> lyn_sqlite_port:close(Pid);
-                false -> ok
-            end;
+        Pid when is_pid(Pid) -> lyn_sqlite_port:close(Pid);
         _ -> ok
     end,
-    {ok, NewPid} = lyn_sqlite_port:start_link(#{path => Path}),
-    lyn_state:put_global(?NS, Name, NewPid),
-    lyn_state:put_global(?NS, {path, Name}, Path),
-    {ok, NewPid}.
+    %% (not linked: it belongs to the app, not to the request that happened to need it first, and may be killed)
+    case lyn_sqlite_port:start(#{path => Path}) of
+        {ok, NewPid} ->
+            lyn_state:put_global(?NS, Name, NewPid),
+            lyn_state:put_global(?NS, {path, Name}, Path),
+            {ok, NewPid};
+        {error, {Code, Msg}} -> error({sql_error, Code, Msg, <<"open">>})
+    end.
 
 close() -> close(default).
 %% Closed means closed: the next query opens the project's database, not the one closed here
@@ -69,6 +77,22 @@ connection(Name) ->
             auto_connect(Name)
     end.
 
+%% The names of the app's connections: the default (when there is a database to look at), then the others by name
+-spec connections() -> [term()].
+connections() ->
+    Named = [Name || {{path, Name}, _} <- lyn_state:list_global(?NS), Name =/= default],
+    [default || is_connected()] ++ lists:sort(fun(A, B) -> to_text(A) =< to_text(B) end, Named).
+
+%% The connection of the app that somebody else named (Studio, by text): {ok, Name}, or `error`. The text is compared
+%% with the names there are; it never becomes an atom, nor a connection.
+-spec registered(binary()) -> {ok, term()} | error.
+registered(<<"default">>) -> {ok, default};
+registered(Text) ->
+    case [Name || Name <- connections(), to_text(Name) =:= Text] of
+        [Name | _] -> {ok, Name};
+        [] -> error
+    end.
+
 %% Is there a database to look at: a connection, or the project's database file (opening it would create it)
 is_connected() ->
     case lyn_state:get_global(?NS, default) of
@@ -85,6 +109,19 @@ is_connected() ->
     end.
 
 auto_connect(Name) ->
+    one_at_a_time(Name, fun() ->
+        %% (another process may have opened it meanwhile)
+        case lyn_state:get_global(?NS, Name) of
+            Pid when is_pid(Pid) ->
+                case is_process_alive(Pid) of
+                    true -> Pid;
+                    false -> open_again(Name)
+                end;
+            _ -> open_again(Name)
+        end
+    end).
+
+open_again(Name) ->
     Path = case lyn_state:get_global(?NS, {path, Name}) of
         undefined ->
             case lyn_project:current() of
@@ -95,7 +132,7 @@ auto_connect(Name) ->
             end;
         P -> P
     end,
-    {ok, Pid} = connect(Name, Path),
+    {ok, Pid} = connect_now(Name, Path),
     Pid.
 
 table(TableName) ->
@@ -126,9 +163,12 @@ query_one(Sql, Bindings) ->
 %% For Studio's SQL Runner: one statement that only reads (SQLite refuses it when it writes, whatever it looks like).
 %% Keeps `Keep` rows, counts the others, and stops after `Ms`.
 -spec read(iodata(), non_neg_integer(), pos_integer()) -> #{rows := [map()], count := non_neg_integer()}.
-read(Sql0, Keep, Ms) ->
+read(Sql, Keep, Ms) -> read(default, Sql, Keep, Ms).
+
+-spec read(term(), iodata(), non_neg_integer(), pos_integer()) -> #{rows := [map()], count := non_neg_integer()}.
+read(ConnName, Sql0, Keep, Ms) ->
     Sql = to_bin(Sql0),
-    case lyn_sqlite_port:read(connection(default), Sql, Keep, Ms) of
+    case lyn_sqlite_port:read(connection(ConnName), Sql, Keep, Ms) of
         {ok, #{rows := Rows, changes := Count}} -> #{rows => Rows, count => Count};
         {error, {Code, Msg}} -> error({sql_error, Code, Msg, Sql})
     end.
@@ -224,13 +264,15 @@ after_commit(Fun) when is_function(Fun, 0) ->
             ok
     end.
 
-tables() ->
-    Rows = query(<<"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name">>),
+tables() -> tables(default).
+tables(ConnName) ->
+    Rows = query(ConnName, <<"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name">>, []),
     [maps:get(<<"name">>, R) || R <- Rows].
 
-columns(Table0) ->
+columns(Table) -> columns(default, Table).
+columns(ConnName, Table0) ->
     Table = safe_ident(Table0),
-    query(<<"PRAGMA table_info(\"", Table/binary, "\")">>).
+    query(ConnName, <<"PRAGMA table_info(\"", Table/binary, "\")">>, []).
 
 track_sql_tables(Sql, read) ->
     case re:run(Sql, <<"\\b(?:FROM|JOIN)\\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?">>, [global, caseless, {capture, [1], binary}]) of
@@ -251,6 +293,11 @@ notify_write_tables(Sql) ->
 
 safe_ident(Name) ->
     re:replace(to_bin(Name), <<"[^A-Za-z0-9_]">>, <<>>, [global, {return, binary}]).
+
+%% A connection's name as Studio shows it
+to_text(Name) when is_binary(Name) -> lyn_json:sanitize_utf8(Name);
+to_text(Name) when is_atom(Name) -> atom_to_binary(Name, utf8);
+to_text(Name) -> unicode:characters_to_binary(io_lib:format("~0tp", [Name])).
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);

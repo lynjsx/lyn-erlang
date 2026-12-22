@@ -120,7 +120,7 @@ check_all(#lyn_config{} = Cfg) ->
     Errors = [{Json, lyn_compile_error:new(P, Json, 1, 1)} || P <- Cfg#lyn_config.problems]
         ++ check_lib(Cfg) ++ check_bootstrap(Cfg) ++ InFiles ++ Together,
     Bad = length(lists:usort([F || {F, _} <- InFiles ++ Together])),
-    #{total => length(Files), ok => length(Files) - Bad, errors => Errors};
+    #{total => length(Files), files => Files, ok => length(Files) - Bad, errors => Errors};
 check_all(Dir) ->
     check_all(lyn_config:load_file(Dir)).
 

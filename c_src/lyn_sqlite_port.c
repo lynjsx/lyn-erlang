@@ -5,10 +5,13 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
@@ -553,7 +556,58 @@ static void handle_read(sqlite3 *db, const uint8_t *req, size_t len) {
     if (!was) sqlite3_exec(db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
 }
 
-int main(void) {
+/*
+ * Locks on files for lyn_activity, which Erlang has none of. The system gives a lock back when the process that holds
+ * it is gone, whatever ended it; this program ends when Erlang closes its standard input, or is gone itself.
+ *
+ *   --lock FILE MS   makes FILE (0600) when it isn't there and locks it, waiting at most MS milliseconds
+ *   --mark FILE      makes FILE, which mustn't be there, locks it and writes a byte: an empty one isn't locked yet
+ *                    Both answer `1` (locked) or `0`, and hold the lock until they are sent a byte (answer: `2`)
+ *   --held FILE...   one letter for each: `h` somebody holds it, `d` nobody does any more, `n` not locked yet, `g` gone
+ */
+static int answer(char c) {
+    return write_exact(STDOUT_FILENO, (const uint8_t *)&c, 1) == 0 ? 0 : 1;
+}
+
+static int hold(const char *file, int mark, long wait_ms) {
+    int fd = open(file, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (mark ? O_EXCL : 0), 0600);
+    if (fd < 0) return answer('0');
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (wait_ms <= 0) return answer('0');
+        struct timespec pause = {0, 5000000};
+        nanosleep(&pause, NULL);
+        wait_ms -= 5;
+    }
+    if (mark && write_exact(fd, (const uint8_t *)"1", 1) != 0) return answer('0');
+    if (answer('1') != 0) return 1;
+    uint8_t byte;
+    if (read_exact(STDIN_FILENO, &byte, 1) <= 0) return 0;
+    close(fd);
+    return answer('2');
+}
+
+static char held(const char *file) {
+    struct stat st;
+    int fd = open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 'g';
+    char state = 'h';
+    if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
+        state = 'g';
+        /* (the file may have been taken away between opening and locking it) */
+        if (fstat(fd, &st) == 0 && st.st_nlink > 0) state = st.st_size > 0 ? 'd' : 'n';
+    }
+    close(fd);
+    return state;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--lock") == 0) return hold(argv[2], 0, strtol(argv[3], NULL, 10));
+    if (argc == 3 && strcmp(argv[1], "--mark") == 0) return hold(argv[2], 1, 0);
+    if (argc > 1 && strcmp(argv[1], "--held") == 0) {
+        for (int i = 2; i < argc; i++) if (answer(held(argv[i])) != 0) return 1;
+        return 0;
+    }
+
     sqlite3 *db = NULL;
     uint8_t hdr[4];
 

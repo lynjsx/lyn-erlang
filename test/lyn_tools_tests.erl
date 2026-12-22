@@ -342,6 +342,6 @@ connection_test() ->
         %% A file that can't be opened
         Trap = process_flag(trap_exit, true),
         ok = file:make_dir(filename:join(Dir, "folder.sqlite")),
-        ?assertError({badmatch, {error, {14, <<"unable to open database file">>}}}, lyn_db:connect(broken, filename:join(Dir, "folder.sqlite"))),
+        ?assertError({sql_error, 14, <<"unable to open database file">>, <<"open">>}, lyn_db:connect(broken, filename:join(Dir, "folder.sqlite"))),
         process_flag(trap_exit, Trap)
     end).

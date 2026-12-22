@@ -8,20 +8,23 @@
 
 -include("lyn.hrl").
 
--export([framework/0, studio_features/0, admin_features/0, studio_text/0, admin_text/0, admin_docs/0,
+-export([framework/0, studio_features/1, admin_features/0, studio_text/0, admin_text/0, admin_docs/0,
          components_repo/0, ui_file/1, page/2, fill/2, script_json/1]).
 
 -define(COMPONENTS_REPO, <<"lynjsx/erlang-components">>).
 
-studio_features() ->
+%% (no mail is kept in production)
+studio_features(Cfg) ->
+    Kept = [<<"activity.mail">> || not lyn_config:is_prod(Cfg)],
     [<<"overview.summary">>, <<"overview.env">>, <<"overview.cache">>,
      <<"routes.pages">>, <<"routes.endpoints">>, <<"routes.rpc">>, <<"routes.services">>, <<"routes.playground">>,
      <<"graph">>,
      <<"auth.impersonation">>, <<"auth.matrix">>, <<"auth.global">>, <<"auth.builtin">>,
-     <<"db.tables">>, <<"db.sql">>, <<"db.migrations">>, <<"db.queue">>,
+     <<"db.tables">>, <<"db.sql">>, <<"db.migrations">>, <<"db.queue">>, <<"db.connections">>,
+     <<"activity.live">>, <<"activity.schedules">>] ++ Kept ++ [
      <<"ui.catalog">>, <<"ui.remote">>, <<"ui.crud">>, <<"ui.export">>, <<"ui.install">>,
      <<"profiler">>,
-     <<"diagnostics">>].
+     <<"diagnostics">>, <<"diagnostics.files">>].
 
 admin_features() ->
     [<<"groups">>, <<"login">>, <<"devLogin">>, <<"rbac">>, <<"rbac.inspect">>, <<"docs">>, <<"csv.import">>, <<"csv.export">>].
@@ -54,6 +57,11 @@ studio_text() ->
         <<"dbNotConnected">> => <<"No database connected. Call <code>lyn_db:connect(&lt;&lt;\"database/app.sqlite\"&gt;&gt;)</code> in <code>app/bootstrap.erl</code>, or set <code>\"database\"</code> in lyn.json.">>,
         <<"queueEmpty">> => <<"No active or delayed jobs in queue. Dispatch jobs with <code>lyn_queue:enqueue(&lt;&lt;\"job_name\"&gt;&gt;, #{...})</code>.">>,
         <<"queueProgressEmpty">> => <<"No tracked progress yet. Call <code>lyn_queue:progress(JobId, Percent, Message)</code> inside a job handler.">>,
+        <<"liveEmpty">> => <<"No channel yet: the app opened none, nothing was published, and nobody listens. <code>live(...)</code> in a page follows the tables it reads by itself; open one for clients of your own with <code>lyn_live:allow_channel(&lt;&lt;\"orders:*\"&gt;&gt;, fun(User, _Channel) -&gt; User =/= undefined end)</code> in <code>app/bootstrap.erl</code>.">>,
+        <<"liveEventsEmpty">> => <<"No event yet. Publish one with <code>lyn_live:publish(&lt;&lt;\"orders\"&gt;&gt;, #{&lt;&lt;\"id\"&gt;&gt; =&gt; 1})</code>, or with the form above.">>,
+        <<"schedulesEmpty">> => <<"No scheduled tasks. Register one with <code>lyn_schedule:register(&lt;&lt;\"clean-up\"&gt;&gt;, &lt;&lt;\"0 3 * * *\"&gt;&gt;, fun() -&gt; ok end)</code> in <code>app/bootstrap.erl</code>, and run them with <code>lyne schedule:work</code>.">>,
+        <<"schedulesNote">> => <<"Tasks run while <code>lyne schedule:work</code> runs, or once from cron with <code>lyne schedule:run</code>, one after the other. Times are UTC. The lock against overlapping is in the app's database, so it holds for every process that uses that. Run now starts the app in a process of its own.">>,
+        <<"mailEmpty">> => <<"No mail in the last 24 hours. Send one with <code>lyn_mail:send(#{to =&gt; &lt;&lt;\"ann@example.com\"&gt;&gt;, subject =&gt; &lt;&lt;\"Hello\"&gt;&gt;, text =&gt; &lt;&lt;\"Hi\"&gt;&gt;})</code>; without <code>\"mail\"</code> in lyn.json it stays in memory.">>,
         <<"crudAuthLabel">> => <<"Protect with <code>-auth(true)</code>">>,
         <<"bundlePlaceholder">> => <<"{\"schema\":\"lyn-ui/v1\",\"name\":\"my_card\",\"source\":\"-component.\\nmy_card(Props) -> ...\"}">>
     }.

@@ -24,6 +24,7 @@
     sign_grant/1,
     allow_channel/2,
     may_listen/4,
+    overview/1, registered/1, pattern/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
 ]).
 
@@ -83,6 +84,36 @@ record_read(Channel0) ->
 sign_grant(Channels) ->
     lyn_auth:sign_token(#{<<"ch">> => [to_bin(C) || C <- Channels], <<"u">> => user_key(lyn_auth:user())},
         lyn_config:key_for(lyn_auth:current_config(), <<"live">>), #{typ => <<"live">>, ttl => ?GRANT_TTL}).
+
+%% For Lyn Studio: the channels there are and the newest events, at most `Limit` of them. Reading changes nothing.
+%% #{transport, channels := [{Name, Pattern, Streams}], events := [Event]}: the app's own channels first, by name, then
+%% those of the newest events and those that somebody listens to.
+-spec overview(#{events := pos_integer(), channels := pos_integer()}) -> map().
+overview(#{events := MaxEvents, channels := MaxChannels}) ->
+    ensure_started(),
+    {Events, Seen, Subs} = gen_server:call(?MODULE, {overview, MaxEvents}),
+    Own = lists:sort([C || {C, _} <- lyn_state:list_global(live_channels)]),
+    Listened = lists:usort(lists:append(Subs)),
+    Others = uniq(Seen ++ Listened, maps:from_keys(Own, true)),
+    #{
+        transport => case mercure() of undefined -> <<"memory">>; _ -> <<"mercure">> end,
+        channels => [{C, pattern(C), length([S || S <- Subs, lists:any(fun(L) -> matches(C, L) end, S)])}
+                     || C <- lists:sublist(Own ++ Others, MaxChannels)],
+        events => Events
+    }.
+
+%% Each once, in the order they come
+uniq([], _) -> [];
+uniq([C | Rest], Seen) when is_map_key(C, Seen) -> uniq(Rest, Seen);
+uniq([C | Rest], Seen) -> [C | uniq(Rest, Seen#{C => true})].
+
+%% Does the name stand for many channels (`orders:*`)?
+-spec pattern(binary()) -> boolean().
+pattern(Channel) -> Channel =/= <<>> andalso binary:last(Channel) =:= $*.
+
+%% Did the app open this channel with allow_channel/2?
+-spec registered(binary()) -> boolean().
+registered(Channel) -> lists:any(fun({Pattern, _}) -> matches(Pattern, Channel) end, lyn_state:list_global(live_channels)).
 
 %% `Fun(User, Channel)` must answer `true` for who may listen; `Channel` may end in `*` (`orders:*`)
 allow_channel(Channel, Fun) when is_function(Fun, 2) ->
@@ -202,6 +233,8 @@ handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, s
         Subs
     ),
     {reply, C, State#{cursor => C, events => Evs1}};
+handle_call({overview, Max}, _From, #{events := Evs, subs := Subs} = State) ->
+    {reply, {lists:sublist(Evs, Max), uniq([C || #{<<"channel">> := C} <- Evs], #{}), maps:values(Subs)}, State};
 handle_call(latest_cursor, _From, #{cursor := C} = State) ->
     {reply, C, State};
 handle_call({events_since, Channels, Since}, _From, #{events := Evs} = State) ->
@@ -231,9 +264,15 @@ ensure_started() ->
         _ -> ok
     end.
 
-maybe_publish_mercure(Channel, Payload) ->
+mercure() ->
     case lyn_project:current() of
-        #{config := #lyn_config{mercure_url = Url, mercure_jwt = Jwt}} when Url =/= undefined ->
+        #{config := #lyn_config{mercure_url = Url, mercure_jwt = Jwt}} when Url =/= undefined -> {Url, Jwt};
+        _ -> undefined
+    end.
+
+maybe_publish_mercure(Channel, Payload) ->
+    case mercure() of
+        {Url, Jwt} ->
             spawn(fun() ->
                 Body = uri_string:compose_query([{<<"topic">>, Channel}, {<<"data">>, lyn_json:encode(Payload)}]),
                 Hdrs0 = #{<<"content-type">> => <<"application/x-www-form-urlencoded">>},
@@ -244,7 +283,7 @@ maybe_publish_mercure(Channel, Payload) ->
                 _ = lyn_outbound:request(post, Url, Hdrs, Body, #{allow_private => true})
             end),
             ok;
-        _ ->
+        undefined ->
             ok
     end.
 

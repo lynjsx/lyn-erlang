@@ -64,18 +64,43 @@ send(Message0, MailCfg) when is_map(Message0) ->
         false ->
             Driver = to_bin(maps:get(<<"driver">>, MailCfg, maps:get(driver, MailCfg, <<"log">>))),
             case Driver of
-                <<"smtp">> -> send_smtp(Message, MailCfg);
-                <<"resend">> -> send_http_api(<<"https://api.resend.com/emails">>, Message, MailCfg);
-                <<"postmark">> -> send_postmark(Message, MailCfg);
+                <<"smtp">> ->
+                    case smtp_message(Message) of
+                        %% (a bad address: nothing was handed over)
+                        {error, _} = Refused -> Refused;
+                        Built -> kept(Driver, Message, maps:get(headers, Built), fun() -> send_smtp(Built, MailCfg) end)
+                    end;
+                <<"resend">> -> kept(Driver, Message, [], fun() -> send_http_api(<<"https://api.resend.com/emails">>, Message, MailCfg) end);
+                <<"postmark">> -> kept(Driver, Message, [], fun() -> send_postmark(Message, MailCfg) end);
                 <<"http">> ->
                     Url = to_bin(maps:get(<<"url">>, MailCfg, maps:get(url, MailCfg, <<>>))),
-                    send_http_api(Url, Message, MailCfg);
+                    kept(Driver, Message, [], fun() -> send_http_api(Url, Message, MailCfg) end);
                 _ ->
                     %% No driver: keep the message in memory, for development
-                    Prev = lyn_state:get_global(mail, sent, []),
-                    lyn_state:put_global(mail, sent, lists:sublist([Message | Prev], ?KEEP_LOGGED)),
-                    {ok, logged}
+                    kept(<<"memory">>, Message, [], fun() ->
+                        %% (two at once: both are kept)
+                        global:trans({{?MODULE, sent}, self()}, fun() ->
+                            Prev = lyn_state:get_global(mail, sent, []),
+                            lyn_state:put_global(mail, sent, lists:sublist([Message | Prev], ?KEEP_LOGGED)),
+                            {ok, logged}
+                        end, [node()])
+                    end)
             end
+    end.
+
+%% Hands a message to its transport and notes that for Lyn Studio (in development only: lyn_activity), also when it
+%% fails. What the app gets is the same with and without.
+kept(Transport, #{<<"from">> := From, <<"to">> := To, <<"subject">> := Subject, <<"text">> := Text, <<"html">> := Html}, Headers, Send) ->
+    Note = fun(Outcome) ->
+        lyn_activity:add_mail(Outcome#{transport => Transport, from => From, to => [To || To =/= <<>>], subject => Subject,
+                                       text => Text, html => Html, headers => Headers})
+    end,
+    try Send() of
+        {ok, Status} = Sent -> Note(#{status => Status}), Sent;
+        {error, Why} = Failed -> Note(#{status => failed, error => Why}), Failed
+    catch Class:Why:Stack ->
+        Note(#{status => failed, error => Why}),
+        erlang:raise(Class, Why, Stack)
     end.
 
 api_result({ok, #{status := S}}) when S >= 200, S < 300 -> {ok, sent};
@@ -110,9 +135,20 @@ send_postmark(Message, Cfg) ->
         <<"x-postmark-server-token">> => Tok
     })).
 
+%% What an SMTP server gets of a message, or why it can't be sent: a bad address
+smtp_message(Message) ->
+    try
+        Headers = headers(Message),
+        #{from => address(maps:get(<<"from">>, Message)), to => address(maps:get(<<"to">>, Message)),
+          data => data_section(rfc2822(Headers, Message)),
+          %% (for Studio, which has the others elsewhere)
+          headers => [H || {Name, _} = H <- Headers, not lists:member(Name, [<<"From">>, <<"To">>, <<"Subject">>])]}
+    catch error:Reason -> {error, Reason}
+    end.
+
 %% SMTP over TLS: `tls` is `starttls` (default), `implicit` (port 465) or `none`. The server's certificate is checked
 %% against its name (`cacertfile` for a private authority), and a password is never sent without TLS.
-send_smtp(Message, Cfg) ->
+send_smtp(#{from := From, to := To, data := Data}, Cfg) ->
     {ok, _} = application:ensure_all_started(ssl),
     Host = binary_to_list(to_bin(maps:get(<<"host">>, Cfg, maps:get(host, Cfg, <<"127.0.0.1">>)))),
     Port = maps:get(<<"port">>, Cfg, maps:get(port, Cfg, 587)),
@@ -126,9 +162,6 @@ send_smtp(Message, Cfg) ->
     Plain = [binary, {active, false}, {send_timeout, 10000}],
     Login = case User of <<>> -> none; _ -> {User, Pass} end,
     try
-        From = address(maps:get(<<"from">>, Message)),
-        To = address(maps:get(<<"to">>, Message)),
-        Data = data_section(format_rfc2822(Message)),
         Conn = case Mode of
             <<"implicit">> ->
                 {ssl, ok(ssl:connect(Host, Port, Plain ++ lyn_outbound:tls_options(Host, CaOpts), 10000))};
@@ -215,15 +248,23 @@ address(Value) ->
         _ -> Addr
     end.
 
-format_rfc2822(Msg) ->
-    Html = maps:get(<<"html">>, Msg, <<>>),
-    {Type, Body} = case Html of
+format_rfc2822(Msg) -> rfc2822(headers(Msg), Msg).
+
+rfc2822(Headers, Msg) ->
+    {_, Body} = body(Msg),
+    iolist_to_binary([[[K, <<": ">>, V, <<"\r\n">>] || {K, V} <- Headers], <<"\r\n">>, wrap76(base64:encode(Body))]).
+
+body(Msg) ->
+    case maps:get(<<"html">>, Msg, <<>>) of
         <<>> -> {<<"text/plain">>, maps:get(<<"text">>, Msg, <<>>)};
-        _ -> {<<"text/html">>, Html}
-    end,
+        Html -> {<<"text/html">>, Html}
+    end.
+
+headers(Msg) ->
+    {Type, _} = body(Msg),
     From = maps:get(<<"from">>, Msg),
     [_, Domain] = binary:split(<<(address(From))/binary, "@localhost">>, <<"@">>),
-    Headers = [
+    [
         {<<"From">>, mailbox(From)},
         {<<"To">>, mailbox(maps:get(<<"to">>, Msg))},
         {<<"Subject">>, encoded(header_text(maps:get(<<"subject">>, Msg)))},
@@ -232,8 +273,7 @@ format_rfc2822(Msg) ->
         {<<"MIME-Version">>, <<"1.0">>},
         {<<"Content-Type">>, <<Type/binary, "; charset=utf-8">>},
         {<<"Content-Transfer-Encoding">>, <<"base64">>}
-    ],
-    iolist_to_binary([[[K, <<": ">>, V, <<"\r\n">>] || {K, V} <- Headers], <<"\r\n">>, wrap76(base64:encode(Body))]).
+    ].
 
 mailbox(Value) ->
     Addr = address(Value),

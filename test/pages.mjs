@@ -48,6 +48,7 @@ if (studio) {
     ['routes', 'pages'], ['routes', 'endpoints'], ['routes', 'rpc'], ['routes', 'services'], ['routes', 'playground'], ['graph'],
     ['auth', 'impersonation'], ['auth', 'matrix'], ['auth', 'global'], ['auth', 'builtin'],
     ['db', 'tables'], ['db', 'table:notes'], ['db', 'sql'], ['db', 'migrations'], ['db', 'queue'],
+    ['activity', 'live'], ['activity', 'schedules'], ['activity', 'mail'],
     ['ui', 'catalog'], ['ui', 'remote'], ['ui', 'crud'], ['ui', 'export'], ['ui', 'install'], ['profiler', 'all'], ['diagnostics'],
   ]) {
     await open(page, '#studio-main', view, view[0] === 'graph' ? null : studio.says[view.filter(Boolean).join('/')]);

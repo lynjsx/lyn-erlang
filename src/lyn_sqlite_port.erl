@@ -10,7 +10,7 @@
 %% and one visitor would get another one's rows.
 
 -export([
-    start_link/1,
+    start_link/1, start/1,
     exec_raw/2,
     query/2, query/3,
     read/4,
@@ -37,6 +37,10 @@
 
 start_link(Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
+
+%% The same, but not linked to the caller
+start(Opts) when is_map(Opts) ->
+    gen_server:start(?MODULE, Opts, []).
 
 exec_raw(Pid, Sql) ->
     gen_server:call(Pid, {{exec_raw, to_bin(Sql)}, self()}, infinity).
@@ -74,7 +78,8 @@ init(Opts) ->
     Wal = case maps:get(wal, Opts, Path =/= <<":memory:">>) of true -> 1; false -> 0 end,
     case Path of
         <<":memory:">> -> ok;
-        _ -> ok = filelib:ensure_dir(unicode:characters_to_list(Path))
+        %% (a folder that can't be made is an error when the file is opened)
+        _ -> _ = filelib:ensure_dir(unicode:characters_to_list(Path)), ok
     end,
     Bin = port_binary(),
     Port = open_port({spawn_executable, Bin}, [binary, {packet, 4}, exit_status, use_stdio]),

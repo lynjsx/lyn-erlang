@@ -62,6 +62,9 @@ with_app(Files, Fun) ->
         [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
         lyn_admin:configure(#{}),
         lyn_ui_kit:set_fetcher(undefined),
+        lyn_activity:for_test(false),
+        lyn_schedule:clear(),
+        lyn_state:clear_global(live_channels),
         lyn_permissions:clear(),
         try lyn_db:close() catch _:_ -> ok end,
         file:del_dir_r(Dir)
@@ -128,8 +131,25 @@ open_pages(Dir, Pages) ->
             {Status, Out} = finished(Port, <<>>),
             [io:format(user, "~nThe pages with these answers:~n~ts~n", [Out]) || Status =/= 0],
             ?assertEqual(0, Status),
-            io:format(user, "~nStudio and the Admin Console: ~ts", [Out])
+            io:format(user, "~nStudio and the Admin Console: ~ts", [Out]),
+            smoke(Node, Dir, Pages)
     end.
+
+open_smoke(Dir, Pages) ->
+    case os:find_executable("node") of
+        false -> ?assertEqual(false, os:getenv("CI"));
+        Node -> smoke(Node, Dir, Pages)
+    end.
+
+%% The contract's own smoke test (test/smoke.js, lyn-php's, unchanged) with the same answers
+smoke(Node, Dir, Pages) ->
+    File = filename:join(Dir, "smoke.json"),
+    ok = file:write_file(File, lyn_json:encode(maps:map(fun(_, #{<<"answers">> := A}) -> A end, Pages))),
+    Port = erlang:open_port({spawn_executable, Node}, [{args, ["test/smoke.js", File, "priv/ui"]}, exit_status, stderr_to_stdout, binary]),
+    {Status, Out} = finished(Port, <<>>),
+    [io:format(user, "~nThe smoke test:~n~ts~n", [Out]) || Status =/= 0],
+    ?assertEqual(0, Status),
+    io:format(user, "The smoke test: ~ts", [Out]).
 
 finished(Port, Out) ->
     receive
@@ -164,7 +184,7 @@ the_checker_test() ->
     ?assertMatch([{wrong_type, <<"cache.entries[].bytes">>, number, <<"5">>}],
                  C(<<"cache">>, #{<<"store">> => <<"x">>, <<"listed">> => true, <<"now">> => 1, <<"error">> => null,
                                   <<"entries">> => [#{<<"key">> => <<"k">>, <<"bytes">> => <<"5">>, <<"expiresAt">> => null}]})),
-    ?assertEqual(33, map_size(maps:get(<<"studio">>, lyn_contract:load()))),
+    ?assertEqual(46, map_size(maps:get(<<"studio">>, lyn_contract:load()))),
     ?assertEqual(6, map_size(maps:get(<<"admin">>, lyn_contract:load()))).
 
 studio_test_() -> {timeout, 60, fun studio_answers/0}.
@@ -241,6 +261,31 @@ studio_answers() ->
         #{<<"ok">> := true} = studio(C, <<"cache/forget">>, #{<<"key">> => <<"contract:a">>}),
         studio(C, <<"cache/flush">>, #{}),
 
+        %% Activity: channels, a task that failed once, one with a bad expression, and mails
+        lyn_live:allow_channel(<<"orders:*">>, fun(_, _) -> true end),
+        #{<<"registered">> := true} = studio(C, <<"live/send">>, #{<<"channel">> => <<"orders:7">>, <<"payload">> => <<"{\"title\": \"", ?EVIL/binary, "\"}">>}),
+        #{<<"transport">> := <<"memory">>, <<"channels">> := [#{<<"name">> := <<"orders:*">>, <<"pattern">> := true} | _], <<"events">> := [_ | _]} = studio(C, <<"live">>),
+        lyn_activity:for_test(true),
+        lyn_activity:keep_in(maps:get(config, maps:get(project, C))),
+        #{<<"messages">> := []} = studio(C, <<"mail">>),
+        {ok, logged} = lyn_mail:send(#{<<"to">> => <<"al@example.com">>, <<"subject">> => ?EVIL, <<"text">> => <<"Hello">>, <<"html">> => <<"<p>Hello</p>">>}, #{}),
+        {error, _} = lyn_mail:send(#{<<"to">> => <<"al@example.com">>, <<"subject">> => <<"Not sent">>, <<"text">> => <<"x">>},
+                                   #{<<"driver">> => <<"smtp">>, <<"host">> => <<"127.0.0.1">>, <<"port">> => 1, <<"tls">> => <<"none">>}),
+        #{<<"messages">> := [#{<<"id">> := Failure, <<"status">> := <<"failed">>}, #{<<"id">> := Logged, <<"status">> := <<"logged">>}]} = studio(C, <<"mail">>),
+        #{<<"headers">> := [_ | _]} = studio(C, <<"mail/message?id=", Failure/binary>>),
+        studio(C, <<"mail/message?id=", Logged/binary>>),
+        lyn_schedule:clear(),
+        lyn_schedule:register(<<"contract:nightly">>, <<"0 3 * * *">>, fun() -> error(on_purpose) end, #{description => ?EVIL}),
+        lyn_schedule:register(<<"contract:never">>, <<"every night">>, fun() -> ok end),
+        #{<<"tasks">> := [#{<<"lastRun">> := null}, #{<<"problem">> := <<_, _/binary>>, <<"nextRun">> := null}]} = studio(C, <<"schedules">>),
+        {failed, _, _} = lyn_schedule:run_now(<<"contract:nightly">>),
+        #{<<"tasks">> := [#{<<"lastRun">> := #{<<"status">> := <<"failed">>}} | _]} = studio(C, <<"schedules">>),
+        %% (a task of this test isn't in the app that the other Erlang loads: lyn_run_now_tests has one that is)
+        #{<<"ok">> := false, <<"status">> := <<"failed">>} = studio(C, <<"schedules/run">>, #{<<"id">> => <<"contract:nightly">>}),
+        #{<<"ok">> := true} = studio(C, <<"mail/clear">>, #{}),
+        #{<<"messages">> := []} = studio(C, <<"mail">>),
+        studio(C, <<"db/connections">>),
+
         %% The UI kit
         Q = <<"&repo=someone/kit&branch=main">>,
         #{<<"items">> := [_]} = studio(C, <<"ui/remote?repo=someone/kit&branch=main">>),
@@ -255,10 +300,18 @@ studio_answers() ->
         #{<<"bundle">> := Card} = studio(C, <<"ui/export">>, #{<<"file">> => <<"ui/components/shop.lyne">>}),
         studio(C, <<"ui/install">>, #{<<"bundle">> => lyn_json:encode(Card#{<<"name">> => <<"copied">>}), <<"force">> => true}),
         #{<<"problems">> := [_ | _]} = studio(C, <<"diagnostics">>),
+        #{<<"checked">> := [#{<<"errors">> := 1}, #{<<"errors">> := 0} | _]} = studio(C, <<"diagnostics">>),
         studio(C, <<"profiler/clear">>, #{}),
 
         %% Every field of the contract was there with a value in it, apart from these
-        ?assertEqual([], unseen(<<"studio">>) -- [
+        Unseen = [U || U <- unseen(<<"studio">>), not lists:any(fun(Not) -> string:prefix(U, Not) =/= nomatch end, [<<"workflows">>, <<"traces">>])],
+        ?assertEqual([], Unseen -- [
+            <<"live.error">>,                                  %% (this process's own hub is always there)
+            <<"live.events[].event">>,                         %% (an event has no name here)
+            <<"schedules/run.durationMs">>,                    %% (a task that ran: lyn_run_now_tests)
+            <<"mail/message.replyTo">>,                        %% (a mail has none of these here)
+            <<"mail/message.attachments[].name">>, <<"mail/message.attachments[].type">>, <<"mail/message.attachments[].bytes">>,
+            <<"diagnostics.problems[].severity">>,             %% (all are errors)
             <<"db/tables.tables[].error">>,                    %% (a table that can't be read: lyn_studio_edge_tests)
             <<"cache.error">>,                                 %% (a store that can't be reached: there too)
             <<"queue.jobs[].reservedBy">>,                     %% (a worker has no name here: always null)
@@ -272,6 +325,7 @@ studio_answers() ->
             <<"routes/pages">> => <<"/staff/:id">>, <<"routes/endpoints">> => <<"/api/items/:id">>, <<"routes/rpc">> => <<"hello">>, <<"routes/services">> => <<"billing">>,
             <<"auth/impersonation">> => ?EVIL, <<"auth/matrix">> => <<"/staff/:id">>, <<"auth/builtin">> => <<"-permission">>,
             <<"db/tables">> => <<"notes">>, <<"db/table:notes">> => ?EVIL, <<"db/migrations">> => <<"create_notes">>, <<"db/queue">> => <<"c_fails">>,
+            <<"activity/live">> => ?EVIL, <<"activity/schedules">> => <<"contract:nightly">>, <<"activity/mail">> => ?EVIL,
             <<"ui/catalog">> => <<"Pagination">>, <<"ui/remote">> => <<"Badge">>, <<"ui/export">> => <<"shop.lyne">>,
             <<"profiler/all">> => <<"/api/items/5">>, <<"diagnostics">> => <<"broken.lyne">>
         })})
@@ -313,15 +367,23 @@ admin_answers() ->
     end).
 
 %% Nothing there: no database, queue, cache entries, .env, pages, components
-nothing_there_test() ->
+nothing_there_test_() -> {timeout, 60, fun nothing_there/0}.
+nothing_there() ->
     with_app(#{"lyn.json" => <<"{}">>}, fun(C, Dir) ->
         [studio(C, A) || A <- [<<"overview">>, <<"routes">>, <<"graph">>, <<"services">>, <<"middlewares">>, <<"impersonation">>, <<"db/tables">>, <<"migrations">>,
-                               <<"queue">>, <<"cache">>, <<"profiler">>, <<"ui/catalog">>, <<"diagnostics">>]],
+                               <<"queue">>, <<"cache">>, <<"profiler">>, <<"ui/catalog">>, <<"diagnostics">>, <<"live">>, <<"schedules">>, <<"mail">>, <<"db/connections">>]],
         ?assertMatch(#{<<"connected">> := false, <<"stats">> := null}, studio(C, <<"queue">>)),
         ?assertMatch(#{<<"connected">> := false, <<"tables">> := []}, studio(C, <<"db/tables">>)),
         ?assertMatch(#{<<"dbConnected">> := false, <<"dbDriver">> := null, <<"env">> := []}, studio(C, <<"overview">>)),
         admin(C, <<"schema">>),
         ?assertMatch(#{<<"dbAvailable">> := false}, admin(C, <<"rbac">>)),
+        %% The pages of an app with nothing in it
+        #{<<"commit">> := Commit} = studio(C, <<"ui/remote?repo=lynjsx/erlang-components&branch=main">>),
+        studio(C, <<"ui/remote/preview?file=badge.lyne&repo=lynjsx/erlang-components&branch=", Commit/binary>>),
+        #{json := Docs} = lyn_test:get(C, <<"/_lyn/admin/api/docs">>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
+        put(said, maps:merge(get(said), #{{<<"admin">>, <<"docs">>} => Docs})),
+        open_smoke(Dir, #{A => #{<<"answers">> => maps:from_list([{Action, Json} || {{A1, Action}, Json} <- maps:to_list(get(said)), A1 =:= A])}
+                          || A <- [<<"studio">>, <<"admin">>]}),
         %% Looking didn't make anything
         ?assertEqual([], filelib:wildcard("**/*.sqlite", Dir)),
         ?assertNot(filelib:is_dir(filename:join(Dir, "database")))

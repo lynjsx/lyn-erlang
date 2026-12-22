@@ -70,11 +70,13 @@ run(["queue:work" | Rest]) ->
 run(["schedule:run" | _]) ->
     Cfg = lyn_config:load_file(caller_cwd()),
     _ = lyn_project:load(Cfg),
+    lyn_activity:keep_in(Cfg),
     Res = lyn_schedule:run_due(),
     io:format("Executed ~p scheduled tasks~n", [length(Res)]);
 run(["schedule:work" | _]) ->
     Cfg = lyn_config:load_file(caller_cwd()),
     _ = lyn_project:load(Cfg),
+    lyn_activity:keep_in(Cfg),
     lyn_schedule:work();
 run(["services:start" | _]) ->
     Cfg = lyn_config:load_file(caller_cwd()),
@@ -430,6 +432,7 @@ cmd_make_crud(Model, Opts) ->
 cmd_queue_work(Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
     _ = lyn_project:load(Cfg),
+    lyn_activity:keep_in(Cfg),
     lyn_queue:work(Opts).
 
 parse_opts(Args) ->

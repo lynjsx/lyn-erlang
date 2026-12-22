@@ -296,6 +296,7 @@ redis_accept(L, Tab) ->
     {ok, S} = gen_tcp:accept(L),
     Bulk = fun(B) -> [<<"$">>, integer_to_binary(byte_size(B)), <<"\r\n">>, B, <<"\r\n">>] end,
     Answer = iolist_to_binary(case redis_args(S) of
+        [<<"PING">>] -> <<"+PONG\r\n">>;
         [<<"GET">>, <<"broken">>] -> <<"$abc">>;
         [<<"GET">>, <<"half">>] -> <<"$10\r\nabc">>;
         [<<"GET">>, <<"no">>] -> <<"-ERR no such luck\r\n">>;

@@ -50,6 +50,17 @@ ensure_table() ->
     [add_column(C) || <<Name:10/binary, _/binary>> = C <- [<<"updated_at INTEGER">>, <<"last_trace TEXT">>], not lists:member(Name, Have)],
     ok.
 
+%% Is there a queue yet? Looking at it makes no table, and adds no column to an old one.
+has_table() ->
+    lyn_db:query(<<"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lyn_jobs'">>, []) =/= [].
+
+%% The rows of a look at the queue
+look(Sql, Bindings) ->
+    case has_table() of
+        true -> lyn_db:query(Sql, Bindings);
+        false -> []
+    end.
+
 %% (another process may add it at the same moment)
 add_column(Column) ->
     try lyn_db:exec_raw(<<"ALTER TABLE lyn_jobs ADD COLUMN ", Column/binary>>)
@@ -129,10 +140,9 @@ held(Id, Attempt, Set, Values) ->
     N =:= 1.
 
 status(JobId) ->
-    ensure_table(),
-    case lyn_db:query_one(<<"SELECT * FROM lyn_jobs WHERE id = ?">>, [JobId]) of
-        undefined -> undefined;
-        Row -> for_app(Row)
+    case look(<<"SELECT * FROM lyn_jobs WHERE id = ?">>, [JobId]) of
+        [] -> undefined;
+        [Row | _] -> for_app(Row)
     end.
 
 %% (where in the code a job failed is for Studio: an app may show its visitors what it gets here)
@@ -140,8 +150,7 @@ for_app(Row) -> maps:remove(<<"last_trace">>, Row).
 
 list() -> list(50).
 list(Limit) ->
-    ensure_table(),
-    [for_app(R) || R <- lyn_db:query(<<"SELECT * FROM lyn_jobs ORDER BY id DESC LIMIT ?">>, [Limit])].
+    [for_app(R) || R <- look(<<"SELECT * FROM lyn_jobs ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 run_next() -> run_next(<<"default">>).
 run_next(Queue0) ->
@@ -251,12 +260,14 @@ work_loop(Queue, SleepMs) ->
 %% For Studio's Queue section (docs/studio-api.md)
 
 stats() ->
-    ensure_table(),
     Now = erlang:system_time(second),
     Count = fun(Where, Args) ->
-        #{<<"n">> := N} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM lyn_jobs WHERE ", Where/binary>>, Args), N
+        case look(<<"SELECT COUNT(*) AS n FROM lyn_jobs WHERE ", Where/binary>>, Args) of
+            [#{<<"n">> := N}] -> N;
+            [] -> 0
+        end
     end,
-    Queues = maps:from_list([{Q, N} || #{<<"queue">> := Q, <<"n">> := N} <- lyn_db:query(
+    Queues = maps:from_list([{Q, N} || #{<<"queue">> := Q, <<"n">> := N} <- look(
         <<"SELECT queue, COUNT(*) AS n FROM lyn_jobs WHERE status IN ('pending', 'running') GROUP BY queue ORDER BY queue">>, [])]),
     #{
         <<"pending">> => Count(<<"status = 'pending' AND available_at <= ?">>, [Now]),
@@ -271,8 +282,7 @@ stats() ->
 
 %% Jobs waiting or running
 active(Limit) ->
-    ensure_table(),
-    [job_view(R) || R <- lyn_db:query(<<?ROWS, "WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?">>, [Limit])].
+    [job_view(R) || R <- look(<<?ROWS, "WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 job_view(R) ->
     Running = maps:get(<<"status">>, R) =:= <<"running">>,
@@ -288,18 +298,21 @@ job_view(R) ->
         <<"reservedAt">> => case Running of true -> maps:get(<<"leased_until">>, R) - ?LEASE; false -> null end,
         <<"reservedBy">> => null,
         <<"uniqueKey">> => null_if_undefined(maps:get(<<"unique_key">>, R, undefined)),
-        <<"lastError">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
+        <<"lastError">> => shown(maps:get(<<"last_error">>, R, null)),
         <<"createdAt">> => maps:get(<<"made_at">>, R)
     }.
+
+%% (whole, but without secrets)
+shown(Text) when is_binary(Text) -> lyn_mask:secrets(Text);
+shown(_) -> null.
 
 %% When something last happened to the job
 last_change(#{<<"updated_at">> := At}) when is_integer(At) -> At;
 last_change(#{<<"made_at">> := At}) -> At.
 
 failed(Limit) ->
-    ensure_table(),
     [begin
-         {Class, Message} = what_failed(maps:get(<<"last_error">>, R, undefined)),
+         {Class, Message} = what_failed(shown(maps:get(<<"last_error">>, R, null))),
          #{
              <<"id">> => maps:get(<<"id">>, R),
              <<"queue">> => maps:get(<<"queue">>, R),
@@ -308,10 +321,10 @@ failed(Limit) ->
              <<"attempts">> => maps:get(<<"attempts">>, R),
              <<"exception_class">> => Class,
              <<"error_message">> => Message,
-             <<"trace">> => null_if_undefined(maps:get(<<"last_trace">>, R, undefined)),
+             <<"trace">> => shown(maps:get(<<"last_trace">>, R, null)),
              <<"failed_at">> => last_change(R)
          }
-     end || R <- lyn_db:query(<<?ROWS, "WHERE status = 'failed' ORDER BY id DESC LIMIT ?">>, [Limit])].
+     end || R <- look(<<?ROWS, "WHERE status = 'failed' ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 %% `error:badarg` as its class and its reason
 what_failed(Text) when is_binary(Text) ->
@@ -322,18 +335,17 @@ what_failed(Text) when is_binary(Text) ->
 what_failed(_) -> {<<"error">>, <<>>}.
 
 recent_progress(Limit) ->
-    ensure_table(),
     [#{
         <<"jobId">> => maps:get(<<"id">>, R),
         <<"queue">> => maps:get(<<"queue">>, R),
         <<"name">> => maps:get(<<"job">>, R),
         <<"status">> => maps:get(<<"status">>, R),
         <<"progress">> => maps:get(<<"progress">>, R),
-        <<"message">> => maps:get(<<"progress_msg">>, R),
+        <<"message">> => shown(maps:get(<<"progress_msg">>, R)),
         <<"result">> => null,
-        <<"error">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
+        <<"error">> => shown(maps:get(<<"last_error">>, R, null)),
         <<"updatedAt">> => last_change(R)
-    } || R <- lyn_db:query(<<?ROWS, "WHERE progress > 0 OR progress_msg <> '' OR status IN ('running', 'failed') "
+    } || R <- look(<<?ROWS, "WHERE progress > 0 OR progress_msg <> '' OR status IN ('running', 'failed') "
                              "ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 %% A failed job runs again, from its first attempt; the same id

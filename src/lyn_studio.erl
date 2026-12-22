@@ -48,6 +48,8 @@ handle(#lyn_req{path = Path} = Req, #{config := Cfg} = Project) ->
             case refuse(Req, Guard, Opts) of
                 {refused, Res} -> Res;
                 ok ->
+                    %% (what Sent Mail and Schedules show is kept while Studio is in use)
+                    lyn_activity:renew(Cfg),
                     case Path of
                         <<?PREFIX>> -> page_response(Req);
                         <<?PREFIX, "/">> -> page_response(Req);
@@ -116,6 +118,7 @@ actions() ->
         <<"impersonation/start">> => {mutation, fun impersonate_start/2},
         <<"impersonation/stop">> => {mutation, fun(_, _) -> lyn_auth:stop_impersonating(), json(impersonation_state(#{<<"ok">> => true})) end},
         <<"env/reveal">> => {mutation, fun env_reveal/2},
+        <<"db/connections">> => {read, fun db_connections/2},
         <<"db/tables">> => {read, fun db_tables/2},
         <<"db/rows">> => {read, fun db_rows/2},
         <<"db/query">> => {mutation, fun db_query/2},
@@ -126,9 +129,17 @@ actions() ->
         <<"queue/work">> => {mutation, fun queue_work/2},
         <<"queue/retry">> => {mutation, fun queue_retry/2},
         <<"queue/forget">> => {mutation, fun queue_forget/2},
+        %% What the app sends to people: only for Studio's own page
+        <<"live">> => {call, fun live/2},
+        <<"live/send">> => {mutation, fun live_send/2},
+        <<"schedules">> => {read, fun schedules/2},
+        <<"schedules/run">> => {mutation, fun schedules_run/2},
+        <<"mail">> => {call, fun mail/2},
+        <<"mail/message">> => {call, fun mail_message/2},
+        <<"mail/clear">> => {mutation, fun mail_clear/2},
         <<"cache">> => {read, fun cache/2},
         <<"cache/forget">> => {mutation, fun cache_forget/2},
-        <<"cache/flush">> => {mutation, fun(_, _) -> json(#{<<"ok">> => lyn_cache:flush() =:= ok}) end},
+        <<"cache/flush">> => {mutation, fun(_, _) -> cache_done(lyn_cache:try_flush()) end},
         <<"profiler">> => {read, fun(_, _) -> json(#{<<"entries">> => lyn_profiler:entries()}) end},
         <<"profiler/clear">> => {mutation, fun(_, _) -> lyn_profiler:clear(), json(#{<<"ok">> => true}) end},
         <<"ui/catalog">> => {read, fun ui_catalog/2},
@@ -145,8 +156,16 @@ actions() ->
         <<"diagnostics">> => {read, fun diagnostics/2}
     }.
 
+%% The actions there are: no mail is kept in production, so nothing asks for it there
+available(Action, #{config := Cfg}) ->
+    case binary:split(Action, <<"/">>) of
+        [<<"mail">> | _] ->
+            case lyn_config:is_prod(Cfg) of true -> error; false -> maps:find(Action, actions()) end;
+        _ -> maps:find(Action, actions())
+    end.
+
 api(Action, Req, Project) ->
-    case maps:find(Action, actions()) of
+    case available(Action, Project) of
         error -> error_json(<<"Unknown studio endpoint">>, 404);
         {ok, {Kind, Fun}} ->
             case check(Kind, Req) of
@@ -158,12 +177,16 @@ api(Action, Req, Project) ->
                         throw:{bad_request, Status, Msg} -> error_json(Msg, Status);
                         throw:{lyn_compile_error, Err} -> error_json(lyn_compile_error:format(Err), 500);
                         Class:Reason:Stack ->
-                            logger:error("Lyn Studio ~ts failed: ~p:~p~n~p", [Action, Class, Reason, Stack]),
-                            error_json(unicode:characters_to_binary(io_lib:format("~0tp", [Reason])), 500)
+                            logger:error("Lyn Studio ~ts failed: ~ts~n~p", [Action, lyn_mask:reason(Class, Reason), [{M, F, arity(A), L} || {M, F, A, L} <- Stack]]),
+                            error_json(lyn_mask:reason(Reason), 500)
                     end;
                 {refused, Res} -> Res
             end
     end.
+
+%% (a stack holds the arguments of the call that failed: a password may be among them)
+arity(Args) when is_list(Args) -> length(Args);
+arity(Arity) -> Arity.
 
 %% (refuse/3 has checked Host, Origin and a cross-site Sec-Fetch-Site for every request already)
 check(read, _Req) -> ok;
@@ -221,7 +244,7 @@ overview(_Req, #{config := Cfg} = Project) ->
         <<"refreshMs">> => round(RefreshMs * 100) / 100,
         <<"env">> => lyn_config:env_masked(),
         <<"framework">> => lyn_port_info:framework(),
-        <<"features">> => lyn_port_info:studio_features(),
+        <<"features">> => lyn_port_info:studio_features(Cfg),
         <<"text">> => lyn_port_info:studio_text()
     }).
 
@@ -403,99 +426,221 @@ env_reveal(Req, _Project) ->
 %% ---------------------------------------------------------------------------------------------
 %% Database
 
-need_db() ->
-    lyn_db:is_connected() orelse lyn_dev_json:refuse(400, <<"Database is not connected">>).
+need_db() -> need_db(default).
+
+need_db(default) -> lyn_db:is_connected() orelse lyn_dev_json:refuse(400, <<"Database is not connected">>);
+need_db(_) -> true.
 
 %% A query or a migration opens lyn.json's database (making the file), as the app's first query would
-open_db(#lyn_config{db_path = Path} = Cfg) ->
-    lyn_db:is_connected() orelse begin {ok, _} = lyn_db:connect(lyn_config:resolve_path(Cfg, Path)), true end.
+open_db(default, #lyn_config{db_path = Path} = Cfg) ->
+    lyn_db:is_connected() orelse begin {ok, _} = lyn_db:connect(lyn_config:resolve_path(Cfg, Path)), true end;
+open_db(_, _) -> true.
 
-columns(Table) ->
+%% The connection that a request names in its query or body, by the names the app's connections have
+connection(Fields) ->
+    case lyn_dev_json:text(<<"connection">>, Fields) of
+        <<>> -> default;
+        Name ->
+            case lyn_db:registered(Name) of
+                {ok, Conn} -> Conn;
+                error -> lyn_dev_json:refuse(404, <<"No connection is called \"", (lyn_mask:cut(lyn_json:sanitize_utf8(Name), 100))/binary, "\"">>)
+            end
+    end.
+
+%% (from what is registered: nothing is opened to list them)
+db_connections(_Req, _Project) ->
+    Names = [lyn_db:to_text(C) || C <- lyn_db:connections()],
+    json(#{<<"default">> => case lyn_db:is_connected() of true -> <<"default">>; false -> null end,
+           <<"connections">> => [#{<<"name">> => N, <<"driver">> => <<"sqlite">>} || N <- Names]}).
+
+columns(Conn, Table) ->
     [#{<<"name">> => maps:get(<<"name">>, C), <<"type">> => maps:get(<<"type">>, C, <<>>),
        <<"nullable">> => maps:get(<<"notnull">>, C, 0) =:= 0, <<"default">> => maps:get(<<"dflt_value">>, C, null),
-       <<"pk">> => maps:get(<<"pk">>, C, 0) > 0} || C <- lyn_db:query(<<"PRAGMA table_info(", (quote(Table))/binary, ")">>, [])].
+       <<"pk">> => maps:get(<<"pk">>, C, 0) > 0} || C <- lyn_db:query(Conn, <<"PRAGMA table_info(", (quote(Table))/binary, ")">>, [])].
 
-count(Table) ->
-    #{<<"n">> := N} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM ", (quote(Table))/binary>>, []),
+count(Conn, Table) ->
+    [#{<<"n">> := N}] = lyn_db:query(Conn, <<"SELECT COUNT(*) AS n FROM ", (quote(Table))/binary>>, []),
     N.
 
 quote(Name) -> <<"\"", (binary:replace(Name, <<"\"">>, <<"\"\"">>, [global]))/binary, "\"">>.
 
-db_tables(_Req, _Project) ->
-    case lyn_db:is_connected() of
+db_tables(#lyn_req{query = Q}, _Project) ->
+    Conn = connection(Q),
+    case Conn =/= default orelse lyn_db:is_connected() of
         false -> json(#{<<"connected">> => false, <<"tables">> => []});
         true ->
             json(#{<<"connected">> => true, <<"driver">> => <<"sqlite">>,
-                   <<"tables">> => [table_info(T) || T <- lyn_db:tables()]})
+                   <<"tables">> => [table_info(Conn, T) || T <- lyn_db:tables(Conn)]})
     end.
 
-%% One table that can't be read (a missing extension, a damaged page) doesn't hide the others
-table_info(T) ->
-    try #{<<"name">> => T, <<"rows">> => count(T), <<"columns">> => columns(T)}
-    catch error:{sql_error, _, Msg, _} -> #{<<"name">> => T, <<"rows">> => null, <<"columns">> => [], <<"error">> => to_text(Msg)}
+%% One table that can't be read (a missing extension, a damaged page) doesn't hide the others. Only the default
+%% connection's rows are counted: another one may be a reporting database with tables of billions.
+table_info(Conn, T) ->
+    try #{<<"name">> => T, <<"rows">> => case Conn of default -> count(Conn, T); _ -> null end, <<"columns">> => columns(Conn, T)}
+    catch error:{sql_error, _, _, _} = Why -> #{<<"name">> => T, <<"rows">> => null, <<"columns">> => [], <<"error">> => lyn_mask:reason(Why)}
     end.
 
 db_rows(#lyn_req{query = Q}, _Project) ->
-    need_db(),
+    Conn = connection(Q),
+    need_db(Conn),
     Table = maps:get(<<"table">>, Q, <<>>),
-    lists:member(Table, lyn_db:tables()) orelse lyn_dev_json:refuse(404, <<"Unknown table">>),
+    lists:member(Table, lyn_db:tables(Conn)) orelse lyn_dev_json:refuse(404, <<"Unknown table">>),
     Page = max(1, int(maps:get(<<"page">>, Q, <<"1">>), 1)),
     PerPage = max(1, min(100, int(maps:get(<<"perPage">>, Q, <<"25">>), 25))),
-    Total = count(Table),
+    Total = count(Conn, Table),
     Last = max(1, (Total + PerPage - 1) div PerPage),
-    Items = lyn_db:query(<<"SELECT * FROM ", (quote(Table))/binary, " LIMIT ? OFFSET ?">>, [PerPage, (Page - 1) * PerPage]),
+    Items = lyn_db:query(Conn, <<"SELECT * FROM ", (quote(Table))/binary, " LIMIT ? OFFSET ?">>, [PerPage, (Page - 1) * PerPage]),
     json(#{<<"items">> => [lyn_dev_json:row(I) || I <- Items], <<"total">> => Total, <<"page">> => Page, <<"perPage">> => PerPage,
-           <<"lastPage">> => Last, <<"hasMore">> => Page < Last, <<"columns">> => columns(Table)}).
+           <<"lastPage">> => Last, <<"hasMore">> => Page < Last, <<"columns">> => columns(Conn, Table)}).
 
 db_query(Req, #{config := Cfg}) ->
-    open_db(Cfg),
     Body = lyn_dev_json:body(Req),
+    Conn = connection(Body),
     Sql = lyn_dev_json:trimmed(<<"sql">>, Body),
     AllowWrite = lyn_dev_json:flag(<<"allowWrite">>, Body),
     Sql =:= <<>> andalso lyn_dev_json:refuse(400, <<"SQL query is required">>),
+    open_db(Conn, Cfg),
     T0 = erlang:monotonic_time(microsecond),
     Ms = fun() -> round((erlang:monotonic_time(microsecond) - T0) / 10) / 100 end,
     case lyn_sql_guard:problem(Sql) of
         undefined ->
-            #{rows := Rows, count := Count} = run_sql(fun() -> lyn_sql_guard:read(Sql) end),
+            #{rows := Rows, count := Count} = run_sql(fun() -> lyn_sql_guard:read(Conn, Sql) end),
             json(#{<<"type">> => <<"select">>, <<"rows">> => [lyn_dev_json:row(R) || R <- Rows], <<"count">> => Count, <<"durationMs">> => Ms()});
         Why when not AllowWrite ->
             error_json(<<"Not run, because ", Why/binary, ". To run it anyway, enable \"Allow write queries\"">>, 403);
         _ ->
-            Affected = run_sql(fun() -> maps:get(changes, lyn_db:execute(Sql, [])) end),
+            Affected = run_sql(fun() -> maps:get(changes, lyn_db:execute(Conn, Sql, [])) end),
             json(#{<<"type">> => <<"statement">>, <<"affected">> => Affected, <<"durationMs">> => Ms()})
     end.
 
 run_sql(Fun) ->
     try Fun()
-    catch error:{sql_error, _Code, Msg, _} -> lyn_dev_json:refuse(400, to_text(Msg))
+    catch error:{sql_error, _Code, _Msg, _} = Why -> lyn_dev_json:refuse(400, lyn_mask:reason(Why))
     end.
 
 migrations_dir(Cfg) -> lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir).
 
-migration_status(Cfg) ->
-    Files = [maps:get(name, M) || M <- lyn_migrator:status(migrations_dir(Cfg))],
-    Ran = maps:from_list([{N, R} || #{<<"name">> := N} = R <- lyn_db:query(<<"SELECT name, batch, ran_at FROM lyn_migrations ORDER BY id">>, [])]),
+%% (a look at them compiles no file and makes no table)
+migration_status(Conn, Cfg) ->
+    Files = lyn_migrator:names(migrations_dir(Cfg)),
+    Ran = maps:from_list([{N, R} || #{<<"name">> := N} = R <- lyn_migrator:ran(Conn)]),
     [case maps:find(N, Ran) of
          {ok, R} -> #{<<"migration">> => N, <<"status">> => <<"ran">>, <<"batch">> => maps:get(<<"batch">>, R), <<"ran_at">> => maps:get(<<"ran_at">>, R)};
          error -> #{<<"migration">> => N, <<"status">> => <<"pending">>, <<"batch">> => null, <<"ran_at">> => null}
      end || N <- lists:usort(Files ++ maps:keys(Ran))].
 
-migrations(_Req, #{config := Cfg}) ->
-    case lyn_db:is_connected() of
+%% Migrations in Erlang call lyn_db themselves, which is the default connection. Nothing stands in for that, as another
+%% request may be using it: with one of them in the folder, Studio runs none on another connection.
+runnable(default, _) -> true;
+runnable(_, Cfg) -> lyn_migrator:portable(migrations_dir(Cfg)).
+
+need_runnable(Conn, Cfg) ->
+    runnable(Conn, Cfg) orelse lyn_dev_json:refuse(422, <<"This app's migrations run on the default connection only">>).
+
+migrations(#lyn_req{query = Q}, #{config := Cfg}) ->
+    Conn = connection(Q),
+    case Conn =/= default orelse lyn_db:is_connected() of
         false -> json(#{<<"connected">> => false, <<"migrations">> => []});
-        true -> json(#{<<"connected">> => true, <<"directory">> => migrations_dir(Cfg), <<"migrations">> => migration_status(Cfg)})
+        true -> json(#{<<"connected">> => true, <<"directory">> => migrations_dir(Cfg), <<"runnable">> => runnable(Conn, Cfg),
+                       <<"migrations">> => migration_status(Conn, Cfg)})
     end.
 
-migrations_run(_Req, #{config := Cfg}) ->
-    open_db(Cfg),
-    #{applied := Applied} = lyn_migrator:migrate(migrations_dir(Cfg)),
-    json(#{<<"ok">> => true, <<"applied">> => Applied, <<"migrations">> => migration_status(Cfg)}).
+migrations_run(Req, #{config := Cfg}) ->
+    Conn = connection(lyn_dev_json:body(Req)),
+    need_runnable(Conn, Cfg),
+    open_db(Conn, Cfg),
+    #{applied := Applied} = lyn_migrator:migrate(Conn, migrations_dir(Cfg)),
+    json(#{<<"ok">> => true, <<"applied">> => Applied, <<"migrations">> => migration_status(Conn, Cfg)}).
 
-migrations_rollback(_Req, #{config := Cfg}) ->
-    need_db(),
-    #{rolled_back := Rolled} = lyn_migrator:rollback(migrations_dir(Cfg), 1),
-    json(#{<<"ok">> => true, <<"rolledBack">> => Rolled, <<"migrations">> => migration_status(Cfg)}).
+migrations_rollback(Req, #{config := Cfg}) ->
+    Conn = connection(lyn_dev_json:body(Req)),
+    need_runnable(Conn, Cfg),
+    need_db(Conn),
+    #{rolled_back := Rolled} = lyn_migrator:rollback(Conn, migrations_dir(Cfg), 1),
+    json(#{<<"ok">> => true, <<"rolledBack">> => Rolled, <<"migrations">> => migration_status(Conn, Cfg)}).
+
+%% ---------------------------------------------------------------------------------------------
+%% Activity: the Live Hub, scheduled tasks, sent mail. (This port has no durable workflows and no tracing.)
+
+-define(PAYLOAD_SHOWN, 8192).
+-define(PAYLOAD_SENT, 65536).
+-define(PAYLOAD_DEPTH, 512).
+
+live(_Req, _Project) ->
+    #{transport := Transport, channels := Channels, events := Events} = lyn_live:overview(#{events => 50, channels => 200}),
+    json(#{
+        <<"transport">> => Transport, <<"scope">> => <<"process">>, <<"history">> => <<"all">>, <<"payloads">> => true, <<"error">> => null,
+        <<"channels">> => [#{<<"name">> => N, <<"pattern">> => P, <<"subscribers">> => S} || {N, P, S} <- Channels],
+        <<"events">> => [#{<<"id">> => Id, <<"channel">> => C, <<"event">> => null, <<"payload">> => payload_text(P), <<"createdAt">> => Ts div 1000}
+                         || #{<<"id">> := Id, <<"channel">> := C, <<"payload">> := P, <<"ts">> := Ts} <- Events]
+    }).
+
+%% The JSON that a page following the channel gets
+payload_text(Payload) ->
+    Text = try lyn_json:encode(Payload) catch error:_ -> unicode:characters_to_binary(io_lib:format("~0tp", [Payload])) end,
+    {Shown, _} = lyn_mask:start(Text, ?PAYLOAD_SHOWN),
+    Shown.
+
+live_send(Req, _Project) ->
+    Body = lyn_dev_json:body(Req),
+    Channel = lyn_dev_json:trimmed(<<"channel">>, Body),
+    Text = lyn_dev_json:text(<<"payload">>, Body),
+    Channel =:= <<>> andalso lyn_dev_json:refuse(400, <<"A channel is required">>),
+    lyn_live:pattern(Channel) andalso
+        lyn_dev_json:refuse(422, <<"\"", (lyn_mask:cut(Channel, 100))/binary, "\" stands for many channels: write the name of one">>),
+    byte_size(Text) > ?PAYLOAD_SENT andalso lyn_dev_json:refuse(422, <<"\"payload\" is longer than 64 KiB">>),
+    _ = lyn_live:publish(Channel, sent_payload(lyn_bytes:trim(Text))),
+    json(#{<<"ok">> => true, <<"registered">> => lyn_live:registered(Channel)}).
+
+sent_payload(<<>>) -> null;
+sent_payload(Text) ->
+    case lyn_json:within_depth(Text, ?PAYLOAD_DEPTH) andalso lyn_json:decode_safe(Text) of
+        {ok, Payload} -> Payload;
+        _ -> lyn_dev_json:refuse(422, <<"\"payload\" isn't valid JSON">>)
+    end.
+
+schedules(_Req, #{config := Cfg}) ->
+    Prod = lyn_config:is_prod(Cfg),
+    Runs = case Prod of true -> #{}; false -> lyn_activity:runs(lyn_activity:dir(Cfg)) end,
+    Now = erlang:system_time(second),
+    json(#{<<"scope">> => case Prod of true -> <<"process">>; false -> <<"shared">> end,
+           <<"tasks">> => [begin
+                               Known = maps:get(lyn_activity:task_key(Name), Runs, #{running => false, last => null}),
+                               #{<<"id">> => Name, <<"name">> => Name, <<"description">> => Description, <<"expression">> => lyn_json:sanitize_utf8(Cron),
+                                 <<"timezone">> => <<"UTC">>, <<"problem">> => lyn_schedule:problem(Cron), <<"nextRun">> => lyn_schedule:next_run(Cron, Now),
+                                 %% (in production nothing notes that a task runs)
+                                 <<"running">> => case Prod of true -> null; false -> maps:get(running, Known) end,
+                                 <<"lastRun">> => maps:get(last, Known)}
+                           end || #{name := Name, cron := Cron, description := Description} <- lyn_schedule:tasks()]}).
+
+schedules_run(Req, #{config := Cfg}) ->
+    Id = lyn_dev_json:id(lyn_dev_json:body(Req)),
+    Id =:= null andalso lyn_dev_json:refuse(400, <<"An id is required">>),
+    case [N || #{name := N} <- lyn_schedule:tasks(), lyn_dev_json:same_id(N, Id)] of
+        [] -> error_json(<<"No task has this id">>, 404);
+        [Name | _] ->
+            #{status := Status, ms := Ms, error := Error} = lyn_run_now:run(Cfg, Name),
+            json(#{<<"ok">> => Status =:= ran orelse Status =:= running, <<"status">> => atom_to_binary(Status), <<"durationMs">> => Ms, <<"error">> => Error})
+    end.
+
+mail(_Req, #{config := Cfg}) ->
+    json(#{<<"scope">> => <<"shared">>,
+           <<"messages">> => [maps:with([<<"id">>, <<"sentAt">>, <<"to">>, <<"recipients">>, <<"subject">>, <<"transport">>, <<"status">>, <<"error">>], M)
+                              || M <- lyn_activity:mails(lyn_activity:dir(Cfg))]}).
+
+mail_message(#lyn_req{query = Q}, #{config := Cfg}) ->
+    case lyn_dev_json:text(<<"id">>, Q) of
+        <<>> -> error_json(<<"An id is required">>, 400);
+        Id ->
+            case lyn_activity:mail(lyn_activity:dir(Cfg), Id) of
+                undefined -> error_json(<<"This mail is no longer kept">>, 404);
+                Mail -> json(Mail)
+            end
+    end.
+
+mail_clear(_Req, #{config := Cfg}) ->
+    lyn_activity:clear_mails(lyn_activity:dir(Cfg)),
+    json(#{<<"ok">> => true}).
 
 %% ---------------------------------------------------------------------------------------------
 %% Queue and cache
@@ -573,14 +718,18 @@ cache(_Req, _Project) ->
     Base = #{<<"store">> => lyn_cache:store(), <<"now">> => erlang:system_time(second)},
     case lyn_cache:entries(200) of
         {ok, Entries} -> json(Base#{<<"listed">> => true, <<"error">> => null, <<"entries">> => Entries});
+        {error, Why} -> json(Base#{<<"listed">> => false, <<"entries">> => [], <<"error">> => lyn_mask:reason(Why)});
         unlisted -> json(Base#{<<"listed">> => false, <<"entries">> => [], <<"error">> => null})
     end.
 
 cache_forget(Req, _Project) ->
     case lyn_dev_json:text(<<"key">>, lyn_dev_json:body(Req)) of
         <<>> -> error_json(<<"Missing key">>, 422);
-        Key -> json(#{<<"ok">> => lyn_cache:forget(Key) =:= ok})
+        Key -> cache_done(lyn_cache:try_forget(Key))
     end.
+
+cache_done(ok) -> json(#{<<"ok">> => true});
+cache_done({error, Why}) -> error_json(lyn_mask:reason(Why), 500).
 
 %% ---------------------------------------------------------------------------------------------
 %% UI kit, shared components, CRUD generator
@@ -645,7 +794,7 @@ ui_remote_demo(#lyn_req{query = Q}, _Project) ->
         Answer(lyn_remote_demo:render(Component, DemoSource, Title), 200, <<"text/html">>)
     catch
         throw:{bad_request, Status, Message} -> Answer(Message, Status, <<"text/plain">>);
-        error:{ui_kit, Message} -> Answer(Message, 500, <<"text/plain">>)
+        error:{ui_kit, Message} -> Answer(lyn_mask:message(Message), 500, <<"text/plain">>)
     end.
 
 ui_remote_install(Req, #{config := Cfg}) ->
@@ -728,18 +877,24 @@ ui_install(Req, #{config := Cfg}) ->
     end.
 
 diagnostics(_Req, #{config := Cfg}) ->
-    #{total := Total, errors := Errors} = lyn_project:check_all(Cfg),
-    json(#{<<"files">> => Total,
-           <<"problems">> => [#{<<"message">> => to_text(maps:get(message, E, <<>>)), <<"file">> => rel(Cfg, to_bin(maps:get(file, E, F))),
-                                <<"line">> => maps:get(line, E, 0), <<"column">> => maps:get(column, E, 0)} || {F, E} <- Errors]}).
+    #{total := Total, files := Files, errors := Errors} = lyn_project:check_all(Cfg),
+    Problems = [#{<<"message">> => lyn_mask:secrets(to_text(maps:get(message, E, <<>>))), <<"file">> => rel(Cfg, to_bin(maps:get(file, E, F))),
+                  <<"line">> => maps:get(line, E, 0), <<"column">> => maps:get(column, E, 0)} || {F, E} <- Errors],
+    %% One row for each file, and one for any other that a problem names (lyn.json, app/bootstrap.erl)
+    Counts = lists:foldl(fun(#{<<"file">> := F}, Acc) -> maps:update_with(F, fun(N) -> N + 1 end, 1, Acc) end,
+                         maps:from_list([{rel(Cfg, F), 0} || F <- Files]), Problems),
+    Checked = lists:sort(fun({F1, N1}, {F2, N2}) -> {-N1, F1} =< {-N2, F2} end, maps:to_list(Counts)),
+    json(#{<<"files">> => Total, <<"problems">> => Problems,
+           <<"checked">> => [#{<<"file">> => F, <<"errors">> => N, <<"warnings">> => 0} || {F, N} <- Checked]}).
 
 %% ---------------------------------------------------------------------------------------------
 
 json(Map) ->
     lyn_response:new(lyn_json:encode(Map), 200, headers()).
 
+%% (every message goes through the one function that takes secrets out)
 error_json(Msg, Status) ->
-    lyn_response:new(lyn_json:encode(#{<<"error">> => Msg}), Status, headers()).
+    lyn_response:new(lyn_json:encode(#{<<"error">> => lyn_mask:message(Msg)}), Status, headers()).
 
 headers() ->
     #{<<"content-type">> => <<"application/json; charset=utf-8">>, <<"cache-control">> => <<"no-store">>,

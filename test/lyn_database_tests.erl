@@ -213,7 +213,7 @@ old_table_at_once_test() ->
         [begin
              ok = lyn_db:exec_raw(<<"DROP TABLE IF EXISTS lyn_jobs; CREATE TABLE lyn_jobs (id INTEGER PRIMARY KEY, queue TEXT, job TEXT, payload TEXT, unique_key TEXT, status TEXT, attempts INTEGER, "
                                     "max_attempts INTEGER, progress INTEGER, progress_msg TEXT, available_at INTEGER, leased_until INTEGER, last_error TEXT, created_at TEXT)">>),
-             Refs = [element(2, spawn_monitor(fun() -> [] = lyn_queue:list() end)) || _ <- lists:seq(1, 16)],
+             Refs = [element(2, spawn_monitor(fun() -> lyn_queue:ensure_table() end)) || _ <- lists:seq(1, 16)],
              ?assertEqual([normal], lists:usort([receive {'DOWN', R, _, _, Why} -> Why end || R <- Refs])),
              ?assertMatch({_, _, _}, column(<<"lyn_jobs">>, <<"last_trace">>))
          end || _ <- lists:seq(1, 10)]
