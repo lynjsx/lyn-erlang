@@ -1,0 +1,444 @@
+-module(lyn_studio_edge_tests).
+-include_lib("eunit/include/eunit.hrl").
+-include("lyn.hrl").
+-compile(nowarn_update_literal).
+
+%% Studio on the edges: bodies that aren't what they should be, names and values that aren't plain ASCII, no
+%% database, big tables, the same action twice, paths that try to leave the project, production.
+
+-define(STUDIO, #{<<"x-lyn-studio">> => <<"1">>}).
+
+app_files() ->
+    #{
+        "lyn.json" => <<"{\"name\": \"Edge\", \"sources\": [\"ui\"], \"database\": \"database/app.sqlite\", "
+                        "\"services\": {\"billing\": \"http://127.0.0.1:9\", \"search\": {\"url\": \"http://127.0.0.1:8\"}}}">>,
+        "ui/pages/layout.lyne" => <<"-module(edge_layout).\n-layout.\nlayout(#{<<\"children\">> := C}) -> <div>{C}</div>.\n">>,
+        "ui/pages/index.lyne" => <<"
+-module(edge_index).
+-page(\"/\").
+-auth(true).
+-rate_limit({30, 60}).
+index() ->
+    N = state(0),
+    <main><button onClick={fun() -> N := hello(<<\"x\">>) end}>Hi</button></main>.
+
+-rpc.
+-middleware(edge_mw).
+hello(Name) when is_binary(Name) -> <<\"hi \", Name/binary>>.
+
+-rpc.
+-service(\"billing\").
+charge(Amount) -> Amount.
+">>,
+        "app/edge_mw.erl" => <<"-module(edge_mw).\n-export([call/2]).\ncall(Req, Next) -> Next(Req).\n">>,
+        "ui/api/files.lyne" => <<"
+-module(edge_files).
+-route({get, \"/files/*path\"}).
+file(P) -> P.
+
+-route({get, \"/items/:id::int\"}).
+-permission(<<\"items.read\">>).
+item(P) -> P.
+">>
+    }.
+
+with_app(Fun) -> with_app(app_files(), Fun).
+with_app(Files, Fun) ->
+    {ok, _} = application:ensure_all_started(lyn),
+    lyn_state:clear_req(),
+    try lyn_db:close() catch _:_ -> ok end,
+    %% A space in the folder's name too
+    Dir = lyn_test:tmp_dir("studio edge"),
+    maps:foreach(fun(F, Text) ->
+        Path = filename:join(Dir, F),
+        ok = filelib:ensure_dir(Path),
+        ok = file:write_file(Path, Text)
+    end, Files),
+    lyn_studio:configure(#{}),
+    try
+        Fun(lyn_test:new(Dir), Dir)
+    after
+        lyn_studio:configure(#{}),
+        try lyn_db:close() catch _:_ -> ok end,
+        os:cmd("chmod -R u+w '" ++ Dir ++ "'"),
+        file:del_dir_r(Dir)
+    end.
+
+connect(Dir) -> {ok, _} = lyn_db:connect(filename:join(Dir, "database/app.sqlite")).
+
+status(R) -> maps:get(status, R).
+json(R) -> maps:get(json, R).
+header(R, H) -> maps:get(H, maps:get(headers, R), undefined).
+err(R) -> maps:get(<<"error">>, json(R)).
+
+sget(C, Action) -> sget(C, Action, #{}).
+sget(C, Action, Headers) -> lyn_test:get(C, <<"/_lyn/studio/api/", Action/binary>>, #{headers => Headers}).
+spost(C, Action, Body) -> spost(C, Action, Body, ?STUDIO).
+spost(C, Action, Body, Headers) -> lyn_test:post_json(C, <<"/_lyn/studio/api/", Action/binary>>, Body, #{headers => Headers}).
+%% A raw body, as it arrives
+sraw(C, Action, Raw) ->
+    lyn_test:dispatch(C, <<"POST">>, <<"/_lyn/studio/api/", Action/binary>>, Raw,
+                      #{headers => ?STUDIO#{<<"content-type">> => <<"application/json">>}}).
+
+%% ---------------------------------------------------------------------------------------------
+%% The page and the guards
+
+page_paths_test() ->
+    with_app(fun(C, _) ->
+        ?assertEqual(200, status(lyn_test:get(C, <<"/_lyn/studio/">>))),
+        Post = lyn_test:post_json(C, <<"/_lyn/studio">>, #{}),
+        ?assertEqual(405, status(Post)),
+        ?assertEqual(<<"GET, HEAD">>, header(Post, <<"allow">>)),
+        ?assertEqual(404, status(lyn_test:get(C, <<"/_lyn/studio/other">>))),
+        %% A call and a frame from another origin
+        ?assertEqual(403, status(sget(C, <<"ui/remote">>, ?STUDIO#{<<"host">> => <<"localhost">>, <<"origin">> => <<"http://evil.example">>}))),
+        ?assertEqual(403, status(sget(C, <<"ui/remote/demo?file=a.lyne&demo=b.lyne">>,
+                                      #{<<"sec-fetch-site">> => <<"same-origin">>, <<"host">> => <<"localhost">>, <<"origin">> => <<"http://evil.example">>}))),
+        %% An Origin of "null" (a sandboxed frame, a file) is no other site's: the contract lets it through
+        ?assertEqual(200, status(sget(C, <<"overview">>, #{<<"host">> => <<"localhost">>, <<"origin">> => <<"null">>})))
+    end).
+
+production_has_no_studio_test() ->
+    Files = (app_files())#{"lyn.json" => <<"{\"env\": \"production\", \"studio\": true, \"secret\": \"0123456789abcdef0123456789abcdef\"}">>},
+    with_app(Files, fun(C, _) ->
+        [?assertEqual({A, 403}, {A, status(sget(C, A))}) || A <- [<<"overview">>, <<"routes">>, <<"db/tables">>, <<"env/reveal">>]],
+        ?assertEqual(403, status(lyn_test:get(C, <<"/_lyn/studio">>))),
+        %% A guard alone doesn't open it in production, nor in_production without a guard
+        lyn_studio:configure(#{guard => fun(_) -> true end}),
+        ?assertEqual(403, status(sget(C, <<"overview">>))),
+        lyn_studio:configure(#{in_production => true}),
+        ?assertEqual(403, status(sget(C, <<"overview">>))),
+        lyn_studio:configure(#{in_production => true, guard => fun(_) -> true end}),
+        ?assertEqual(200, status(sget(C, <<"overview">>))),
+        %% A guard that crashes lets nobody in
+        lyn_studio:configure(#{in_production => true, guard => fun(_) -> error(boom) end}),
+        ?assertEqual(403, status(sget(C, <<"overview">>)))
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% Bodies
+
+bodies_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        %% Not JSON, empty, null, a list, wrong types: an answer that says what is missing, never a crash
+        [begin
+             R = sraw(C, Action, Raw),
+             ?assertEqual({Action, Raw, Want}, {Action, Raw, status(R)}),
+             ?assertMatch(#{<<"error">> := <<_/binary>>}, json(R))
+         end || {Action, Raw, Want} <- [
+             {<<"db/query">>, <<"{">>, 400}, {<<"db/query">>, <<>>, 400}, {<<"db/query">>, <<"null">>, 400},
+             {<<"db/query">>, <<"[1,2]">>, 400}, {<<"db/query">>, <<"{\"sql\": 5}">>, 400}, {<<"db/query">>, <<"{\"sql\": \"  \"}">>, 400},
+             {<<"cache/forget">>, <<"{\"key\": null}">>, 422}, {<<"cache/forget">>, <<"{\"key\": 7}">>, 422},
+             {<<"env/reveal">>, <<"{\"key\": []}">>, 404}, {<<"env/reveal">>, <<"{}">>, 404},
+             {<<"impersonation/start">>, <<"{\"id\": null}">>, 400}, {<<"impersonation/start">>, <<"{\"email\": 5}">>, 400},
+             {<<"queue/retry">>, <<"{\"id\": \"abc\"}">>, 400}, {<<"queue/forget">>, <<"{\"id\": -1}">>, 400},
+             {<<"ui/add">>, <<"{\"name\": \"\"}">>, 400}, {<<"ui/add">>, <<"{\"name\": \"NoSuchThing\"}">>, 400},
+             {<<"ui/crud">>, <<"{}">>, 400}, {<<"ui/crud">>, <<"{\"model\": \"../etc\"}">>, 400},
+             {<<"ui/export">>, <<"{}">>, 400}, {<<"ui/install">>, <<"{\"bundle\": \"\"}">>, 400},
+             {<<"ui/install">>, <<"{\"bundle\": \"not json\"}">>, 400}, {<<"ui/install">>, <<"{\"bundle\": \"{\\\"schema\\\": \\\"other\\\"}\"}">>, 400},
+             {<<"ui/remote/install">>, <<"{}">>, 400}]],
+        %% A big body: the server's own limit (maxBodyBytes) refuses it before Studio sees it; Studio itself takes it
+        Big = binary:copy(<<"x">>, 2000000),
+        ?assertEqual(422, status(spost(C, <<"cache/forget">>, #{<<"other">> => Big})))
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% No database, empty and odd tables
+
+no_database_test() ->
+    with_app(fun(C, _) ->
+        ?assertMatch(#{<<"connected">> := false, <<"tables">> := []}, json(sget(C, <<"db/tables">>))),
+        ?assertEqual(400, status(sget(C, <<"db/rows?table=x">>))),
+        ?assertMatch(#{<<"connected">> := false, <<"migrations">> := []}, json(sget(C, <<"migrations">>))),
+        ?assertMatch(#{<<"connected">> := false, <<"initialized">> := false, <<"stats">> := null, <<"jobs">> := []}, json(sget(C, <<"queue">>))),
+        [?assertEqual({A, 400}, {A, status(spost(C, A, #{<<"all">> => true}))}) || A <- [<<"queue/work">>, <<"queue/retry">>, <<"queue/forget">>, <<"migrations/rollback">>]],
+        ?assertMatch(#{<<"dbConnected">> := false, <<"dbDriver">> := null, <<"tablesCount">> := 0}, json(sget(C, <<"overview">>))),
+        ?assertMatch(#{<<"tables">> := []}, json(sget(C, <<"ui/catalog">>))),
+        ?assertMatch(#{<<"accounts">> := []}, json(sget(C, <<"impersonation">>)))
+    end).
+
+%% No pages, no .env, nothing in the cache
+empty_app_test() ->
+    with_app(#{"lyn.json" => <<"{}">>}, fun(C, _) ->
+        O = json(sget(C, <<"overview">>)),
+        ?assertMatch(#{<<"pagesCount">> := 0, <<"componentsCount">> := 0, <<"env">> := _}, O),
+        ?assertMatch(#{<<"pages">> := [], <<"endpoints">> := [], <<"serverFunctions">> := _}, json(sget(C, <<"routes">>))),
+        ?assertMatch(#{<<"components">> := [], <<"problems">> := []}, json(sget(C, <<"graph">>))),
+        lyn_cache:flush(),
+        ?assertMatch(#{<<"listed">> := true, <<"entries">> := [], <<"error">> := null}, json(sget(C, <<"cache">>))),
+        ?assertMatch(#{<<"files">> := 0, <<"problems">> := []}, json(sget(C, <<"diagnostics">>)))
+    end).
+
+odd_tables_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        %% Names with quotes, emoji, </script>, a newline; NULL and binary values; no primary key; numbers past 2^53
+        Odd = <<"we\"ird 🎉</script>\nname"/utf8>>,
+        Quoted = <<"\"", (binary:replace(Odd, <<"\"">>, <<"\"\"">>, [global]))/binary, "\"">>,
+        ok = lyn_db:exec_raw(<<"CREATE TABLE ", Quoted/binary, " (", Quoted/binary, " TEXT, n INTEGER, b BLOB)">>),
+        _ = lyn_db:execute(<<"INSERT INTO ", Quoted/binary, " VALUES (?, ?, ?)">>, [<<"\"quoted\" & <b>bold</b> ✓"/utf8>>, 9007199254740993, null]),
+        _ = lyn_db:execute(<<"INSERT INTO ", Quoted/binary, " VALUES (NULL, NULL, x'00ff10')">>, []),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE empty_one (a TEXT)">>),
+        Tables = maps:get(<<"tables">>, json(sget(C, <<"db/tables">>))),
+        [T] = [T || #{<<"name">> := N} = T <- Tables, N =:= Odd],
+        ?assertMatch(#{<<"rows">> := 2, <<"columns">> := [#{<<"name">> := Odd, <<"pk">> := false}, #{<<"name">> := <<"n">>}, #{<<"name">> := <<"b">>}]}, T),
+        ?assertMatch([#{<<"rows">> := 0}], [E || #{<<"name">> := <<"empty_one">>} = E <- Tables]),
+        Rows = sget(C, <<"db/rows?table=", (uri_string:quote(Odd))/binary>>),
+        ?assertEqual(200, status(Rows)),
+        %% The number keeps every digit in the JSON text (a browser reads it as a number, as the API says)
+        ?assertNotEqual(nomatch, binary:match(maps:get(body, Rows), <<"9007199254740993">>)),
+        #{<<"items">> := [R1, R2], <<"total">> := 2} = json(Rows),
+        ?assertEqual(<<"\"quoted\" & <b>bold</b> ✓"/utf8>>, maps:get(Odd, R1)),
+        ?assertEqual(null, maps:get(Odd, R2)),
+        ?assert(is_binary(maps:get(<<"b">>, R2))),
+        ?assertMatch(#{<<"items">> := [], <<"total">> := 0, <<"hasMore">> := false}, json(sget(C, <<"db/rows?table=empty_one">>))),
+        %% Paging: page and perPage as text that isn't a number, past the end, too big
+        ?assertMatch(#{<<"page">> := 1, <<"perPage">> := 25}, json(sget(C, <<"db/rows?table=empty_one&page=x&perPage=y">>))),
+        ?assertMatch(#{<<"perPage">> := 100}, json(sget(C, <<"db/rows?table=empty_one&perPage=1000">>))),
+        ?assertEqual(404, status(sget(C, <<"db/rows?table=nope%22">>))),
+        %% SQL with the odd name
+        ?assertMatch(#{<<"type">> := <<"select">>, <<"count">> := 2},
+                     json(spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT * FROM ", Quoted/binary>>}))),
+        %% An SQL mistake is the database's message, not a crash
+        Bad = spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT * FROM no_such_table">>}),
+        ?assertEqual(400, status(Bad)),
+        ?assertMatch(<<"no such table", _/binary>>, err(Bad)),
+        ?assertEqual(400, status(spost(C, <<"db/query">>, #{<<"sql">> => <<"DELETE FROM nothing_here">>, <<"allowWrite">> => true})))
+    end).
+
+more_than_200_rows_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE many (id INTEGER PRIMARY KEY, v TEXT)">>),
+        lyn_db:transaction(fun() -> [lyn_db:execute(<<"INSERT INTO many (v) VALUES (?)">>, [integer_to_binary(I)]) || I <- lists:seq(1, 250)] end),
+        Q = json(spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT * FROM many">>})),
+        ?assertMatch(#{<<"count">> := 250}, Q),
+        ?assertEqual(200, length(maps:get(<<"rows">>, Q))),
+        Page = json(sget(C, <<"db/rows?table=many&page=3&perPage=100">>)),
+        ?assertMatch(#{<<"total">> := 250, <<"page">> := 3, <<"lastPage">> := 3, <<"hasMore">> := false}, Page),
+        ?assertEqual(50, length(maps:get(<<"items">>, Page))),
+        ?assertMatch(#{<<"hasMore">> := true}, json(sget(C, <<"db/rows?table=many&page=1">>)))
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% The same action twice at once
+
+twice_at_once_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        ok = filelib:ensure_dir(filename:join(Dir, "database/migrations/x")),
+        ok = file:write_file(filename:join(Dir, "database/migrations/20260101000000_t.sql"), <<"CREATE TABLE t (id INTEGER);\n-- down\nDROP TABLE t;\n">>),
+        Self = self(),
+        Run = fun(Action, Body) ->
+            [spawn(fun() -> Self ! {done, status(spost(C, Action, Body))} end) || _ <- [1, 2]],
+            [receive {done, S} -> S after 20000 -> timeout end || _ <- [1, 2]]
+        end,
+        [S1, S2] = Run(<<"migrations/run">>, #{}),
+        ?assertEqual([200, 200], lists:sort([S1, S2])),
+        %% Applied once
+        ?assertMatch(#{<<"migrations">> := [#{<<"status">> := <<"ran">>, <<"batch">> := 1}]}, json(sget(C, <<"migrations">>))),
+        %% Adding the same kit component twice: one wins, the other is told the file is there
+        [A1, A2] = Run(<<"ui/add">>, #{<<"name">> => <<"Pagination">>}),
+        ?assertEqual([200, 400], lists:sort([A1, A2]))
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% Queue and cache
+
+queue_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        lyn_queue:ensure_table(),
+        ?assertMatch(#{<<"connected">> := true, <<"initialized">> := true}, json(sget(C, <<"queue">>))),
+        lyn_queue:register_handler(<<"edge_fails">>, fun(_) -> error(on_purpose) end),
+        lyn_queue:register_handler(<<"edge_works">>, fun(_) -> ok end),
+        lyn_queue:enqueue(<<"edge_fails">>, #{<<"n">> => 1}, #{max_attempts => 1}),
+        lyn_queue:enqueue(<<"edge_works">>, #{<<"emoji">> => <<"🎉"/utf8>>}),
+        Q = json(sget(C, <<"queue">>)),
+        ?assertMatch(#{<<"stats">> := #{<<"pending">> := 2}}, Q),
+        [keys([<<"id">>, <<"queue">>, <<"name">>, <<"payload">>, <<"attempts">>, <<"maxAttempts">>, <<"priority">>, <<"availableAt">>,
+               <<"reservedAt">>, <<"reservedBy">>, <<"uniqueKey">>, <<"lastError">>, <<"createdAt">>], J) || J <- maps:get(<<"jobs">>, Q)],
+        ?assertMatch(#{<<"processed">> := 2}, json(spost(C, <<"queue/work">>, #{<<"queue">> => <<" default , ">>, <<"maxJobs">> => <<"500">>}))),
+        #{<<"failed">> := [#{<<"id">> := FailedId}]} = json(sget(C, <<"queue">>)),
+        %% Retry it, twice: the second time it isn't failed any more
+        ?assertMatch(#{<<"ok">> := true, <<"retried">> := 1, <<"jobId">> := _}, json(spost(C, <<"queue/retry">>, #{<<"id">> => FailedId}))),
+        ?assertEqual(404, status(spost(C, <<"queue/retry">>, #{<<"id">> => integer_to_binary(FailedId)}))),
+        ?assertMatch(#{<<"processed">> := 1}, json(spost(C, <<"queue/work">>, #{}))),
+        #{<<"failed">> := [#{<<"id">> := F2}]} = json(sget(C, <<"queue">>)),
+        ?assertMatch(#{<<"ok">> := true, <<"removed">> := 1}, json(spost(C, <<"queue/forget">>, #{<<"id">> => F2}))),
+        ?assertMatch(#{<<"ok">> := false, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"id">> => F2}))),
+        ?assertMatch(#{<<"ok">> := true, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"all">> => true})))
+    end).
+
+keys(Keys, Map) -> [?assertEqual({K, true}, {K, maps:is_key(K, Map)}) || K <- Keys], ok.
+
+cache_test() ->
+    with_app(fun(C, Dir) ->
+        lyn_cache:flush(),
+        lyn_cache:put(<<"user:1 \"quoted\"">>, <<"secret value">>, 60),
+        lyn_cache:put(<<"plain 🎉"/utf8>>, 1),
+        Cache = sget(C, <<"cache">>),
+        ?assertMatch(#{<<"store">> := <<"EtsStore">>, <<"listed">> := true}, json(Cache)),
+        ?assertEqual([<<"plain 🎉"/utf8>>, <<"user:1 \"quoted\"">>], lists:sort([K || #{<<"key">> := K} <- maps:get(<<"entries">>, json(Cache))])),
+        %% Never the values
+        ?assertEqual(nomatch, binary:match(maps:get(body, Cache), <<"secret value">>)),
+        %% A file store lists its keys too
+        lyn_cache:use_driver({file, filename:join(Dir, "cache")}),
+        try
+            lyn_cache:put(<<"on disk">>, 1, 60),
+            ?assertMatch(#{<<"store">> := <<"FileStore">>, <<"entries">> := [#{<<"key">> := <<"on disk">>}]}, json(sget(C, <<"cache">>))),
+            ?assertMatch(#{<<"ok">> := true}, json(spost(C, <<"cache/forget">>, #{<<"key">> => <<"on disk">>})))
+        after lyn_cache:use_driver(ets) end,
+        lyn_cache:flush()
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% Routes, services, middlewares, impersonation, .env
+
+routes_and_middlewares_test() ->
+    with_app(fun(C0, _) ->
+        #{project := P0} = C0,
+        #{config := Cfg} = P0,
+        Mw = fun(Req, Next) -> Next(Req) end,
+        C = lyn_test:new(lyn_project:load(Cfg#lyn_config{middlewares = [Mw, {edge_mw, call}, edge_mw, "odd"]})),
+        R = json(sget(C, <<"routes">>)),
+        [Index] = [P || #{<<"path">> := <<"/">>} = P <- maps:get(<<"pages">>, R)],
+        ?assertMatch(#{<<"layouts">> := [<<"edge_layout:layout">>], <<"attributes">> := [<<"-auth(true)">>, <<"-rate_limit({30, 60})">>]}, Index),
+        ?assertMatch([#{<<"params">> := [<<"path">>]}], [E || #{<<"path">> := <<"/files/*path">>} = E <- maps:get(<<"endpoints">>, R)]),
+        ?assertMatch([#{<<"params">> := [<<"id">>], <<"attributes">> := [<<"-permission(<<\"items.read\">>)">>]}],
+                     [E || #{<<"path">> := <<"/items/:id::int">>} = E <- maps:get(<<"endpoints">>, R)]),
+        [Hello] = [F || #{<<"function">> := <<"edge_index:hello">>} = F <- maps:get(<<"serverFunctions">>, R)],
+        ?assertMatch(#{<<"signature">> := <<"edge_index:hello(Name :: string)">>, <<"callers">> := [<<"ui/pages/index.lyne">>],
+                       <<"params">> := [#{<<"name">> := <<"Name">>, <<"type">> := <<"string">>, <<"optional">> := false}],
+                       <<"attributes">> := [<<"-middleware(edge_mw)">>]}, Hello),
+        M = json(sget(C, <<"middlewares">>)),
+        [G1, G2, G3, G4] = maps:get(<<"global">>, M),
+        ?assertMatch(<<"fun ", _/binary>>, G1),
+        ?assertEqual({<<"edge_mw:call/2">>, <<"edge_mw">>, <<"\"odd\"">>}, {G2, G3, G4}),
+        ?assertMatch([#{<<"kind">> := <<"page">>, <<"protected">> := true}], [X || #{<<"target">> := <<"/">>} = X <- maps:get(<<"routes">>, M)]),
+        ?assertMatch([#{<<"kind">> := <<"rpc">>, <<"protected">> := false}], [X || #{<<"symbol">> := <<"edge_index:hello">>} = X <- maps:get(<<"routes">>, M)])
+    end).
+
+services_test() ->
+    with_app(fun(C, _) ->
+        os:putenv("LYN_SERVICE_NAME", "shop"),
+        S = try json(sget(C, <<"services">>)) after os:unsetenv("LYN_SERVICE_NAME") end,
+        ?assertMatch(#{<<"self">> := <<"shop">>}, S),
+        ?assertMatch([#{<<"name">> := <<"billing">>, <<"url">> := <<"http://127.0.0.1:9">>, <<"prefixes">> := [<<"edge_index:charge">>], <<"signed">> := true},
+                      #{<<"name">> := <<"search">>, <<"url">> := <<"http://127.0.0.1:8">>, <<"prefixes">> := []}], maps:get(<<"services">>, S)),
+        ?assertMatch(#{<<"self">> := <<"Edge">>}, json(sget(C, <<"services">>)))
+    end).
+
+impersonation_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT, role TEXT)">>),
+        _ = lyn_db:execute(<<"INSERT INTO users VALUES (1, 'Zoë 🎉', 'Zoe@Example.com', 'HASH', 'admin'), (9007199254740993, 'Big', 'big@example.com', 'HASH', 'member')">>, []),
+        I = sget(C, <<"impersonation">>),
+        ?assertEqual(nomatch, binary:match(maps:get(body, I), <<"HASH">>)),
+        ?assertEqual(2, length(maps:get(<<"accounts">>, json(I)))),
+        %% By email, whatever its case; by id as text; an id not in the table
+        ?assertMatch(#{<<"ok">> := true, <<"isImpersonating">> := true, <<"currentUser">> := #{<<"id">> := 1}},
+                     json(spost(C, <<"impersonation/start">>, #{<<"email">> => <<"zoe@example.com">>}))),
+        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := 9007199254740993}},
+                     json(spost(C, <<"impersonation/start">>, #{<<"id">> => <<"9007199254740993">>}))),
+        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := 77}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 77}))),
+        lyn_auth:set_user_loader(fun(#{<<"id">> := 78}) -> #{<<"id">> => 78, <<"name">> => <<"Loaded">>}; (_) -> undefined end),
+        try
+            ?assertMatch(#{<<"currentUser">> := #{<<"name">> := <<"Loaded">>}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 78})))
+        after lyn_auth:set_user_loader(undefined) end,
+        ?assertMatch(#{<<"ok">> := true, <<"isImpersonating">> := false}, json(spost(C, <<"impersonation/stop">>, #{}))),
+        %% An accounts resolver that fails: an error answer, not a crash
+        lyn_auth:set_accounts_resolver(fun(_) -> error(resolver_down) end),
+        try
+            Down = spost(C, <<"impersonation/start">>, #{<<"id">> => 1}),
+            ?assertEqual(500, status(Down)),
+            ?assertMatch(<<"resolver_down">>, err(Down))
+        after lyn_auth:set_accounts_resolver(undefined) end
+    end).
+
+env_test() ->
+    with_app(fun(C, Dir) ->
+        %% Windows line ends, quotes, a value with = and non-ASCII
+        ok = file:write_file(filename:join(Dir, ".env"), <<"EDGE_ONE=first\r\nEDGE_TWO=\"quoted = value ✓\"\r\n"/utf8>>),
+        Saved = [{N, os:getenv(N)} || N <- ["EDGE_ONE", "EDGE_TWO"]],
+        try
+            C2 = lyn_test:new(Dir),
+            Env = maps:get(<<"env">>, json(sget(C2, <<"overview">>))),
+            ?assertMatch([#{<<"value">> := <<"•••••"/utf8>>, <<"masked">> := true}], [E || #{<<"key">> := <<"EDGE_ONE">>} = E <- Env]),
+            ?assertMatch([#{<<"value">> := <<"quot… ✓"/utf8>>}], [E || #{<<"key">> := <<"EDGE_TWO">>} = E <- Env]),
+            ?assertEqual(#{<<"key">> => <<"EDGE_ONE">>, <<"value">> => <<"first">>}, json(spost(C2, <<"env/reveal">>, #{<<"key">> => <<"EDGE_ONE">>}))),
+            ?assertEqual(<<"quoted = value ✓"/utf8>>, maps:get(<<"value">>, json(spost(C2, <<"env/reveal">>, #{<<"key">> => <<"EDGE_TWO">>})))),
+            _ = C
+        after [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved] end
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% The UI kit on the edges
+
+ui_kit_paths_test() ->
+    with_app(fun(C, Dir) ->
+        %% Export: only project source files; not .., not absolute paths, not a link that leads out
+        Outside = filename:join(filename:dirname(Dir), "outside.lyne"),
+        ok = file:write_file(Outside, <<"-component.\nx() -> <p>x</p>.\n">>),
+        ok = file:make_symlink(Outside, filename:join(Dir, "ui/linked.lyne")),
+        try
+            [?assertEqual({F, true}, {F, lists:member(status(spost(C, <<"ui/export">>, #{<<"file">> => F})), [400, 404])})
+             || F <- [<<"../outside.lyne">>, list_to_binary(Outside), <<"ui/linked.lyne">>, <<"lyn.json">>, <<"ui/missing.lyne">>]]
+        after file:delete(Outside) end,
+        %% A bundle whose code doesn't compile isn't installed
+        Broken = lyn_json:encode(#{<<"schema">> => <<"lyn-ui/v1">>, <<"name">> => <<"Broken">>, <<"file">> => <<"broken.lyne">>,
+                                   <<"source">> => <<"-component.\nbroken() -> <div>.\n">>}),
+        ?assertEqual(400, status(spost(C, <<"ui/install">>, #{<<"bundle">> => Broken}))),
+        ?assertNot(filelib:is_file(filename:join(Dir, "ui/components/broken.lyne"))),
+        %% A bundle that names a path out of the components folder
+        Escaping = lyn_json:encode(#{<<"schema">> => <<"lyn-ui/v1">>, <<"name">> => <<"Esc">>, <<"file">> => <<"../../esc.lyne">>,
+                                     <<"source">> => <<"-component.\nesc() -> <p>e</p>.\n">>}),
+        R = spost(C, <<"ui/install">>, #{<<"bundle">> => Escaping}),
+        ?assert(status(R) =:= 400 orelse filelib:is_file(filename:join(Dir, "ui/components/esc.lyne"))),
+        ?assertNot(filelib:is_file(filename:join(filename:dirname(Dir), "esc.lyne"))),
+        %% A read-only components folder: a message, not a crash
+        ok = filelib:ensure_dir(filename:join(Dir, "ui/components/x")),
+        ok = file:change_mode(filename:join(Dir, "ui/components"), 8#555),
+        RO = spost(C, <<"ui/add">>, #{<<"name">> => <<"Pagination">>}),
+        ?assert(lists:member(status(RO), [400, 500])),
+        ?assertMatch(#{<<"error">> := <<_/binary>>}, json(RO))
+    end).
+
+%% GitHub unreachable, rate-limited, or answering junk
+remote_failures_test() ->
+    Cases = [
+        {fun(_) -> {error, econnrefused} end, unreachable},
+        {fun(_) -> error(nxdomain) end, crash},
+        {fun(_) -> {403, <<"{\"message\": \"API rate limit exceeded\"}">>} end, rate_limited},
+        {fun(_) -> {200, <<"<html>not json</html>">>} end, junk},
+        {fun(U) -> case binary:match(iolist_to_binary(U), <<"/commits/">>) of nomatch -> {200, <<"[1, 2]">>}; _ -> {200, <<"{\"sha\": 5}">>} end end, odd_json}
+    ],
+    with_app(fun(C, Dir) ->
+        try
+            [begin
+                 lyn_ui_kit:set_fetcher(F),
+                 R = sget(C, <<"ui/remote?repo=someone/repo", (atom_to_binary(Name))/binary, "&branch=main&refresh=1">>, ?STUDIO),
+                 ?assertEqual({Name, true}, {Name, lists:member(status(R), [200, 400, 502])}),
+                 case status(R) of
+                     200 -> ?assertMatch({Name, #{<<"items">> := []}}, {Name, json(R)});
+                     _ -> ?assertMatch({Name, #{<<"error">> := <<_/binary>>}}, {Name, json(R)})
+                 end,
+                 P = sget(C, <<"ui/remote/preview?file=a.lyne&repo=someone/repo&branch=main">>, ?STUDIO),
+                 ?assertEqual({Name, true}, {Name, lists:member(status(P), [400, 404, 502])}),
+                 I = spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>}),
+                 ?assertEqual({Name, true}, {Name, lists:member(status(I), [400, 404, 502])}),
+                 ?assertNot(filelib:is_file(filename:join(Dir, "ui/components/a.lyne")))
+             end || {F, Name} <- Cases],
+            %% Names a repository can't have
+            lyn_ui_kit:set_fetcher(fun(_) -> {200, <<"{}">>} end),
+            [?assertEqual({Q, 400}, {Q, status(sget(C, <<"ui/remote?", Q/binary>>, ?STUDIO))})
+             || Q <- [<<"repo=../x">>, <<"repo=a/b/c">>, <<"repo=a&branch=..%2F..">>, <<"repo=a/b&branch=x%00y">>]],
+            ?assertEqual(400, status(sget(C, <<"ui/remote/preview?file=">>, ?STUDIO))),
+            ?assertEqual(400, status(sget(C, <<"ui/remote/demo?file=a.lyne">>, #{<<"sec-fetch-site">> => <<"same-origin">>}))),
+            %% A commit that isn't 40 or 64 hex digits is ignored, not used in a URL
+            ?assert(lists:member(status(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>,
+                                                                        <<"commit">> => <<"../../etc">>})), [400, 404, 502]))
+        after lyn_ui_kit:set_fetcher(undefined) end
+    end).

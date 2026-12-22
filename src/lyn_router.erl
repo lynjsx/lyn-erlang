@@ -11,7 +11,8 @@
     not_found/1,
     all_pages/1,
     all_endpoints/1,
-    file_to_route_pattern/2
+    file_to_route_pattern/2,
+    coerce_param/2
 ]).
 
 build(CompiledFiles, PagesDir) ->

@@ -19,7 +19,7 @@
 -include("lyn.hrl").
 
 -export([configure/1, group/2, register/3, unregister/1, prefix/0, handles/1, handle/2,
-         discover/2, export_csv/2, import_csv/2, parse_csv/1]).
+         discover/2]).
 
 -define(DEFAULT_PREFIX, <<"/_lyn/admin">>).
 -define(HEADER, <<"x-lyn-admin">>).
@@ -364,8 +364,8 @@ api_login(#lyn_req{method = <<"POST">>} = Req, _Project) ->
         {denied, Retry} -> too_many(Retry);
         {ok, _} ->
             Body = body(Req),
-            Identity = string:trim(text(maps:get(<<"email">>, Body, maps:get(<<"username">>, Body, <<>>)))),
-            Password = text(maps:get(<<"password">>, Body, <<>>)),
+            Identity = string:trim(scalar(maps:get(<<"email">>, Body, maps:get(<<"username">>, Body, <<>>)))),
+            Password = scalar(maps:get(<<"password">>, Body, <<>>)),
             case Identity =:= <<>> orelse Password =:= <<>> of
                 true -> fail(422, <<"Email/username and password are required.">>);
                 false ->
@@ -469,7 +469,11 @@ users_table_login(Identity, Password) ->
     Row0 = case lists:member(<<"email">>, Cols) of
         true ->
             case Find(<<"email">>, string:lowercase(Identity)) of
-                undefined when Identity =/= <<>> -> Find(<<"email">>, Identity);
+                undefined ->
+                    case Find(<<"email">>, Identity) of
+                        undefined -> lyn_db:query_one(<<"SELECT * FROM users WHERE lower(email) = lower(?) LIMIT 1">>, [Identity]);
+                        R -> R
+                    end;
                 R -> R
             end;
         false -> undefined
@@ -739,9 +743,8 @@ convention(F) ->
     Mod = lists:last(binary:split(string:lowercase(text(maps:get(module, F, <<>>))), <<"lyne_">>, [global])),
     ModHit = Mod =:= <<"admin">> orelse prefix_of(<<"admin_">>, Mod) orelse suffix(Mod, <<"_admin">>),
     AuthHit = case maps:get(auth, F, undefined) of
+        %% (-auth is true or a map: lyn_check refuses anything else)
         #{role := R} -> binary:match(string:lowercase(text(R)), <<"admin">>) =/= nomatch;
-        #{<<"role">> := R} -> binary:match(string:lowercase(text(R)), <<"admin">>) =/= nomatch;
-        R when is_binary(R); is_list(R) -> binary:match(string:lowercase(text(R)), <<"admin">>) =/= nomatch;
         _ -> false
     end,
     PathHit orelse prefix_of(<<"admin_">>, Name) orelse ModHit orelse AuthHit.
@@ -1083,18 +1086,42 @@ invoke(#{<<"kind">> := <<"endpoint">>, <<"fn">> := Fqn} = Item, Args, Req) ->
     Declared = [N || #{<<"name">> := N} <- Params],
     Extra = maps:filter(fun(K, V) -> V =/= null andalso not lists:member(K, Declared) end, Args),
     HasBody = not lists:member(Method, [<<"GET">>, <<"HEAD">>, <<"DELETE">>]),
-    PathValues = Source(<<"path">>),
-    Query = case HasBody of true -> Source(<<"query">>); false -> maps:merge(Extra, Source(<<"query">>)) end,
-    Body = case HasBody of true -> maps:merge(Extra, Source(<<"body">>)); false -> #{} end,
-    Target = Req#lyn_req{method = Method, path = endpoint_url(maps:get(<<"path">>, Item, <<"/">>), PathValues),
-                         params = PathValues, query = Query, form = #{},
-                         json = case HasBody of true -> Body; false -> undefined end,
-                         body = case HasBody of true -> lyn_json:encode(Body); false -> <<>> end},
-    with_middleware(Entry, Target, fun(R) -> lyn_server_registry:dispatch_endpoint(Entry, PathValues, R) end);
+    PathText = Source(<<"path">>),
+    case typed_path_values(Entry, PathText) of
+        {error, Name, Type} -> fail(422, <<"'", Name/binary, "' must be ", (a_type(Type))/binary, ".">>);
+        {ok, PathValues} -> invoke_endpoint(Entry, Item, Method, HasBody, PathText, PathValues, Source, Extra, Req)
+    end;
 invoke(#{<<"fn">> := Fqn} = Item, Args, Req) ->
     Entry = lyn_server_registry:get_fn(Fqn),
     Values = [arg_value(P, Args) || P <- maps:get(<<"params">>, Item)],
     with_middleware(Entry, Req, fun(R) -> lyn_server_registry:invoke(Entry, Values, R) end).
+
+invoke_endpoint(Entry, Item, Method, HasBody, PathText, PathValues, Source, Extra, Req) ->
+    Query = case HasBody of true -> Source(<<"query">>); false -> maps:merge(Extra, Source(<<"query">>)) end,
+    Body = case HasBody of true -> maps:merge(Extra, Source(<<"body">>)); false -> #{} end,
+    Target = Req#lyn_req{method = Method, path = endpoint_url(maps:get(<<"path">>, Item, <<"/">>), PathText),
+                         params = PathValues, query = Query, form = #{},
+                         json = case HasBody of true -> Body; false -> undefined end,
+                         body = case HasBody of true -> lyn_json:encode(Body); false -> <<>> end},
+    with_middleware(Entry, Target, fun(R) -> lyn_server_registry:dispatch_endpoint(Entry, PathValues, R) end).
+
+%% Path values typed as the route says (`:id::int`), as the router would give them
+typed_path_values(Entry, Values) ->
+    Route = case maps:get(route, Entry, undefined) of #{path := P} -> text(P); _ -> <<>> end,
+    Types = maps:from_list([case binary:split(Rest, <<"::">>) of [N, T] -> {N, T}; [N] -> {N, <<"str">>} end
+                            || <<":", Rest/binary>> <- binary:split(Route, <<"/">>, [global, trim_all])]),
+    maps:fold(fun(_, _, {error, _, _} = E) -> E;
+                 (K, V, {ok, Acc}) ->
+                     case lyn_router:coerce_param(text(V), maps:get(K, Types, <<"str">>)) of
+                         {ok, Typed} -> {ok, Acc#{K => Typed}};
+                         error -> {error, K, maps:get(K, Types)}
+                     end
+              end, {ok, #{}}, Values).
+
+a_type(<<"int">>) -> <<"a whole number">>;
+a_type(<<"integer">>) -> <<"a whole number">>;
+a_type(<<"float">>) -> <<"a number">>;
+a_type(<<"bool">>) -> <<"true or false">>.
 
 %% /api/admin/notes/{id} with id 7: /api/admin/notes/7
 endpoint_url(null, _) -> <<"/">>;
@@ -1301,66 +1328,9 @@ api_rbac_inspect(#lyn_req{method = <<"GET">>, query = Q}) ->
 api_rbac_inspect(_) -> method_not_allowed(<<"GET">>).
 
 %% ---------------------------------------------------------------------------------------------
-%% CSV helpers (for the app's own import and export functions)
 
+%% A column whose values are never shown: password, secret, token, hash ...
 secret_column(C) -> re:run(text(C), ?SECRET_COLUMN, [caseless]) =/= nomatch.
-
-export_csv(_Table, []) ->
-    <<>>;
-export_csv(_Table, [First | _] = Rows) ->
-    Cols = lists:sort(maps:keys(First)),
-    Line = fun(Vals) -> [lists:join(<<",">>, [csv_cell(V) || V <- Vals]), <<"\r\n">>] end,
-    iolist_to_binary([Line(Cols) | [Line([maps:get(C, R, <<>>) || C <- Cols]) || R <- Rows]]).
-
-%% A cell that starts like a formula is written with a leading ', or a spreadsheet would run it
-csv_cell(V) ->
-    B0 = case V of null -> <<>>; _ -> lyn:to_bin(V) end,
-    B = case is_binary(V) andalso re:run(B0, <<"^[=+@\\t\\r-]">>) =/= nomatch andalso re:run(B0, <<"^[+-]?[0-9.]+\\z">>) =:= nomatch of
-        true -> <<"'", B0/binary>>;
-        false -> B0
-    end,
-    <<"\"", (binary:replace(B, <<"\"">>, <<"\"\"">>, [global]))/binary, "\"">>.
-
-%% All rows or none. The first line names the columns, and they have to be columns of the table.
-import_csv(Table, CsvBin) ->
-    case parse_csv(CsvBin) of
-        [] -> 0;
-        [Cols | Rows] ->
-            Known = [maps:get(<<"name">>, C) || C <- lyn_db:columns(Table)],
-            case [C || C <- Cols, not lists:member(C, Known) orelse secret_column(C)] of
-                [] -> ok;
-                Bad -> error({csv, <<"These columns can't be imported: ", (iolist_to_binary(lists:join(<<", ">>, Bad)))/binary>>})
-            end,
-            Q = lyn_query:from(Table),
-            lyn_db:transaction(fun() ->
-                lists:foreach(
-                    fun(Vals) when length(Vals) =:= length(Cols) -> lyn_query:insert(Q, maps:from_list(lists:zip(Cols, Vals)));
-                       (Vals) -> error({csv, iolist_to_binary(io_lib:format("A row has ~p values, the first line has ~p", [length(Vals), length(Cols)]))})
-                    end, Rows)
-            end),
-            length(Rows)
-    end.
-
-%% RFC 4180: quoted cells may hold commas, quotes ("") and line breaks
-parse_csv(Bin) -> csv(Bin, <<>>, [], []).
-
-csv(<<>>, <<>>, [], Rows) -> lists:reverse(Rows);
-csv(<<>>, Cell, Row, Rows) -> lists:reverse([lists:reverse([Cell | Row]) | Rows]);
-csv(<<$", R/binary>>, <<>>, Row, Rows) -> csv_quoted(R, <<>>, Row, Rows);
-csv(<<$,, R/binary>>, Cell, Row, Rows) -> csv(R, <<>>, [Cell | Row], Rows);
-csv(<<"\r\n", R/binary>>, Cell, Row, Rows) -> csv_line(R, Cell, Row, Rows);
-csv(<<"\n", R/binary>>, Cell, Row, Rows) -> csv_line(R, Cell, Row, Rows);
-csv(<<C, R/binary>>, Cell, Row, Rows) -> csv(R, <<Cell/binary, C>>, Row, Rows).
-
-csv_line(R, <<>>, [], Rows) -> csv(R, <<>>, [], Rows);
-csv_line(R, Cell, Row, Rows) -> csv(R, <<>>, [], [lists:reverse([Cell | Row]) | Rows]).
-
-csv_quoted(<<"\"\"", R/binary>>, Cell, Row, Rows) -> csv_quoted(R, <<Cell/binary, $">>, Row, Rows);
-csv_quoted(<<$", R/binary>>, Cell, Row, Rows) -> csv(R, Cell, Row, Rows);
-csv_quoted(<<C, R/binary>>, Cell, Row, Rows) -> csv_quoted(R, <<Cell/binary, C>>, Row, Rows);
-csv_quoted(<<>>, _, _, _) -> error({csv, <<"A quoted cell isn't closed">>}).
-
-%% ---------------------------------------------------------------------------------------------
 
 %% Every response of the console: never cached, never framed, not for other sites
 secure(#lyn_res{headers = H} = Res) ->
@@ -1423,3 +1393,7 @@ text(undefined) -> <<>>;
 text(A) when is_atom(A) -> atom_to_binary(A, utf8);
 text(L) when is_list(L) -> try unicode:characters_to_binary(L) catch _:_ -> <<>> end;
 text(_) -> <<>>.
+
+%% A JSON scalar as text; objects and arrays are nothing
+scalar(V) when is_map(V); is_list(V) -> <<>>;
+scalar(V) -> text(V).

@@ -386,7 +386,13 @@ resolve_commit(Repo, Branch) ->
 
 fetch(Url) ->
     case persistent_term:get({?MODULE, fetcher}, undefined) of
-        Fun when is_function(Fun, 1) -> Fun(Url);
+        Fun when is_function(Fun, 1) ->
+            %% (tests stand in for GitHub with a fun; it fails as GitHub can)
+            case (try Fun(Url) catch C:R -> {error, {C, R}} end) of
+                {S, B} when is_integer(S), is_binary(B) -> {S, B};
+                {error, Why} -> error({ui_kit, iolist_to_binary(io_lib:format("Could not reach GitHub: ~0tp", [Why]))});
+                Other -> error({ui_kit, iolist_to_binary(io_lib:format("Could not reach GitHub: ~0tp", [Other]))})
+            end;
         undefined ->
             Headers = #{<<"user-agent">> => <<"lyn-erlang-studio">>, <<"accept">> => <<"application/vnd.github+json, */*">>},
             case lyn_outbound:get(Url, Headers) of

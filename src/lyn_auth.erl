@@ -270,6 +270,9 @@ verify_csrf(_, _) ->
 
 %% `Fun(Who)` gets a map with the user's `<<"id">>` (from the session, or the `sub` of an access token) and
 %% answers the user as it is now, or `undefined` if there is no such user any more. It runs on every request.
+set_user_loader(undefined) ->
+    lyn_state:delete_global(auth, user_loader),
+    ok;
 set_user_loader(Fun) when is_function(Fun, 1) ->
     lyn_state:put_global(auth, user_loader, Fun),
     ok.
@@ -277,6 +280,9 @@ set_user_loader(Fun) when is_function(Fun, 1) ->
 %% The accounts that Studio offers to sign in as, and the Admin Console's quick sign-in on this computer:
 %% `fun(Limit) -> [#{<<"id">> => ..., <<"name">> => ..., <<"email">> => ..., <<"role">> => ...}] end`.
 %% Without one, the rows of a `users` table (never a password column).
+set_accounts_resolver(undefined) ->
+    lyn_state:delete_global(auth, accounts_resolver),
+    ok;
 set_accounts_resolver(Fun) when is_function(Fun, 1) ->
     lyn_state:put_global(auth, accounts_resolver, Fun),
     ok.

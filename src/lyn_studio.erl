@@ -36,8 +36,11 @@ page() ->
 handle(#lyn_req{path = Path} = Req, #{config := Cfg} = Project) ->
     Opts = options(),
     Guard = maps:get(guard, Opts, undefined),
-    Open = Cfg#lyn_config.studio =:= true andalso
-        (not lyn_config:is_prod(Cfg) orelse (maps:get(in_production, Opts, false) =:= true andalso is_function(Guard, 1))),
+    %% In production the config has Studio off whatever lyn.json says: only the app's own opt-in, with a guard, opens it
+    Open = case lyn_config:is_prod(Cfg) of
+        false -> Cfg#lyn_config.studio =:= true;
+        true -> maps:get(in_production, Opts, false) =:= true andalso is_function(Guard, 1)
+    end,
     case Open of
         false -> error_json(<<"Lyn Studio is only available in development">>, 403);
         true ->
@@ -426,7 +429,7 @@ open_db(#lyn_config{db_path = Path} = Cfg) ->
 columns(Table) ->
     [#{<<"name">> => maps:get(<<"name">>, C), <<"type">> => maps:get(<<"type">>, C, <<>>),
        <<"nullable">> => maps:get(<<"notnull">>, C, 0) =:= 0, <<"default">> => maps:get(<<"dflt_value">>, C, null),
-       <<"pk">> => maps:get(<<"pk">>, C, 0) > 0} || C <- lyn_db:columns(Table)].
+       <<"pk">> => maps:get(<<"pk">>, C, 0) > 0} || C <- lyn_db:query(<<"PRAGMA table_info(", (quote(Table))/binary, ")">>, [])].
 
 count(Table) ->
     #{<<"n">> := N} = lyn_db:query_one(<<"SELECT COUNT(*) AS n FROM ", (quote(Table))/binary>>, []),
@@ -457,7 +460,7 @@ db_rows(#lyn_req{query = Q}, _Project) ->
 db_query(Req, #{config := Cfg}) ->
     open_db(Cfg),
     Body = body(Req),
-    Sql = string:trim(to_text(maps:get(<<"sql">>, Body, <<>>))),
+    Sql = case maps:get(<<"sql">>, Body, <<>>) of S when is_binary(S) -> string:trim(S); _ -> <<>> end,
     AllowWrite = maps:get(<<"allowWrite">>, Body, false) =:= true,
     Sql =:= <<>> andalso throw({studio_error, 400, <<"SQL query is required">>}),
     T0 = erlang:monotonic_time(microsecond),
@@ -575,14 +578,11 @@ cache(_Req, _Project) ->
     try lyn_cache:entries(200) of
         {ok, Entries} ->
             json(Base#{<<"listed">> => true, <<"error">> => null,
-                       <<"entries">> => [E#{<<"key">> => key_text(maps:get(<<"key">>, E))} || E <- Entries]});
+                       <<"entries">> => Entries});
         unlisted -> json(Base#{<<"listed">> => false, <<"entries">> => [], <<"error">> => null})
     catch Class:Reason ->
         json(Base#{<<"listed">> => true, <<"entries">> => [], <<"error">> => message(Class, Reason)})
     end.
-
-key_text(K) when is_binary(K) -> K;
-key_text(K) -> iolist_to_binary(io_lib:format("~0tp", [K])).
 
 cache_forget(Req, _Project) ->
     case maps:get(<<"key">>, body(Req), null) of

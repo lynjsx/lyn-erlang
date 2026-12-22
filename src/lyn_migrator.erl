@@ -21,7 +21,14 @@ ensure_table() ->
     ).
 
 %% Migrations can be a directory path (binary/string) or a list of #{name, up, down} maps
+%% One run at a time on this node: two at once (two Studio tabs, the CLI and Studio) would both apply the same file
 migrate(DirOrList) ->
+    locked(fun() -> do_migrate(DirOrList) end).
+
+locked(Fun) ->
+    global:trans({?MODULE, self()}, Fun, [node()]).
+
+do_migrate(DirOrList) ->
     ensure_table(),
     Migs = load_migrations(DirOrList),
     Ran = ran_names(),
@@ -43,6 +50,9 @@ rollback(DirOrList) ->
     rollback(DirOrList, 1).
 
 rollback(DirOrList, Steps) ->
+    locked(fun() -> do_rollback(DirOrList, Steps) end).
+
+do_rollback(DirOrList, Steps) ->
     ensure_table(),
     Migs = load_migrations(DirOrList),
     ByName = maps:from_list([{maps:get(name, M), M} || M <- Migs]),
