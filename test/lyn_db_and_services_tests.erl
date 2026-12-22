@@ -216,3 +216,38 @@ a_job_belongs_to_one_worker_test() ->
     ?assertMatch({failed, Deadly, _}, lyn_queue:run_next()),
     ?assertEqual(empty, lyn_queue:run_next()),
     ?assertEqual(<<"failed">>, Field(Deadly, <<"status">>)).
+
+%% The jobs table of an app from before 0.3 has neither updated_at nor last_trace: its jobs are shown, retried and run
+jobs_table_of_an_older_version_test() ->
+    application:ensure_all_started(lyn),
+    {ok, _} = lyn_db:connect(<<":memory:">>),
+    ok = lyn_db:exec_raw(<<"CREATE TABLE lyn_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL DEFAULT 'default', job TEXT NOT NULL, "
+        "payload TEXT NOT NULL, unique_key TEXT, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, "
+        "max_attempts INTEGER NOT NULL DEFAULT 3, progress INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '', "
+        "available_at INTEGER NOT NULL, leased_until INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)">>),
+    _ = lyn_db:execute(<<"INSERT INTO lyn_jobs (job, payload, status, attempts, available_at, last_error, created_at) VALUES "
+        "('old_one', '{\"a\":1}', 'failed', 3, 1, 'error:badarg', '2026-01-02 03:04:05'), ('old_two', 'not json', 'pending', 0, 1, NULL, '2026-01-02 03:04:05')">>, []),
+    ?assertMatch([#{<<"name">> := <<"old_one">>, <<"exception_class">> := <<"error">>, <<"error_message">> := <<"badarg">>, <<"trace">> := null, <<"failed_at">> := At}]
+                 when is_integer(At), lyn_queue:failed(50)),
+    ?assertMatch([#{<<"name">> := <<"old_two">>}], lyn_queue:active(50)),
+    ?assertMatch([_ | _], lyn_queue:recent_progress(50)),
+    ?assertEqual({ok, 1}, lyn_queue:retry(1)),
+    lyn_queue:register_handler(<<"old_one">>, fun(P) -> maps:get(<<"a">>, P) end),
+    ?assertMatch({ok, 1, 1}, lyn_queue:run_next()),
+    lyn_db:close().
+
+%% Two runs that started together in two processes (`lyne db:migrate` and Studio): what the other one has done
+%% meanwhile isn't done again
+a_migration_runs_once_test() ->
+    application:ensure_all_started(lyn),
+    {ok, _} = lyn_db:connect(<<":memory:">>),
+    Self = self(),
+    Migs = [
+        #{name => <<"001_one">>, up => fun() -> _ = lyn_db:execute(<<"INSERT INTO lyn_migrations (name, batch) VALUES ('002_two', 1)">>, []) end},
+        #{name => <<"002_two">>, up => fun() -> Self ! ran_again end},
+        #{name => <<"003_three">>, up => fun() -> ok end}
+    ],
+    ?assertMatch(#{applied := [<<"001_one">>, <<"003_three">>]}, lyn_migrator:migrate(Migs)),
+    ?assertEqual(no, receive ran_again -> yes after 0 -> no end),
+    ?assertMatch(#{applied := []}, lyn_migrator:migrate(Migs)),
+    lyn_db:close().
