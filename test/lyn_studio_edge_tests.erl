@@ -542,6 +542,8 @@ ui_kit_paths_test() ->
         ?assertMatch({400, #{<<"error">> := <<"Could not write ui/components/pagination.lyne: permission denied">>}}, {status(RO), json(RO)})
     end).
 
+flush_asked() -> receive {asked, U} -> [U | flush_asked()] after 0 -> [] end.
+
 %% GitHub unreachable, rate-limited, or answering junk
 remote_failures_test() ->
     Cases = [
@@ -577,7 +579,27 @@ remote_failures_test() ->
             [begin
                  R = spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>, <<"commit">> => Commit}),
                  ?assertEqual({Commit, 422, <<"\"commit\" must be a full commit id (40 or 64 hexadecimal digits)">>}, {Commit, status(R), err(R)})
-             end || Commit <- [<<"../../etc">>, <<"main">>, binary:copy(<<"a">>, 39), <<(binary:copy(<<"a">>, 40))/binary, "\n">>, binary:copy(<<"A">>, 40)]]
+             end || Commit <- [<<"../../etc">>, <<"main">>, binary:copy(<<"a">>, 39), <<(binary:copy(<<"a">>, 40))/binary, "\n">>, binary:copy(<<"A">>, 40)]],
+            %% A demo GitHub doesn't hand out is told as text (it opens in a frame), not run and not a page
+            Fetch = #{<<"sec-fetch-site">> => <<"same-origin">>},
+            lyn_ui_kit:set_fetcher(fun(_) -> {404, <<"Not Found">>} end),
+            Gone = sget(C, <<"ui/remote/demo?file=a.lyne&demo=a_demo.lyne&repo=someone/gone">>, Fetch),
+            ?assertMatch({500, <<"text/plain", _/binary>>}, {status(Gone), header(Gone, <<"content-type">>)}),
+            ?assertMatch(<<"sandbox", _/binary>>, header(Gone, <<"content-security-policy">>)),
+            %% The commit that was looked at is the one installed, whatever the branch points to by now
+            Seen = binary:copy(<<"b">>, 40),
+            Me = self(),
+            lyn_ui_kit:set_fetcher(fun(U0) ->
+                U = iolist_to_binary(U0),
+                Me ! {asked, U},
+                case binary:match(U, <<"/", Seen/binary, "/a.lyne">>) of
+                    nomatch -> {404, <<"Not Found">>};
+                    _ -> {200, <<"-module(a).\n-component.\na() -> <b>a</b>.\n">>}
+                end
+            end),
+            ?assertMatch(#{<<"ok">> := true, <<"commit">> := Seen, <<"path">> := <<"ui/components/a.lyne">>},
+                         json(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>, <<"commit">> => Seen}))),
+            ?assertEqual([], [U || U <- flush_asked(), binary:match(U, Seen) =:= nomatch])
         after lyn_ui_kit:set_fetcher(undefined) end
     end).
 

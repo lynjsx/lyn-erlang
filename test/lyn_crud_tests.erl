@@ -1,6 +1,7 @@
 -module(lyn_crud_tests).
 -include_lib("eunit/include/eunit.hrl").
 -include("lyn.hrl").
+-export([capture/1]).
 
 %% The CRUD generator: fields from a table's columns or from a spec, the table's name from a model's, the page it
 %% writes (which compiles, and whose server functions store what a form sends), the migration for a new table,

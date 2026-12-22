@@ -320,9 +320,8 @@ cmd_migrate_status(Opts) ->
     ).
 
 cmd_make_page(Name, Opts) ->
-    Dir = maps:get(dir, Opts, caller_cwd()),
     Slug = scaffold_name(Name),
-    Path = filename:join([Dir, "ui", "pages", Slug ++ ".lyne"]),
+    Path = filename:join(app_folder(#lyn_config.pages, Opts), Slug ++ ".lyne"),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, iolist_to_binary([
         <<"-page(\"/">>, Slug, <<"\").\n\n">>,
@@ -331,9 +330,8 @@ cmd_make_page(Name, Opts) ->
     io:format("Created ~ts~n", [Path]).
 
 cmd_make_component(Name, Opts) ->
-    Dir = maps:get(dir, Opts, caller_cwd()),
     Slug = scaffold_name(Name),
-    Path = filename:join([Dir, "ui", "components", Slug ++ ".lyne"]),
+    Path = filename:join(app_folder(#lyn_config.components, Opts), Slug ++ ".lyne"),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, iolist_to_binary([
         <<"-component.\n\n">>,
@@ -373,14 +371,18 @@ table_columns(Table, Dir) ->
     end.
 
 cmd_make_migration(Name, Opts) ->
-    Dir = maps:get(dir, Opts, caller_cwd()),
     {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
     Ts = io_lib:format("~4..0B_~2..0B_~2..0B_~2..0B~2..0B~2..0B", [Y, Mo, D, H, Mi, S]),
     File = lists:flatten(Ts) ++ "_" ++ scaffold_name(Name) ++ ".sql",
-    Path = filename:join([Dir, "database", "migrations", File]),
+    Path = filename:join(app_folder(#lyn_config.migrations_dir, Opts), File),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, <<"-- up\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  name TEXT NOT NULL,\n  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE IF EXISTS items;\n">>),
     io:format("Created ~ts~n", [Path]).
+
+%% The folder that lyn.json names for this kind of file: what is made there is what the app reads
+app_folder(Key, Opts) ->
+    Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
+    unicode:characters_to_list(lyn_config:resolve_path(Cfg, element(Key, Cfg))).
 
 %% A name that can be a module, a function and a file
 scaffold_name(Name) ->

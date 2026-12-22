@@ -98,6 +98,13 @@ parse_source(Source, Opts) when is_binary(Source) ->
     Root = to_bin(maps:get(root, Opts, <<".">>)),
     DefaultMod = maps:get(module, Opts, derive_module_name(Root, File)),
 
+    %% (a file saved in another encoding: say so, with the line)
+    case unicode:characters_to_binary(Source) of
+        Source -> ok;
+        {_, Read, _} ->
+            lyn_compile_error:raise(<<"The file isn't UTF-8 text: save it as UTF-8">>, File, 1 + length(binary:matches(Read, <<"\n">>)), 1)
+    end,
+
     %% 1. Extract JSX trees into `'__lyn_jsx_N__'` placeholders preserving line numbers
     {Template, JsxNodes0} = lyn_jsx_parser:extract(Source, File),
     JsxNodes = parse_jsx_expressions(JsxNodes0, File),

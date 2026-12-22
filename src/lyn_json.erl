@@ -30,7 +30,7 @@ encode_safe_script(Term) ->
 decode(Bin) when is_binary(Bin) ->
     json:decode(Bin);
 decode(List) when is_list(List) ->
-    json:decode(iolist_to_binary(List)).
+    json:decode(unicode:characters_to_binary(List)).
 
 -spec decode_safe(binary() | string()) -> {ok, term()} | {error, term()}.
 decode_safe(Data) ->
@@ -85,7 +85,7 @@ normalize(Other) ->
 key_to_bin(K) when is_binary(K) -> sanitize_utf8(K);
 key_to_bin(K) when is_atom(K) -> atom_to_binary(K, utf8);
 key_to_bin(K) when is_integer(K) -> integer_to_binary(K);
-key_to_bin(K) when is_list(K) -> sanitize_utf8(iolist_to_binary(K));
+key_to_bin(K) when is_list(K) -> unicode:characters_to_binary(K);
 key_to_bin(K) -> iolist_to_binary(io_lib:format("~p", [K])).
 
 %% Bytes that aren't UTF-8 are replaced, each by the replacement character
