@@ -460,8 +460,8 @@ env_test() ->
         try
             C2 = lyn_test:new(Dir),
             Env = maps:get(<<"env">>, json(sget(C2, <<"overview">>))),
-            ?assertMatch([#{<<"value">> := <<"•••••"/utf8>>, <<"masked">> := true}], [E || #{<<"key">> := <<"EDGE_ONE">>} = E <- Env]),
-            ?assertMatch([#{<<"value">> := <<"quot… ✓"/utf8>>}], [E || #{<<"key">> := <<"EDGE_TWO">>} = E <- Env]),
+            ?assertMatch([#{<<"value">> := <<"••••••••"/utf8>>, <<"masked">> := true}], [E || #{<<"key">> := <<"EDGE_ONE">>} = E <- Env]),
+            ?assertMatch([#{<<"value">> := <<"quot••••••••ue ✓"/utf8>>}], [E || #{<<"key">> := <<"EDGE_TWO">>} = E <- Env]),
             ?assertEqual(#{<<"key">> => <<"EDGE_ONE">>, <<"value">> => <<"first">>}, json(spost(C2, <<"env/reveal">>, #{<<"key">> => <<"EDGE_ONE">>}))),
             ?assertEqual(<<"quoted = value ✓"/utf8>>, maps:get(<<"value">>, json(spost(C2, <<"env/reveal">>, #{<<"key">> => <<"EDGE_TWO">>})))),
             _ = C

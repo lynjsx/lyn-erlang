@@ -247,9 +247,34 @@ windows_files_test() ->
         ?assertEqual(undefined, lyn_config:dotenv_value(<<"PATH">>)),
         ?assertEqual(undefined, lyn_config:dotenv_value(not_a_key)),
         Masked = maps:from_list([{K, V} || #{<<"key">> := K, <<"value">> := V} <- lyn_config:env_masked()]),
-        ?assertEqual(<<"Café…me"/utf8>>, maps:get(<<"LYN_CFG_T_D">>, Masked)),
-        ?assertEqual(<<"•••"/utf8>>, maps:get(<<"LYN_CFG_T_A">>, Masked)),
+        ?assertEqual(<<"Ca••••••••me"/utf8>>, maps:get(<<"LYN_CFG_T_D">>, Masked)),
+        ?assertEqual(<<"••••••••"/utf8>>, maps:get(<<"LYN_CFG_T_A">>, Masked)),
         ?assertEqual(<<>>, maps:get(<<"LYN_CFG_T_F">>, Masked))
+    after
+        [os:unsetenv(K) || K <- Keys],
+        file:del_dir_r(Dir)
+    end.
+
+%% A masked value never gives most of itself away, and lines that name no variable don't stop the app
+env_mask_test() ->
+    Dir = lyn_test:tmp_dir("config"),
+    ok = filelib:ensure_path(Dir),
+    Values = [{<<"LYN_CFG_M7">>, <<"abcdefg">>, <<"••••••••"/utf8>>}, {<<"LYN_CFG_M8">>, <<"abcdefgh">>, <<"ab••••••••gh"/utf8>>},
+              {<<"LYN_CFG_M15">>, <<"abcdefghijklmno">>, <<"ab••••••••no"/utf8>>}, {<<"LYN_CFG_M16">>, <<"abcdefghijklmnop">>, <<"abcd••••••••mnop"/utf8>>},
+              {<<"LYN_CFG_M0">>, <<>>, <<>>}],
+    Keys = [binary_to_list(K) || {K, _, _} <- Values],
+    [os:unsetenv(K) || K <- Keys],
+    ok = file:write_file(filename:join(Dir, ".env"), [[K, "=", V, "\n"] || {K, V, _} <- Values] ++ [<<"=nameless\nA B=c\nLYN_CFG_NUL=a", 0, "b\n1ST=x\n">>]),
+    ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
+    try
+        #lyn_config{} = lyn_config:load(Dir),
+        Env = lyn_config:env_masked(),
+        [?assertEqual([#{<<"key">> => K, <<"value">> => M, <<"masked">> => V =/= <<>>}], [E || #{<<"key">> := K1} = E <- Env, K1 =:= K]) || {K, V, M} <- Values],
+        ?assertEqual(<<>>, lyn_config:dotenv_value(<<"LYN_CFG_M0">>)),
+        ?assertEqual([], [K || #{<<"key">> := K} <- Env, lists:member(K, [<<>>, <<"A B">>, <<"LYN_CFG_NUL">>, <<"1ST">>])]),
+        %% One that was unset since isn't listed
+        os:unsetenv("LYN_CFG_M8"),
+        ?assertEqual([], [E || #{<<"key">> := <<"LYN_CFG_M8">>} = E <- lyn_config:env_masked()])
     after
         [os:unsetenv(K) || K <- Keys],
         file:del_dir_r(Dir)

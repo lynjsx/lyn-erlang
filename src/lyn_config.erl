@@ -292,18 +292,23 @@ parse_env_line(Line0) ->
             end,
             case binary:split(Line1, <<"=">>) of
                 [K0, V0] ->
-                    K = unicode:characters_to_list(string:trim(K0)),
-                    V = unicode:characters_to_list(unquote(string:trim(V0))),
-                    case os:getenv(K) of
-                        false -> os:putenv(K, V);
-                        _ -> ok
-                    end,
-                    Keys = persistent_term:get({?MODULE, dotenv_keys}, []),
-                    persistent_term:put({?MODULE, dotenv_keys}, lists:usort([unicode:characters_to_binary(K) | Keys]));
+                    Name = string:trim(K0),
+                    Value = unquote(string:trim(V0)),
+                    %% (a variable can't be called "" or "A B", nor have a NUL in it)
+                    case re:run(Name, <<"^[A-Za-z_][A-Za-z0-9_.]*\\z">>, [{capture, none}]) =:= match andalso binary:match(Value, <<0>>) =:= nomatch of
+                        true -> set_dotenv(Name, Value);
+                        false -> ok
+                    end;
                 _ ->
                     ok
             end
     end.
+
+%% (what the process already has wins)
+set_dotenv(Name, Value) ->
+    K = binary_to_list(Name),
+    os:getenv(K) =/= false orelse os:putenv(K, unicode:characters_to_list(Value)),
+    persistent_term:put({?MODULE, dotenv_keys}, lists:usort([Name | persistent_term:get({?MODULE, dotenv_keys}, [])])).
 
 unquote(Bin) ->
     Sz = byte_size(Bin),
@@ -326,23 +331,25 @@ dotenv_keys() ->
 %% A variable's full value, if a .env file set it
 dotenv_value(Key) when is_binary(Key) ->
     case lists:member(Key, dotenv_keys()) of
-        true -> env(Key);
+        true -> case os:getenv(binary_to_list(Key)) of false -> undefined; V -> unicode:characters_to_binary(V) end;
         false -> undefined
     end;
 dotenv_value(_) -> undefined.
 
-%% Every .env variable with the middle of its value hidden: `base…f3`
+%% Every .env variable with the middle of its value hidden: `base••••••••21f3`. A value of fewer than 8 characters is
+%% hidden whole, so that the ends never give most of it away, nor its length.
 env_masked() ->
-    [begin
-         V = case env(K) of undefined -> <<>>; Val -> Val end,
-         Len = string:length(V),
-         Masked = if
-             Len =:= 0 -> <<>>;
-             Len =< 6 -> binary:copy(<<"•"/utf8>>, Len);
-             true -> iolist_to_binary([string:slice(V, 0, 4), <<"…"/utf8>>, string:slice(V, Len - 2)])
-         end,
-         #{<<"key">> => K, <<"value">> => Masked, <<"masked">> => true}
-     end || K <- dotenv_keys()].
+    [#{<<"key">> => K, <<"value">> => mask_middle(V), <<"masked">> => V =/= <<>>} || K <- dotenv_keys(), V <- [dotenv_value(K)], is_binary(V)].
+
+mask_middle(<<>>) -> <<>>;
+mask_middle(V) ->
+    Dots = <<"••••••••"/utf8>>,
+    case string:length(V) of
+        Len when Len < 8 -> Dots;
+        Len ->
+            Keep = case Len >= 16 of true -> 4; false -> 2 end,
+            iolist_to_binary([string:slice(V, 0, Keep), Dots, string:slice(V, Len - Keep)])
+    end.
 
 env(Key) ->
     env(Key, undefined).

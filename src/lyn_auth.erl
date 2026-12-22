@@ -293,7 +293,8 @@ accounts(Limit) ->
         Fun when is_function(Fun, 1) -> Fun(Limit);
         _ ->
             try
-                case lists:member(<<"users">>, lyn_db:tables()) of
+                %% (asking a database that isn't there would make one)
+                case lyn_db:is_connected() andalso lists:member(<<"users">>, lyn_db:tables()) of
                     true -> lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT ?">>, [Limit]);
                     false -> []
                 end
@@ -331,7 +332,11 @@ account_rows(Id, Email) ->
         N when is_integer(N) -> {<<"CAST(id AS TEXT) = ?">>, integer_to_binary(N)};
         _ -> {<<"CAST(id AS TEXT) = ?">>, Id}
     end,
-    try lyn_db:query(<<"SELECT * FROM users WHERE ", Where/binary, " LIMIT 1">>, [Value]) catch _:_ -> [] end.
+    try lyn_db:is_connected() andalso lyn_db:query(<<"SELECT * FROM users WHERE ", Where/binary, " LIMIT 1">>, [Value]) of
+        false -> [];
+        Rows -> Rows
+    catch _:_ -> []
+    end.
 
 secret_key(K) ->
     re:run(to_bin(K), <<"pass(word|wd)?|secret|token|api_?key|_hash$|^hash$|salt|two_factor|otp">>, [caseless]) =/= nomatch.

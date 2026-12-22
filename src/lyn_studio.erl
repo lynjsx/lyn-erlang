@@ -324,8 +324,9 @@ services(_Req, #{config := Cfg}) ->
     Funs = [F || #{service := #{name := _}} = F <- lyn_server_registry:all_fns()],
     Signed = Cfg#lyn_config.service_secret =/= <<>> orelse Cfg#lyn_config.secret =/= <<>>,
     Services = [begin
-                    Url = case V of #{<<"url">> := U0} -> U0; U0 when is_binary(U0) -> U0; _ -> null end,
-                    #{<<"name">> => N, <<"url">> => Url, <<"urls">> => [X || X <- [Url], X =/= null], <<"replicas">> => 1,
+                    %% (without an address its functions run here)
+                    Url = case V of #{<<"url">> := U0} when is_binary(U0) -> U0; U0 when is_binary(U0) -> U0; _ -> <<>> end,
+                    #{<<"name">> => N, <<"url">> => Url, <<"urls">> => [X || X <- [Url], X =/= <<>>], <<"replicas">> => 1,
                       <<"prefixes">> => [maps:get(fqn, F) || #{service := #{name := SN}} = F <- Funs, to_bin(SN) =:= to_bin(N)],
                       <<"timeoutSeconds">> => 15, <<"retries">> => 0, <<"signed">> => Signed}
                 end || {N, V} <- lists:sort(maps:to_list(lyn_service:all()))],
