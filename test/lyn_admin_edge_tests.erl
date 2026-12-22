@@ -529,6 +529,11 @@ dev_login_test() ->
         ?assertEqual(403, status(apost(C, <<"dev-login">>, #{<<"id">> => 2}))),
         ?assertEqual(403, status(apost(C, <<"dev-login">>, #{<<"id">> => 404}))),
         ?assertMatch(#{<<"user">> := #{<<"id">> := 3}}, json(apost(C, <<"dev-login">>, #{<<"id">> => <<"3">>}))),
+        %% An id that JavaScript would round: as a text wherever the account is told, and given back so
+        _ = lyn_db:execute(<<"INSERT INTO users (id, name, email, role) VALUES (9007199254740993, 'Big', 'big@example.com', 'admin'), (9007199254740992, 'Near', 'near@example.com', 'user')">>, []),
+        Big = apost(C, <<"dev-login">>, #{<<"id">> => <<"9007199254740993">>}),
+        ?assertMatch(#{<<"user">> := #{<<"id">> := <<"9007199254740993">>, <<"name">> := <<"Big">>}}, json(Big)),
+        ?assertMatch(#{<<"user">> := #{<<"id">> := <<"9007199254740993">>}}, json(aget(client(Big), <<"schema">>))),
         %% Not from another computer, and not once the console has a password
         ?assertEqual(403, status(apost(C, <<"dev-login">>, #{<<"id">> => 1}, #{remote_ip => <<"203.0.113.1">>}))),
         os:putenv("LYN_ADMIN_PASSWORD", "first long password"),

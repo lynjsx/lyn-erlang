@@ -506,7 +506,7 @@ login_with(Identity, Password, Req, Account, AccountKey, Address) ->
                     end,
                     lyn_rate_limit:reset(AccountKey),
                     lyn_state:put_global(admin_login_known, {Account, Address}, erlang:system_time(second) + ?KNOWN_ADDRESS_SECONDS),
-                    ok_json(#{<<"user">> => User})
+                    ok_json(#{<<"user">> => lyn_dev_json:row(User)})
             end
     end.
 
@@ -604,7 +604,7 @@ api_dev_login(#lyn_req{method = <<"POST">>} = Req) ->
                             User = normalize_user(Picked),
                             ok = lyn_auth:console_login(?SESSION_KEY, User),
                             lyn_auth:session_put(?MARK_KEY, quick_mark(User)),
-                            ok_json(#{<<"user">> => User})
+                            ok_json(#{<<"user">> => lyn_dev_json:row(User)})
                     end
             end
     end;
@@ -710,7 +710,7 @@ api_schema(_Req, Project) ->
         <<"mode">> => case guarded() of true -> <<"guarded">>; false -> <<"dev-loopback">> end,
         <<"loggedIn">> => User =/= undefined,
         <<"loginAvailable">> => has_auth_backend(),
-        <<"user">> => null_if_undefined(User),
+        <<"user">> => case User of undefined -> null; _ -> lyn_dev_json:row(User) end,
         <<"rbacSummary">> => #{<<"permissions">> => Perms, <<"roles">> => length(lyn_rbac:list_roles()), <<"groups">> => length(lyn_rbac:list_groups())},
         <<"counts">> => #{<<"total">> => length(Items), <<"groups">> => length(Groups), <<"endpoints">> => Count(<<"endpoint">>),
                           <<"rpcs">> => Count(<<"rpc">>), <<"adminRpcs">> => length(Items) - Count(<<"endpoint">>) - Count(<<"rpc">>),
@@ -1465,9 +1465,6 @@ suffix(Bin, S) ->
 
 null_to_undefined(null) -> undefined;
 null_to_undefined(V) -> V.
-
-null_if_undefined(undefined) -> null;
-null_if_undefined(V) -> V.
 
 null_or_text(null) -> null;
 null_or_text(undefined) -> null;
