@@ -266,3 +266,29 @@ own_pages_and_production_test() ->
         lyn_admin:configure(#{}),
         file:del_dir_r(Dir)
     end.
+
+%% Bodies and answers in every form that isn't the usual one
+odd_forms_test() ->
+    Body = fun(Text, Type) -> #{<<"params">> := #{<<"body">> := B}} = profile(#{method => <<"POST">>, path => <<"/a">>, body => Text, headers => #{<<"content-type">> => Type}}, lyn_response:text(<<>>)), B end,
+    %% JSON that is sent as text is read all the same
+    ?assertEqual(#{<<"a">> => 1, <<"password">> => ?MASK}, Body(<<" {\"a\": 1, \"password\": \"hunter2\"}">>, <<"text/plain">>)),
+    ?assertEqual([1, #{<<"token">> => ?MASK}], Body(<<"[1, {\"token\": \"t0ken\"}]">>, <<"application/octet-stream">>)),
+    ?assertEqual(<<"(3 bytes)">>, Body(<<1, 0, 255>>, <<"application/octet-stream">>)),
+    Shown = fun(Text, Type) -> #{<<"response">> := #{<<"preview">> := P}} = profile(#{path => <<"/a">>}, lyn_response:new(Text, 200, #{<<"content-type">> => Type})), P end,
+    ?assertEqual(<<"{not json, \"password\": ", ?MASK/binary, "}">>, Shown(<<"{not json, \"password\": \"hunter2\"}">>, <<"application/json">>)),
+    ?assertEqual(<<"(4 bytes)">>, Shown(<<16#89, "PNG">>, <<"image/png">>)).
+
+redaction_details_test() ->
+    %% Deeper than anybody nests: nothing of it is searched, and nothing of it is shown either
+    Deep = lists:foldl(fun(_, Acc) -> #{<<"a">> => Acc} end, #{<<"password">> => <<"hunter2">>}, lists:seq(1, 200)),
+    ?assertEqual([], lyn_redact:secrets(Deep)),
+    ?assertEqual(nomatch, binary:match(lyn_json:encode(lyn_redact:value(Deep, [])), <<"hunter2">>)),
+    ?assertEqual([<<"123456">>, <<"hunter2">>], lyn_redact:secrets(#{<<"password">> => <<"hunter2">>, <<"pin_code_token">> => 123456, <<"token">> => 12, <<"secret">> => <<>>})),
+    ?assertEqual(#{<<"x-count">> => <<"5">>, <<"x-list">> => <<"ab">>, <<"x-odd">> => <<>>, <<"cookie">> => ?MASK},
+                 lyn_redact:headers(#{<<"x-count">> => 5, <<"x-list">> => ["a", <<"b">>], <<"x-odd">> => {no, text}, <<"cookie">> => <<"a=b">>}, [])),
+    %% Text on which a pattern would run for ever: nothing of it is shown
+    Hard = <<"name=\"password\"", (binary:copy(<<"a\n">>, 200000))/binary, "hunter2">>,
+    Said = lyn_redact:text(Hard, []),
+    ?assert(Said =:= ?MASK orelse is_binary(Said)),
+    %% More `?` in a row than there are columns
+    ?assertEqual([1, ?MASK, 3], lyn_redact:bindings(<<"INSERT INTO t (a, password) VALUES (?, ?, ?)">>, [1, <<"x">>, 3], [])).

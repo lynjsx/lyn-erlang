@@ -350,11 +350,32 @@ install_test() ->
         ok = file:make_dir(LockFile),
         ?assertMatch(<<"Cannot read lyn-ui.lock.json: ", _/binary>>, err(fun() -> I(<<"badge.lyne">>, ?SHA, true) end)),
         ok = file:del_dir(LockFile),
+        %% It can't be written: said, and what it held before is still there
+        ok = file:write_file(LockFile, <<"{\"components\": {}}">>),
+        Tmp = LockFile ++ "." ++ os:getpid() ++ ".tmp",
+        ok = file:make_dir(Tmp),
+        ?assertMatch(<<"Installed ui/components/badge.lyne, but could not write lyn-ui.lock.json: ", _/binary>>, err(fun() -> I(<<"badge.lyne">>, ?SHA, true) end)),
+        ?assertEqual({ok, <<"{\"components\": {}}">>}, file:read_file(LockFile)),
+        ok = file:del_dir(Tmp),
         %% An empty one is a new one
         ok = file:write_file(LockFile, <<"\n">>),
         ?assertMatch(#{<<"commit">> := ?SHA}, I(<<"badge.lyne">>, ?SHA, true)),
         ?assertMatch(#{<<"components">> := #{<<"ui/components/badge.lyne">> := _}},
                      lyn_json:decode(element(2, file:read_file(filename:join(Dir, "lyn-ui.lock.json")))))
+    end).
+
+%% Without a fake: GitHub's names lead nowhere, or to this computer. Nothing is connected to, and the answer says why.
+unreachable_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Lookup = proplists:get_value(lookup, inet:get_rc(), [native]),
+    with_app(fun(_, Dir) ->
+        try
+            ok = inet_db:set_lookup([file]),
+            inet_db:add_host({127, 0, 0, 1}, ["api.github.com"]),
+            ?assertMatch(<<"Could not reach GitHub: {ssrf_blocked,private_address}">>, err(fun() -> lyn_ui_kit:remote_list("someone/kit", "main", filename:join(Dir, "c"), true) end)),
+            inet_db:del_host({127, 0, 0, 1}),
+            ?assertMatch(<<"Could not reach GitHub: {ssrf_blocked,unresolvable_host}">>, err(fun() -> lyn_ui_kit:remote_preview(<<"badge.lyne">>, <<"someone/kit">>, ?SHA) end))
+        after inet_db:set_lookup(Lookup) end
     end).
 
 %% Two installs at the same moment: both are in the lock file

@@ -237,19 +237,28 @@ encode_resp(Args) ->
     Body = [[<<"$">>, integer_to_binary(byte_size(A)), <<"\r\n">>, A, <<"\r\n">>] || A <- Args],
     iolist_to_binary([<<"*">>, Count, <<"\r\n">>, Body]).
 
-read_resp(Sock) ->
-    case gen_tcp:recv(Sock, 0, 3000) of
-        {ok, <<"+", Rest/binary>>} -> {ok, hd(binary:split(Rest, <<"\r\n">>))};
-        {ok, <<"$-1", _/binary>>} -> {ok, undefined};
-        {ok, <<"$", Rest/binary>>} ->
-            case binary:split(Rest, <<"\r\n">>) of
-                [LenBin, Data0] ->
-                    Len = binary_to_integer(LenBin),
-                    {ok, binary:part(Data0, 0, min(Len, byte_size(Data0)))};
+%% One answer, however many pieces it comes in
+read_resp(Sock) -> read_resp(Sock, <<>>).
+
+read_resp(Sock, Buf) ->
+    case binary:split(Buf, <<"\r\n">>) of
+        [_] -> read_more(Sock, Buf);
+        [<<"$-1">>, _] -> {ok, undefined};
+        [<<"$", LenBin/binary>>, Data] ->
+            case string:to_integer(LenBin) of
+                {Len, <<>>} when Len >= 0, byte_size(Data) >= Len -> {ok, binary:part(Data, 0, Len)};
+                {Len, <<>>} when Len >= 0 -> read_more(Sock, Buf);
                 _ -> {error, malformed}
             end;
-        {ok, <<":", Rest/binary>>} -> {ok, binary_to_integer(hd(binary:split(Rest, <<"\r\n">>)))};
-        {ok, <<"-", Rest/binary>>} -> {error, hd(binary:split(Rest, <<"\r\n">>))};
+        [<<"+", Text/binary>>, _] -> {ok, Text};
+        [<<":", Number/binary>>, _] -> {ok, binary_to_integer(Number)};
+        [<<"-", Why/binary>>, _] -> {error, Why};
+        _ -> {error, malformed}
+    end.
+
+read_more(Sock, Buf) ->
+    case gen_tcp:recv(Sock, 0, 3000) of
+        {ok, More} -> read_resp(Sock, <<Buf/binary, More/binary>>);
         Err -> Err
     end.
 

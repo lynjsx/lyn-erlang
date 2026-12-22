@@ -93,3 +93,23 @@ studio_has_the_graph_test() ->
     #{<<"components">> := [_ | _], <<"contexts">> := _, <<"problems">> := []} = maps:get(json, Api),
     %% Only on this computer, as the rest of Studio
     ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/studio/api/graph">>, #{remote_ip => <<"203.0.113.5">>}), 403).
+
+%% A project in a folder with letters that aren't ASCII: files are named as they are in the project, here and in Access
+%% Control
+folder_with_other_letters_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Dir = lyn_test:tmp_dir("grafů ž"),
+    Page = filename:join([Dir, "ui", "pages", "přehled.lyne"]),
+    ok = filelib:ensure_dir(Page),
+    ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
+    ok = file:write_file(Page, <<"-module(g_prehled).\n-page(\"/p\").\nprehled() -> <main><p permission=\"reports.see\">x</p></main>.\n">>),
+    try
+        #{project := #{config := Cfg} = Project} = lyn_test:new(Dir),
+        #{<<"components">> := Cs} = lyn_json:decode(lyn_json:encode(lyn_graph:build(Cfg))),
+        ?assertEqual([<<"ui/pages/přehled.lyne"/utf8>>], [F || #{<<"file">> := F} <- Cs]),
+        Permissions = lyn_rbac:discover(Project),
+        ?assertEqual([<<"ui/pages/přehled.lyne"/utf8>>], [F || #{<<"key">> := <<"reports.see">>, <<"sources">> := Src} <- Permissions, #{<<"file">> := F} <- Src])
+    after
+        lyn_state:clear_req(),
+        file:del_dir_r(Dir)
+    end.

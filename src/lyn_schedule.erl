@@ -48,24 +48,20 @@ run_due(DateTime) ->
                         true ->
                             case acquire_lock(Name, Ttl) of
                                 false -> false;
-                                true ->
-                                    try
-                                        Fun(),
-                                        {true, {ok, Name}}
-                                    catch
-                                        C:R -> {true, {error, Name, {C, R}}}
-                                    after
-                                        release_lock(Name)
-                                    end
+                                true -> try {true, run(Name, Fun)} after release_lock(Name) end
                             end;
-                        false ->
-                            Fun(),
-                            {true, {ok, Name}}
+                        false -> {true, run(Name, Fun)}
                     end
             end
         end,
         tasks()
     ).
+
+%% (a task that fails doesn't stop the others, or the loop)
+run(Name, Fun) ->
+    try Fun(), {ok, Name}
+    catch C:R -> {error, Name, {C, R}}
+    end.
 
 work() ->
     io:format("[lyn-schedule] Running scheduler loop...~n"),

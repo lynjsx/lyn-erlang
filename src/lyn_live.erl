@@ -235,10 +235,7 @@ maybe_publish_mercure(Channel, Payload) ->
     case lyn_project:current() of
         #{config := #lyn_config{mercure_url = Url, mercure_jwt = Jwt}} when Url =/= undefined ->
             spawn(fun() ->
-                Body = list_to_binary(uri_string:compose_query([
-                    {"topic", binary_to_list(Channel)},
-                    {"data", binary_to_list(lyn_json:encode(Payload))}
-                ])),
+                Body = uri_string:compose_query([{<<"topic">>, Channel}, {<<"data">>, lyn_json:encode(Payload)}]),
                 Hdrs0 = #{<<"content-type">> => <<"application/x-www-form-urlencoded">>},
                 Hdrs = case Jwt of
                     undefined -> Hdrs0;

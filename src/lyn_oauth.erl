@@ -66,10 +66,10 @@ authorization_url(Provider0, Cfg0) ->
         {<<"code_challenge">>, Challenge},
         {<<"code_challenge_method">>, <<"S256">>}
     ],
-    Qs = uri_string:compose_query([{binary_to_list(K), binary_to_list(V)} || {K, V} <- Params]),
+    Qs = uri_string:compose_query(Params),
     AuthUrl = to_bin(maps:get(auth_url, Conf, maps:get(<<"auth_url">>, Conf, <<>>))),
     #{
-        url => <<AuthUrl/binary, "?", (list_to_binary(Qs))/binary>>,
+        url => <<AuthUrl/binary, "?", Qs/binary>>,
         state => State,
         verifier => Verifier
     }.

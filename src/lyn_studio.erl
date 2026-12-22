@@ -748,10 +748,8 @@ headers() ->
 safe(Fun, Default) ->
     try Fun() catch _:_ -> Default end.
 
-int(V, _) when is_integer(V) -> V;
-int(V, D) when is_binary(V) -> try binary_to_integer(string:trim(V)) catch _:_ -> D end;
-int(V, _) when is_float(V) -> trunc(V);
-int(_, D) -> D.
+%% (a query's value is text)
+int(V, D) -> try binary_to_integer(string:trim(V)) catch _:_ -> D end.
 
 rel(#lyn_config{root = Root0}, Path0) ->
     Root = unicode:characters_to_binary(filename:absname(unicode:characters_to_list(Root0))),
@@ -762,12 +760,7 @@ rel(#lyn_config{root = Root0}, Path0) ->
     end.
 
 to_text(B) when is_binary(B) -> B;
-to_text(I) when is_integer(I) -> integer_to_binary(I);
-to_text(F) when is_float(F) -> float_to_binary(F, [short]);
-to_text(null) -> <<>>;
-to_text(A) when is_atom(A) -> atom_to_binary(A, utf8);
-to_text(L) when is_list(L) -> try unicode:characters_to_binary(L) catch _:_ -> <<>> end;
-to_text(_) -> <<>>.
+to_text(I) when is_integer(I) -> integer_to_binary(I).
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> unicode:characters_to_binary(L);

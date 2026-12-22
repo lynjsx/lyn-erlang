@@ -161,10 +161,13 @@ build_scripts(Ver, CompJs, Nav, Hot) ->
 
 maybe_update_title(Html, undefined) -> Html;
 maybe_update_title(Html, Title) ->
-    Esc = lyn_html:escape(Title),
-    case re:run(Html, <<"<title>[^<]*</title>">>, [caseless]) of
-        nomatch -> inject_before(Html, <<"</head>">>, <<"<title>", Esc/binary, "</title>">>);
-        {match, _} -> re:replace(Html, <<"<title>[^<]*</title>">>, <<"<title>", Esc/binary, "</title>">>, [caseless, {return, binary}])
+    Tag = <<"<title>", (lyn_html:escape(Title))/binary, "</title>">>,
+    case re:run(Html, <<"<title>[^<]*</title>">>, [caseless, {capture, first, index}]) of
+        nomatch -> inject_before(Html, <<"</head>">>, Tag);
+        %% (not re:replace: a `&` in the new title would stand for the old one there)
+        {match, [{At, Len}]} ->
+            <<Before:At/binary, _:Len/binary, After/binary>> = Html,
+            <<Before/binary, Tag/binary, After/binary>>
     end.
 
 inject_before(Html, <<>>, _) -> Html;

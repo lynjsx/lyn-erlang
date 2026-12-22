@@ -525,12 +525,11 @@ base_name(F) ->
         false -> filename:basename(B, ?EXT)
     end.
 
-http_url(U) when is_binary(U) ->
+http_url(U) ->
     case lyn_bytes:parse_uri(U) of
         #{scheme := S, host := H} when (S =:= <<"https">> orelse S =:= <<"http">>), H =/= <<>> -> U;
         _ -> null
-    end;
-http_url(_) -> null.
+    end.
 
 titlecase(<<C, R/binary>>) when C >= $a, C =< $z -> <<(C - 32), R/binary>>;
 titlecase(B) -> B.
@@ -541,5 +540,4 @@ suffix(Bin, S) ->
 to_text(B) when is_binary(B) -> B;
 to_text(N) when is_integer(N) -> integer_to_binary(N);
 to_text(L) when is_list(L) -> unicode:characters_to_binary(L);
-to_text(A) when is_atom(A) -> atom_to_binary(A, utf8);
 to_text(_) -> <<>>.
