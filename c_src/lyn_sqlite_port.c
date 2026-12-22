@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
 
@@ -263,6 +264,25 @@ static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
     send_empty_ok(db, before);
 }
 
+/*
+ * A limit on how long a query may run. It is kept here, where the query runs: a caller that only stopped waiting
+ * would leave it running, and get its late answer for the next query.
+ */
+static double deadline = 0;
+static int timed_out = 0;
+
+static double now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1000000.0;
+}
+
+static int out_of_time(void *unused) {
+    (void)unused;
+    timed_out = now_ms() > deadline;
+    return timed_out;
+}
+
 static int only_blanks_after(sqlite3 *db, const char *sql, const char *end) {
     while (sql < end) {
         sqlite3_stmt *next = NULL;
@@ -280,8 +300,9 @@ static int only_blanks_after(sqlite3 *db, const char *sql, const char *end) {
 
 static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
     if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
-    if (len < 8) { send_error(SQLITE_MISUSE, "Invalid QUERY frame"); return; }
+    if (len < 12) { send_error(SQLITE_MISUSE, "Invalid QUERY frame"); return; }
     size_t pos = 0;
+    uint32_t ms = rd_u32(req + pos); pos += 4;
     uint32_t slen = rd_u32(req + pos); pos += 4;
     if (pos + slen + 4 > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
     const char *sql_bytes = (const char *)(req + pos);
@@ -367,6 +388,9 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
     buf_init(&rows);
     uint32_t row_count = 0;
 
+    timed_out = 0;
+    deadline = now_ms() + (double)ms;
+    sqlite3_progress_handler(db, 1000, out_of_time, NULL);
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         row_count++;
         for (int c = 0; c < col_count; c++) {
@@ -394,12 +418,13 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
             }
         }
     }
+    sqlite3_progress_handler(db, 0, NULL, NULL);
 
     if (rc != SQLITE_DONE) {
-        const char *err = sqlite3_errmsg(db);
         buf_free(&rows);
+        /* (before finalize: errmsg belongs to the statement) */
+        send_error(rc, timed_out ? "Stopped: the query took too long" : sqlite3_errmsg(db));
         sqlite3_finalize(stmt);
-        send_error(rc, err);
         return;
     }
 
