@@ -89,21 +89,43 @@ connections_per_address_test_() ->
         end)
     end}.
 
-%% A page that stops compiling: the page of that error while you write, nothing about it in production
+%% A page that stops compiling: the page of that error while you write. Studio, the Admin Console and the reload stream
+%% go on, with what the last version that compiled registered, and Studio names the file.
 broken_page_test() ->
-    with_app(#{"ui/pages/index.lyne" => page("server_index", "/", "<p>served</p>")}, fun(#{project := #{config := Cfg} = Project} = C, Dir) ->
+    Files = #{"ui/pages/index.lyne" => page("server_index", "/", "<p>served</p>"),
+              "ui/api/ops.lyne" => <<"-module(server_ops).\n-admin(<<\"Double\">>).\n-rpc.\ntwice(N) -> N * 2.\n">>},
+    with_app(Files, fun(C, Dir) ->
         lyn_live_tests:with_server(C, fun(Port) ->
-            Ask = fun() -> lyn_live_tests:raw(Port, <<"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n">>) end,
-            ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Ask()),
+            Ask = fun(Method, Path, More) ->
+                Answer = lyn_live_tests:raw(Port, [Method, <<" ">>, Path, <<" HTTP/1.1\r\nhost: localhost\r\nx-lyn-studio: 1\r\nx-lyn-admin: 1\r\ncontent-type: application/json\r\n">>, More]),
+                <<"HTTP/1.1 ", Status:3/binary, _/binary>> = Answer,
+                [_, Body] = binary:split(Answer, <<"\r\n\r\n">>),
+                {Status, Body}
+            end,
+            Get = fun(Path) -> Ask(<<"GET">>, Path, <<"\r\n">>) end,
+            Tools = fun() ->
+                {<<"200">>, Overview} = Get(<<"/_lyn/studio/api/overview">>),
+                {<<"200">>, Graph} = Get(<<"/_lyn/studio/api/graph">>),
+                {<<"200">>, Schema} = Get(<<"/_lyn/admin/api/schema">>),
+                {<<"200">>, _} = Get(<<"/_lyn/studio">>),
+                #{<<"serverFunctionsCount">> := Count} = lyn_json:decode(Overview),
+                {Count, binary:match(Schema, <<"server_ops">>) =/= nomatch,
+                 [F || #{<<"file">> := F} <- maps:get(<<"problems">>, lyn_json:decode(Graph))]}
+            end,
+            {<<"200">>, _} = Get(<<"/">>),
+            ?assertEqual({1, true, []}, Tools()),
             timer:sleep(1100),
             ok = file:write_file(filename:join(Dir, "ui/pages/index.lyne"), page("server_index", "/", "<p>not closed")),
-            Broken = Ask(),
-            ?assertMatch(<<"HTTP/1.1 500", _/binary>>, Broken),
+            {<<"500">>, Broken} = Get(<<"/">>),
             ?assertMatch({_, _}, binary:match(Broken, <<"index.lyne">>)),
+            ?assertEqual({1, true, [<<"ui/pages/index.lyne">>]}, Tools()),
+            %% (a function of the app is part of the app: not until it compiles)
+            ?assertMatch({<<"500">>, _}, Get(<<"/_lyn/rpc">>)),
             ok = file:write_file(filename:join(Dir, "ui/pages/index.lyne"), page("server_index", "/", "<p>mended again</p>")),
-            ?assertMatch({_, _}, binary:match(Ask(), <<"mended again">>))
-        end),
-        _ = Project, _ = Cfg
+            {<<"200">>, Mended} = Get(<<"/">>),
+            ?assertMatch({_, _}, binary:match(Mended, <<"mended again">>)),
+            ?assertEqual({1, true, []}, Tools())
+        end)
     end).
 
 %% ---------------------------------------------------------------------------------------------

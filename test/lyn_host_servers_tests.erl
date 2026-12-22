@@ -49,7 +49,7 @@ cowboy_test() ->
     stand_in(cowboy_req, "method(#{m := M}) -> M. path(#{p := P}) -> P. qs(_) -> <<>>. headers(#{h := H}) -> H. peer(_) -> {{127,0,0,1}, 5}. scheme(_) -> <<\"http\">>."
         " read_body(#{b := []} = R) -> {ok, <<>>, R}; read_body(#{b := [B]} = R) -> {ok, B, R}; read_body(#{b := [B | T]} = R) -> {more, B, R#{b := T}}."
         " reply(S, H, B, R) -> self() ! {reply, S, H, iolist_to_binary(B)}, R."),
-    app(fun(Dir, _) ->
+    app(fun(Dir, Write) ->
         Project = lyn_project:load(Dir),
         Ask = fun(M, P, H, Parts) ->
             {ok, _, _} = lyn_cowboy:init(#{m => M, p => P, h => H, b => Parts}, #{project => Project}),
@@ -70,7 +70,12 @@ cowboy_test() ->
         Studio = #{<<"host">> => <<"localhost">>, <<"x-lyn-studio">> => <<"1">>},
         ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio, [])),
         ?assertMatch({403, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio#{<<"x_forwarded_for">> => <<"203.0.113.9">>}, [])),
-        ?assertMatch({403, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio#{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.9">>}, []))
+        ?assertMatch({403, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio#{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.9">>}, [])),
+        %% A file that doesn't compile: its page of the error, and Studio goes on
+        Write("ui/api/broken.lyne", <<"-module(host_not_whole).\n-rpc.\nf( -> 1.\n">>),
+        {500, _, Why} = Ask(<<"GET">>, <<"/">>, #{}, []),
+        ?assertMatch({_, _}, binary:match(Why, <<"broken.lyne">>)),
+        ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio, []))
     end).
 
 %% Elli's `peer/1` may believe X-Forwarded-For: the stand-in's says what `peer` holds, as if a header had told it

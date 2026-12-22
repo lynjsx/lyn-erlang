@@ -12,6 +12,7 @@
 -export([
     load/1,
     reload_if_changed/1,
+    for_request/2,
     recompile_file/2,
     check_all/1,
     find_lyne_files/1,
@@ -24,8 +25,20 @@ load(#lyn_config{} = Cfg) ->
 load(Dir) ->
     load(lyn_config:load_file(Dir)).
 
+%% When it doesn't compile, what the last version registered stays: Studio and the Admin Console go on showing it
 do_load(Cfg) ->
     lyn_state:init(),
+    Before = [{Ns, lyn_state:list_global(Ns)} || Ns <- [components, server_fns, rpc_allowlist, endpoints]],
+    try load_now(Cfg)
+    catch throw:{lyn_compile_error, _} = Why ->
+        lists:foreach(fun({Ns, Entries}) ->
+            lyn_state:clear_global(Ns),
+            lists:foreach(fun({K, V}) -> lyn_state:put_global(Ns, K, V) end, Entries)
+        end, Before),
+        throw(Why)
+    end.
+
+load_now(Cfg) ->
     lyn_component_registry:clear(),
     lyn_server_registry:clear(),
     ok = load_lib(Cfg),
@@ -59,6 +72,20 @@ do_load(Cfg) ->
 
 current() ->
     lyn_state:get_global(project, current).
+
+%% The project for a request: loaded again when a file has changed. Studio, the Admin Console and the stream that reloads
+%% pages answer from the last version that compiled: they are what shows what is wrong with the new one.
+for_request(Path, #{config := Cfg} = Project0) ->
+    Project = case current() of undefined -> Project0; P -> P#{config => Cfg} end,
+    try reload_if_changed(Project)
+    catch throw:{lyn_compile_error, _} = Why ->
+        case Path of
+            <<"/_lyn/studio", _/binary>> -> Project;
+            <<"/_lyn/admin", _/binary>> -> Project;
+            <<"/_lyn/hmr">> -> Project;
+            _ -> throw(Why)
+        end
+    end.
 
 reload_if_changed(#{config := #lyn_config{hot_reload = false}} = Proj) ->
     Proj;

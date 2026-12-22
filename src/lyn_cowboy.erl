@@ -21,7 +21,7 @@ init(CowboyReq0, State) ->
         {too_large, CowboyReq1} -> {ok, cowboy_req:reply(413, #{}, <<"Payload Too Large">>, CowboyReq1), State}
     end.
 
-answer(Body, CowboyReq0, #{project := Project0} = State) ->
+answer(Body, CowboyReq0, #{project := Project} = State) ->
     Method = cowboy_req:method(CowboyReq0),
     Path = cowboy_req:path(CowboyReq0),
     Qs = cowboy_req:qs(CowboyReq0),
@@ -36,9 +36,8 @@ answer(Body, CowboyReq0, #{project := Project0} = State) ->
         scheme => cowboy_req:scheme(CowboyReq0),
         remote_ip => list_to_binary(inet:ntoa(PeerIp))
     }),
-    Project = lyn_project:reload_if_changed(Project0),
     #lyn_res{status = Status, headers = Hdrs0, cookies = Cookies, body = RespBody} =
-        without_stream(lyn_http_app:handle(Req, Project)),
+        without_stream(lyn_http_app:answer(Req, Project)),
     %% Cowboy writes a list of cookies as one header line each
     Hdrs1 = case Cookies of
         [] -> Hdrs0;
@@ -60,7 +59,7 @@ read_cowboy_body(Req0, Acc) ->
     end.
 
 %% Elli handler helper
-handle_elli(ElliReq, Project0) ->
+handle_elli(ElliReq, Project) ->
     Method = elli_request:method(ElliReq),
     RawPath = elli_request:raw_path(ElliReq),
     Headers = elli_request:headers(ElliReq),
@@ -72,9 +71,8 @@ handle_elli(ElliReq, Project0) ->
         body => Body,
         remote_ip => elli_peer(ElliReq, Headers)
     }),
-    Project = lyn_project:reload_if_changed(Project0),
     #lyn_res{status = Status, headers = Hdrs, cookies = Cookies, body = RespBody} =
-        without_stream(lyn_http_app:handle(Req, Project)),
+        without_stream(lyn_http_app:answer(Req, Project)),
     OutHdrs = [{K, V} || {K, V} <- maps:to_list(Hdrs)] ++ [{<<"set-cookie">>, C} || C <- Cookies],
     {Status, OutHdrs, RespBody}.
 

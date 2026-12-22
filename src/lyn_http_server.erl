@@ -138,14 +138,11 @@ peer_ip(Sock) ->
         _ -> <<"0.0.0.0">>
     end.
 
-handle_conn(Sock, RemoteIp, #{config := Cfg} = Project0, Port) ->
+handle_conn(Sock, RemoteIp, #{config := Cfg} = Project, Port) ->
     try
         case read_http_request(Sock, RemoteIp, Port, Cfg) of
             {ok, Req} ->
-                Project = lyn_project:reload_if_changed(
-                    case lyn_project:current() of undefined -> Project0; P -> P#{config => Cfg} end
-                ),
-                case lyn_http_app:handle(Req#lyn_req{socket = Sock}, Project) of
+                case lyn_http_app:answer(Req#lyn_req{socket = Sock}, Project) of
                     #lyn_res{sse = SseFun} = Res when is_function(SseFun, 1) ->
                         _ = send_sse_headers(Sock, Res),
                         SseFun(Sock);
@@ -159,8 +156,6 @@ handle_conn(Sock, RemoteIp, #{config := Cfg} = Project0, Port) ->
                 ok
         end
     catch
-        throw:{lyn_compile_error, Err} ->
-            send_response(Sock, <<"GET">>, lyn_error_page:render_compile_error(Err, Cfg));
         Class:Reason:Stack ->
             logger:error("Lyn: the request failed outside the app: ~p:~p ~p", [Class, Reason, Stack]),
             try send_response(Sock, <<"GET">>, lyn_response:text(<<"Internal Server Error">>, 500)) catch _:_ -> ok end

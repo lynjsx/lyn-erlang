@@ -13,7 +13,7 @@
 
 -include("lyn.hrl").
 
--export([handle/2, try_static/3]).
+-export([answer/2, handle/2, try_static/3]).
 
 -define(MIME_TYPES, #{
     <<".html">> => <<"text/html; charset=utf-8">>,
@@ -35,6 +35,13 @@
     <<".pdf">> => <<"application/pdf">>,
     <<".csv">> => <<"text/csv; charset=utf-8">>
 }).
+
+%% What a server asks for: the project as it is now, or the page about what doesn't compile in it
+answer(#lyn_req{path = Path} = Req, #{config := Cfg} = Project0) ->
+    try lyn_project:for_request(Path, Project0) of
+        Project -> handle(Req, Project)
+    catch throw:{lyn_compile_error, Err} -> lyn_error_page:render_compile_error(Err, Cfg)
+    end.
 
 handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
     Req0 = lyn_request:apply_proxies(ReqIn, Cfg),
