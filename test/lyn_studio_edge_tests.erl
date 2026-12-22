@@ -204,7 +204,17 @@ odd_tables_test() ->
         Bad = spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT * FROM no_such_table">>}),
         ?assertEqual(400, status(Bad)),
         ?assertMatch(<<"no such table", _/binary>>, err(Bad)),
-        ?assertEqual(400, status(spost(C, <<"db/query">>, #{<<"sql">> => <<"DELETE FROM nothing_here">>, <<"allowWrite">> => true})))
+        ?assertEqual(400, status(spost(C, <<"db/query">>, #{<<"sql">> => <<"DELETE FROM nothing_here">>, <<"allowWrite">> => true}))),
+        %% NUL: kept in a value (\u0000 in the JSON); a table name with one is no table; SQL with one isn't run
+        ok = lyn_db:exec_raw(<<"CREATE TABLE nul_values (v TEXT)">>),
+        _ = lyn_db:execute(<<"INSERT INTO nul_values VALUES (?)">>, [<<"a", 0, "b">>]),
+        NulRows = sget(C, <<"db/rows?table=nul_values">>),
+        ?assertNotEqual(nomatch, binary:match(maps:get(body, NulRows), <<"a\\u0000b">>)),
+        ?assertMatch(#{<<"items">> := [#{<<"v">> := <<"a", 0, "b">>}]}, json(NulRows)),
+        ?assertEqual(404, status(sget(C, <<"db/rows?table=nul%00values">>))),
+        NulSql = spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT 1", 0, "; DROP TABLE nul_values">>}),
+        ?assertMatch({403, {_, _}}, {status(NulSql), binary:match(err(NulSql), <<"NUL">>)}),
+        ?assert(lists:member(<<"nul_values">>, lyn_db:tables()))
     end).
 
 more_than_200_rows_test() ->
@@ -255,7 +265,15 @@ twice_at_once_test() ->
         ?assertNotEqual(nomatch, binary:match(err(Again), <<"from_erl already exists">>)),
         %% Adding the same kit component twice: one wins, the other is told the file is there
         [A1, A2] = Run(<<"ui/add">>, #{<<"name">> => <<"Pagination">>}),
-        ?assertEqual([200, 400], lists:sort([A1, A2]))
+        ?assertEqual([200, 400], lists:sort([A1, A2])),
+        %% Retrying the same failed job twice: it goes back to the queue once
+        lyn_queue:ensure_table(),
+        lyn_queue:register_handler(<<"edge_twice">>, fun(_) -> error(on_purpose) end),
+        lyn_queue:enqueue(<<"edge_twice">>, #{}, #{max_attempts => 1}),
+        ?assertMatch(#{<<"processed">> := 1}, json(spost(C, <<"queue/work">>, #{}))),
+        #{<<"failed">> := [#{<<"id">> := FailedId}]} = json(sget(C, <<"queue">>)),
+        ?assertEqual([200, 404], lists:sort(Run(<<"queue/retry">>, #{<<"id">> => FailedId}))),
+        ?assertMatch(#{<<"stats">> := #{<<"pending">> := 1, <<"failed">> := 0}}, json(sget(C, <<"queue">>)))
     end).
 
 %% ---------------------------------------------------------------------------------------------

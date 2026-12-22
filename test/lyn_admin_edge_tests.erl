@@ -420,7 +420,7 @@ env_password_test() ->
 
 %% A session cookie that was changed is no session
 tampered_session_test() ->
-    with_app(fun(C, _) ->
+    with_app(fun(C, Dir) ->
         os:putenv("LYN_ADMIN_PASSWORD", "first long password"),
         S = client(login(C, <<"admin">>, <<"first long password">>)),
         ?assertEqual(200, status(aget(S, <<"schema">>))),
@@ -429,7 +429,16 @@ tampered_session_test() ->
         ?assertEqual(401, status(aget(S#{cookies => Tampered}, <<"schema">>))),
         Swapped = maps:map(fun(_, V) -> binary:replace(V, binary:part(V, 0, 1), <<"Z">>) end, Cookies),
         ?assertEqual(401, status(aget(S#{cookies => Swapped}, <<"schema">>))),
-        ?assertEqual(401, status(aget(S#{cookies => #{}}, <<"schema">>)))
+        ?assertEqual(401, status(aget(S#{cookies => #{}}, <<"schema">>))),
+        %% A session that expired on the server is no session either
+        ?assertEqual(200, status(aget(S, <<"schema">>))),
+        Files = filelib:wildcard(filename:join([Dir, ".lyn-cache", "sessions", "*"])),
+        ?assertNotEqual([], Files),
+        [begin
+             {ok, Json} = file:read_file(F),
+             ok = file:write_file(F, lyn_json:encode((lyn_json:decode(Json))#{<<"exp">> => erlang:system_time(second) - 1}))
+         end || F <- Files],
+        ?assertEqual(401, status(aget(S, <<"schema">>)))
     end).
 
 users_table_test() ->
