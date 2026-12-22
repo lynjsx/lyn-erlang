@@ -402,8 +402,7 @@ ui_kit_paths_test() ->
         ok = filelib:ensure_dir(filename:join(Dir, "ui/components/x")),
         ok = file:change_mode(filename:join(Dir, "ui/components"), 8#555),
         RO = spost(C, <<"ui/add">>, #{<<"name">> => <<"Pagination">>}),
-        ?assert(lists:member(status(RO), [400, 500])),
-        ?assertMatch(#{<<"error">> := <<_/binary>>}, json(RO))
+        ?assertMatch({400, #{<<"error">> := <<"Could not write ui/components/pagination.lyne: permission denied">>}}, {status(RO), json(RO)})
     end).
 
 %% GitHub unreachable, rate-limited, or answering junk
@@ -441,4 +440,44 @@ remote_failures_test() ->
             ?assert(lists:member(status(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>,
                                                                         <<"commit">> => <<"../../etc">>})), [400, 404, 502]))
         after lyn_ui_kit:set_fetcher(undefined) end
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% Odds and ends
+
+odds_and_ends_test() ->
+    Files = (app_files())#{"ui/pages/open.lyne" => <<"-module(edge_open).\n-page(\"/open\").\n-auth(false).\nopen() -> <p>open</p>.\n">>,
+                           "lyn.json" => <<"{\"name\": \"Edge\", \"components\": \"../shared components\"}">>},
+    with_app(Files, fun(C, Dir) ->
+        connect(Dir),
+        lyn_queue:ensure_table(),
+        %% A call from a sibling site or with no Sec-Fetch-Site at all (a tool, not a browser)
+        Same = sget(C, <<"ui/remote?repo=someone/x">>, ?STUDIO#{<<"sec-fetch-site">> => <<"same-site">>}),
+        ?assertMatch({403, <<"Cross-site requests to Lyn Studio are not allowed">>}, {status(Same), err(Same)}),
+        ?assertEqual(200, status(spost(C, <<"queue/forget">>, #{<<"all">> => true}, ?STUDIO#{<<"sec-fetch-site">> => <<"none">>}))),
+        %% -auth(false) is no guard to show
+        #{<<"pages">> := Pages} = json(sget(C, <<"routes">>)),
+        ?assertMatch([#{<<"attributes">> := []}], [P || #{<<"path">> := <<"/open">>} = P <- Pages]),
+        %% Components kept outside the project: their folder from the project's, or as it is when it is absolute
+        ?assertEqual(<<"../shared components">>, maps:get(<<"componentsDir">>, json(sget(C, <<"ui/catalog">>)))),
+        Shared = filename:join(filename:dirname(Dir), "shared components"),
+        ok = file:write_file(filename:join(Dir, "lyn.json"), lyn_json:encode(#{<<"name">> => <<"Edge">>, <<"components">> => list_to_binary(Shared)})),
+        ?assertEqual(list_to_binary(Shared), maps:get(<<"componentsDir">>, json(sget(lyn_test:new(Dir), <<"ui/catalog">>)))),
+        %% Ids that aren't whole numbers
+        ?assertMatch(#{<<"ok">> := false}, json(spost(C, <<"queue/forget">>, #{<<"id">> => 2.5}))),
+        ?assertEqual(400, status(spost(C, <<"queue/forget">>, #{<<"id">> => true}))),
+        %% Someone the app doesn't know (no users table, no loader): impersonated by id all the same
+        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := 4242}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 4242}))),
+        ?assertMatch(#{<<"isImpersonating">> := false}, json(spost(C, <<"impersonation/stop">>, #{}))),
+        %% Fields of the wrong type
+        ?assertEqual(400, status(spost(C, <<"ui/remote/install">>, #{<<"file">> => [<<"a.lyne">>], <<"repo">> => 5, <<"branch">> => true}))),
+        ?assertEqual(400, status(spost(C, <<"ui/export">>, #{<<"file">> => null, <<"name">> => 1.5}))),
+        %% A file that stopped compiling since the app loaded: its error, not a crash
+        ok = file:write_file(filename:join(Dir, "ui/pages/open.lyne"), <<"-page(\"/open\").\nopen() -> <p>.\n">>),
+        Broken = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),
+        ?assertMatch({500, <<_/binary>>}, {status(Broken), err(Broken)}),
+        %% A store that can't be listed
+        lyn_cache:use_driver({redis, <<"redis://127.0.0.1:1">>}),
+        try ?assertMatch(#{<<"store">> := <<"RedisStore">>, <<"listed">> := false, <<"entries">> := []}, json(sget(C, <<"cache">>)))
+        after lyn_cache:use_driver(ets) end
     end).

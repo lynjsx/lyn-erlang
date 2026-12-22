@@ -15,6 +15,7 @@ app_files() ->
         "ui/admin_ops.lyne" => <<"-module(admin_ops).
 %% Server functions with no -admin: every name below makes discovery guess its type and inputs
 
+%% Reads users from CSV text
 -rpc.
 import_users(Csv) -> #{<<\"rows\">> => length(binary:split(Csv, <<\"\\n\">>, [global]))}.
 
@@ -63,7 +64,19 @@ gives_text_list() -> \"plain text\".
 gives_list() -> [one, 2, <<\"three\">>].
 
 -rpc.
-gives_nested() -> #{1 => one, key => [<<\"x\">>]}.
+gives_nested() -> #{1 => one, key => [<<\"x\">>], 1.5 => half}.
+
+-rpc.
+set_limit(N, Tags, Ratio) when is_integer(N), is_list(Tags), is_float(Ratio) -> #{n => N, tags => Tags, ratio => Ratio}.
+
+-rpc.
+gives_response() -> lyn_response:json(#{<<\"made\">> => true}, 201).
+
+-rpc.
+gives_error_response() -> lyn_response:text(<<\"teapot\">>, 418).
+
+-rpc.
+gives_nested_response() -> [lyn_response:text(<<\"inside\">>)].
 ">>,
         "ui/api/admin_api.lyne" => <<"-module(edge_admin_api).
 
@@ -94,7 +107,22 @@ echo(P) -> P.
 -route({get, \"/api/admin/guarded\"}).
 -middleware(edge_admin_mw).
 guarded(_) -> <<\"ran\">>.
-">>,
+
+-route({get, \"/api/admin\"}).
+root(_) -> ok.
+
+-route({get, \"/api/admin/typed/:f::float/:b::bool/:i::integer\"}).
+typed(P) -> P.
+
+-route({post, \"/api/admin/loose\"}).
+-admin(#{fields => none, group => \"🎉\"}).
+loose(P) -> P.
+
+-route({post, \"/api/admin/odd_fields\"}).
+-admin(#{fields => [{a, required}, {b, #{options => 5}}, {c, #{<<\"type\">> => <<\"textarea\">>, \"label\" => \"Text key\", 1 => one}}]}).
+odd_fields(P) -> P.
+"/utf8>>,
+        "ui/admin_first.lyne" => <<"-admin(true).\nfirst_thing() -> ok.\n">>,
         "ui/hidden.lyne" => <<"-module(edge_hidden).
 -admin(#{hidden => true}).
 admin_secret_tool() -> secret.
@@ -568,7 +596,7 @@ invoke_results_test() ->
         ?assertEqual(<<"{a,1}">>, Result(<<"gives_tuple">>)),
         ?assertEqual(<<"plain text">>, Result(<<"gives_text_list">>)),
         ?assertEqual([<<"one">>, 2, <<"three">>], Result(<<"gives_list">>)),
-        ?assertEqual(#{<<"1">> => <<"one">>, <<"key">> => [<<"x">>]}, Result(<<"gives_nested">>)),
+        ?assertEqual(#{<<"1">> => <<"one">>, <<"key">> => [<<"x">>], <<"1.5">> => <<"half">>}, Result(<<"gives_nested">>)),
         ?assertMatch(#{<<"rows">> := 3}, maps:get(<<"result">>, json(invoke(C, <<"admin_rpc:admin_ops:import_users">>, #{<<"csv">> => <<"a\nb\nc">>})))),
         %% Errors: the function's own status, validation, a crash with its reason in development
         Refused = invoke(C, <<"admin_rpc:admin_ops:refuses">>),
@@ -680,4 +708,129 @@ rbac_edges_test() ->
             ?assertEqual(403, status(Denied)),
             ?assertMatch(<<"This needs the 'billing.refund' permission", _/binary>>, maps:get(<<"error">>, json(Denied)))
         after lyn_permissions:clear() end
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% More of what discovery makes of odd declarations, and results of every shape
+
+more_discovery_test() ->
+    with_app(fun(C, Dir) ->
+        P = fun(Id) -> [{N, In, V} || #{<<"name">> := N, <<"input">> := In, <<"valueType">> := V} <- maps:get(<<"params">>, item(C, Id))] end,
+        %% Guards say what the inputs are
+        ?assertEqual([{<<"n">>, <<"number">>, <<"int">>}, {<<"tags">>, <<"json">>, <<"array">>}, {<<"ratio">>, <<"number">>, <<"float">>}],
+                     P(<<"admin_rpc:admin_ops:set_limit">>)),
+        %% A path with nothing but api/admin, fields that aren't a list, a group with nothing for a slug
+        ?assertMatch(#{<<"group">> := <<"General">>}, item(C, <<"endpoint:GET:/api/admin">>)),
+        ?assertMatch(#{<<"params">> := [], <<"group">> := <<"🎉"/utf8>>, <<"groupSlug">> := <<"general">>}, item(C, <<"endpoint:POST:/api/admin/loose">>)),
+        %% Field options that aren't a map, options that aren't a list, keys as text
+        ?assertEqual([{<<"a">>, <<"text">>, <<"string">>}, {<<"b">>, <<"text">>, <<"string">>}, {<<"c">>, <<"textarea">>, <<"string">>}],
+                     P(<<"endpoint:POST:/api/admin/odd_fields">>)),
+        #{<<"params">> := [_, #{<<"options">> := []}, #{<<"label">> := <<"Text key">>}]} = item(C, <<"endpoint:POST:/api/admin/odd_fields">>),
+        %% The comment above a function is its description; none for a function on a file's first line, or a file that can't be read
+        ?assertMatch(#{<<"description">> := <<"Reads users from CSV text">>},
+                     item(C, <<"admin_rpc:admin_ops:import_users">>)),
+        [First] = [I || #{<<"id">> := Id} = I <- maps:get(<<"items">>, json(aget(C, <<"schema">>))), binary:match(Id, <<"first_thing">>) =/= nomatch],
+        ?assertMatch(#{<<"description">> := <<>>}, First),
+        Ops = filename:join(Dir, "ui/admin_ops.lyne"),
+        ok = file:change_mode(Ops, 8#000),
+        try ?assertMatch(#{<<"description">> := <<>>}, item(C, <<"admin_rpc:admin_ops:import_users">>))
+        after file:change_mode(Ops, 8#644) end
+    end).
+
+more_results_test() ->
+    with_app(fun(C, _) ->
+        %% A response of the function's own: its status and body
+        ?assertMatch({200, #{<<"ok">> := true, <<"status">> := 201, <<"result">> := #{<<"made">> := true}}},
+                     {status(invoke(C, <<"admin_rpc:admin_ops:gives_response">>)), json(invoke(C, <<"admin_rpc:admin_ops:gives_response">>))}),
+        Tea = invoke(C, <<"admin_rpc:admin_ops:gives_error_response">>),
+        ?assertMatch({418, #{<<"ok">> := false, <<"status">> := 418, <<"result">> := <<"teapot">>}}, {status(Tea), json(Tea)}),
+        ?assertMatch(#{<<"result">> := [<<"inside">>]}, json(invoke(C, <<"admin_rpc:admin_ops:gives_nested_response">>))),
+        ?assertMatch(#{<<"result">> := #{<<"1.5">> := <<"half">>}}, json(invoke(C, <<"admin_rpc:admin_ops:gives_nested">>))),
+        ?assertMatch(#{<<"result">> := #{<<"n">> := 3, <<"ratio">> := 0.5}},
+                     json(invoke(C, <<"admin_rpc:admin_ops:set_limit">>, #{<<"n">> => 3, <<"tags">> => [], <<"ratio">> => 0.5}))),
+        %% Path values the route can't take, each type
+        Typed = fun(F, B, I) -> json(invoke(C, <<"endpoint:GET:/api/admin/typed/:f::float/:b::bool/:i::integer">>,
+                                            #{<<"f">> => F, <<"b">> => B, <<"i">> => I})) end,
+        ?assertMatch(#{<<"result">> := #{<<"f">> := 1.5, <<"b">> := true, <<"i">> := 7}}, Typed(<<"1.5">>, <<"true">>, <<"7">>)),
+        ?assertMatch(#{<<"result">> := #{<<"f">> := 2.0, <<"b">> := false}}, Typed(2, <<"0">>, 7)),
+        ?assertMatch(#{<<"error">> := <<"'f' must be a number.">>}, Typed(<<"x">>, <<"true">>, <<"7">>)),
+        ?assertMatch(#{<<"error">> := <<"'b' must be true or false.">>}, Typed(<<"1">>, <<"maybe">>, <<"7">>)),
+        ?assertMatch(#{<<"error">> := <<"'i' must be a whole number.">>}, Typed(<<"1">>, <<"1">>, <<"7.5">>)),
+        %% Registered with keys as text
+        ok = lyn_admin:register(<<"texty">>, fun(V) -> V end, #{<<"title">> => <<"Text keys">>, "group" => "Odd", 7 => seven,
+                                                                 fields => [{<<"v">>, #{"type" => "textarea"}}]}),
+        try
+            ?assertMatch(#{<<"title">> := <<"Text keys">>, <<"group">> := <<"Odd">>, <<"params">> := [#{<<"input">> := <<"textarea">>}]},
+                         item(C, <<"registered:texty">>)),
+            ?assertMatch(#{<<"result">> := <<"é"/utf8>>}, json(invoke(C, <<"registered:texty">>, #{<<"v">> => <<"é"/utf8>>})))
+        after lyn_admin:unregister(<<"texty">>) end
+    end).
+
+%% Accounts that change under a signed-in console, and the users tables apps really have
+more_accounts_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        %% The email exactly as stored
+        ?assertEqual(200, status(login(C, <<"Boss@Example.com">>, <<"right-password">>))),
+        reset_limits(),
+        S = client(login(C, <<"al@example.com">>, <<"right-password">>)),
+        ?assertEqual(200, status(aget(S, <<"schema">>))),
+        %% The users table went away: so did the console's session (this computer in development still opens the console,
+        %% as it does with no way to sign in)
+        ok = lyn_db:exec_raw(<<"ALTER TABLE users RENAME TO people">>),
+        ?assertMatch({200, #{<<"mode">> := <<"dev-loopback">>, <<"loginAvailable">> := false}}, {status(aget(S, <<"schema">>)), json(aget(S, <<"schema">>))}),
+        ?assertEqual(403, status(aget(S, <<"schema">>, #{remote_ip => <<"203.0.113.9">>}))),
+        %% A users table without an id column: signs in, and stays signed in
+        ok = lyn_db:exec_raw(<<"CREATE TABLE users (email TEXT PRIMARY KEY, password_hash TEXT, role TEXT)">>),
+        _ = lyn_db:execute(<<"INSERT INTO users VALUES ('ops@example.com', ?, 'admin')">>, [lyn_auth:hash_password(<<"pw-pw-pw-pw">>)]),
+        reset_limits(),
+        In = login(C, <<"ops@example.com">>, <<"pw-pw-pw-pw">>),
+        ?assertMatch({200, #{<<"user">> := #{<<"email">> := <<"ops@example.com">>}}}, {status(In), json(In)}),
+        S2 = client(In),
+        ?assertMatch({200, #{<<"loggedIn">> := true}}, {status(aget(S2, <<"schema">>)), json(aget(S2, <<"schema">>))}),
+        %% ...until its password changes
+        _ = lyn_db:execute(<<"UPDATE users SET password_hash = 'changed'">>, []),
+        ?assertEqual(401, status(aget(S2, <<"schema">>))),
+        %% A table with neither id nor email: by username
+        ok = lyn_db:exec_raw(<<"DROP TABLE users">>),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE users (username TEXT, password_hash TEXT, role TEXT)">>),
+        _ = lyn_db:execute(<<"INSERT INTO users VALUES ('root', ?, 'admin')">>, [lyn_auth:hash_password(<<"pw-pw-pw-pw">>)]),
+        reset_limits(),
+        S3 = client(login(C, <<"root">>, <<"pw-pw-pw-pw">>)),
+        ?assertEqual(200, status(aget(S3, <<"schema">>))),
+        _ = lyn_db:execute(<<"UPDATE users SET role = 'member'">>, []),
+        ?assertEqual(401, status(aget(S3, <<"schema">>)))
+    end).
+
+more_dev_accounts_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        _ = lyn_db:execute(<<"INSERT INTO users (id, name, email, role) VALUES (4, NULL, NULL, 'admin')">>, []),
+        Page = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>)),
+        [?assertNotEqual({F, nomatch}, {F, binary:match(Page, F)}) || F <- [<<"\"id\":\"4\"">>, <<"\"name\":null">>, <<"\"email\":null">>]],
+        lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"r-1">>, <<"name">> => null, <<"role">> => <<"Admin">>}] end),
+        try
+            Page2 = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>)),
+            [?assertNotEqual({F, nomatch}, {F, binary:match(Page2, F)}) || F <- [<<"\"id\":\"r-1\"">>, <<"\"role\":\"Admin\"">>]],
+            ?assertEqual(nomatch, binary:match(Page2, <<"\"id\":\"4\"">>)),
+            ?assertMatch(#{<<"user">> := #{<<"id">> := <<"r-1">>}}, json(apost(C, <<"dev-login">>, #{<<"id">> => <<"r-1">>})))
+        after lyn_auth:set_accounts_resolver(undefined) end
+    end).
+
+more_rbac_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        %% A guard lets someone in without an account: they may change every role
+        lyn_admin:configure(#{guard => fun(_) -> true end}),
+        #{<<"role">> := #{<<"id">> := R1}} = json(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"Any">>, <<"permissions">> => [<<"billing.refund">>]})),
+        %% Ids as floats, booleans and text; lists that aren't lists
+        ?assertMatch(#{<<"role">> := #{<<"name">> := <<"Float id">>, <<"permissions">> := []}},
+                     json(apost(C, <<"rbac/roles">>, #{<<"id">> => R1 * 1.0, <<"name">> => <<"Float id">>, <<"permissions">> => <<"not a list">>}))),
+        #{<<"group">> := G} = json(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"G">>, <<"roleIds">> => [1.9, true, integer_to_binary(R1)],
+                                                                 <<"memberIds">> => #{<<"not">> => <<"a list">>}})),
+        ?assertMatch(#{<<"roleIds">> := [R1], <<"memberIds">> := []}, G),
+        %% Inspect without a check
+        I = json(aget(C, <<"rbac/inspect?userId=1">>)),
+        ?assertNot(maps:is_key(<<"check">>, I)),
+        ?assertMatch(#{<<"user">> := #{<<"id">> := 1, <<"email">> := <<"al@example.com">>}}, I)
     end).

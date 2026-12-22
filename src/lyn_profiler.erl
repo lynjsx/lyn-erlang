@@ -217,12 +217,11 @@ redact_query(#{<<"bindings">> := Bs} = Q) ->
 password_hash(B) ->
     re:run(B, <<"^(pbkdf2_sha256\\$|\\$(2[abxy]|argon2i|argon2id)\\$)">>) =/= nomatch.
 
-redact_headers(H) when is_map(H) ->
+redact_headers(H) ->
     maps:from_list([{key(K), case lists:member(string:lowercase(key(K)), ?REDACT_HEADERS) of
                                  true -> ?MASK;
                                  false -> plain(V)
-                             end} || {K, V} <- maps:to_list(H)]);
-redact_headers(_) -> #{}.
+                             end} || {K, V} <- maps:to_list(H)]).
 
 preview(<<>>, _) -> null;
 preview(Body, Type) ->

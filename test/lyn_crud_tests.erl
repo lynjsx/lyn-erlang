@@ -1,0 +1,198 @@
+-module(lyn_crud_tests).
+-include_lib("eunit/include/eunit.hrl").
+-include("lyn.hrl").
+
+%% The CRUD generator: fields from a table's columns or from a spec, the table's name from a model's, the page it
+%% writes (which compiles, and whose server functions store what a form sends), the migration for a new table,
+%% and every way it says no.
+
+with_app(Fun) ->
+    {ok, _} = application:ensure_all_started(lyn),
+    try lyn_db:close() catch _:_ -> ok end,
+    Dir = lyn_test:tmp_dir("crud"),
+    ok = filelib:ensure_dir(filename:join([Dir, "database", "migrations", "x"])),
+    ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{\"name\": \"Crud\"}">>),
+    Cfg = lyn_config:load(Dir),
+    {ok, _} = lyn_db:connect(filename:join([Dir, "database", "app.sqlite"])),
+    try Fun(Cfg, Dir)
+    after
+        try lyn_db:close() catch _:_ -> ok end,
+        file:del_dir_r(Dir)
+    end.
+
+err(Fun) ->
+    try Fun(), no_error
+    catch error:{crud, Msg} -> Msg
+    end.
+
+page_module(Dir, File) ->
+    #{compiled := Compiled} = lyn_project:load(Dir),
+    [M] = [M || #{file := F, module := M} <- Compiled, filename:basename(unicode:characters_to_list(F)) =:= File],
+    M.
+
+%% ---------------------------------------------------------------------------------------------
+
+from_table_test() ->
+    with_app(fun(Cfg, Dir) ->
+        ok = lyn_db:exec_raw(<<"CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL, qty INTEGER, active BOOLEAN, "
+                               "weight DOUBLE, amount NUMERIC(10,2), \"Bad-Name\" TEXT, created_at TEXT, updated_at TEXT)">>),
+        R = lyn_crud:generate(<<"Product">>, Cfg, #{}),
+        ?assertMatch(#{table := <<"products">>, component := <<"products_page">>, route := <<"/products">>, mode := <<"Paginated DataTable">>,
+                       migration := undefined}, R),
+        ?assertEqual([{<<"name">>, <<"string">>, true}, {<<"price">>, <<"float">>, false}, {<<"qty">>, <<"int">>, false},
+                      {<<"active">>, <<"bool">>, false}, {<<"weight">>, <<"float">>, false}, {<<"amount">>, <<"float">>, false}],
+                     [{N, T, Req} || #{name := N, type := T, required := Req} <- maps:get(fields, R)]),
+        ?assertEqual(list_to_binary(filename:join([Dir, "ui", "pages", "products.lyne"])), maps:get(path, R)),
+        {ok, Source} = file:read_file(maps:get(path, R)),
+        ?assertNotEqual(nomatch, binary:match(Source, <<"-permission(<<\"products.manage\">>).">>)),
+        ?assertEqual(nomatch, binary:match(Source, <<"-auth(true)">>)),
+        ?assertNotEqual(nomatch, binary:match(Source, <<"<nav ">>)),
+        ?assertNotEqual(nomatch, binary:match(Source, <<"type=\"checkbox\"">>)),
+        %% The page's server functions store what the form sends, as the column wants it
+        M = page_module(Dir, "products.lyne"),
+        #{<<"items">> := [Mug], <<"page">> := 1, <<"lastPage">> := 1, <<"total">> := 1} =
+            M:save_row(null, #{<<"name">> => <<" Mug ">>, <<"price">> => <<"2.5">>, <<"qty">> => <<"3">>, <<"active">> => true,
+                               <<"weight">> => <<"2">>, <<"amount">> => <<>>, <<"id">> => 99, <<"other">> => <<"ignored">>}, 1),
+        ?assertMatch(#{<<"name">> := <<"Mug">>, <<"price">> := 2.5, <<"qty">> := 3, <<"active">> := 1, <<"weight">> := 2.0, <<"amount">> := undefined}, Mug),
+        Id = maps:get(<<"id">>, Mug),
+        #{<<"items">> := [Mug2]} = M:save_row(Id, #{<<"name">> => <<"Cup 🍵 </script>"/utf8>>, <<"price">> => 4, <<"qty">> => 5, <<"active">> => <<"false">>,
+                                                    <<"weight">> => null, <<"amount">> => 1.25}, 1),
+        ?assertMatch(#{<<"name">> := <<"Cup 🍵 </script>"/utf8>>, <<"price">> := 4.0, <<"qty">> := 5, <<"active">> := 0, <<"weight">> := undefined, <<"amount">> := 1.25}, Mug2),
+        %% A required field left empty
+        ?assertThrow({lyn_rpc_error, 422, _, #{<<"name">> := [<<"Required">>]}}, M:save_row(null, #{<<"name">> => <<"   ">>}, 1)),
+        ?assertThrow({lyn_rpc_error, 422, _, _}, M:save_row(null, #{}, 1)),
+        %% Pages past the last are the last; delete
+        _ = [M:save_row(null, #{<<"name">> => integer_to_binary(N)}, 1) || N <- lists:seq(1, 30)],
+        ?assertMatch(#{<<"page">> := 2, <<"lastPage">> := 2, <<"total">> := 31}, M:list_rows(7)),
+        ?assertMatch(#{<<"page">> := 1}, M:list_rows(0)),
+        ?assertMatch(#{<<"total">> := 30}, M:delete_row(Id, 1)),
+        %% There already: not without force
+        ?assertEqual(<<"ui/pages/products.lyne is there already (tick Overwrite in Studio, or pass --force, to replace it)">>,
+                     err(fun() -> lyn_crud:generate(<<"products">>, Cfg, #{}) end)),
+        ?assertMatch(#{table := <<"products">>}, lyn_crud:generate(<<"products">>, Cfg, #{force => true, virtual => true, auth => true})),
+        {ok, Virtual} = file:read_file(maps:get(path, R)),
+        ?assertNotEqual(nomatch, binary:match(Virtual, <<"-auth(true).">>)),
+        ?assertNotEqual(nomatch, binary:match(Virtual, <<"lyn_query:limit(Q, 10000)">>)),
+        ?assertEqual(nomatch, binary:match(Virtual, <<"<nav ">>)),
+        M2 = page_module(Dir, "products.lyne"),
+        ?assertMatch(#{<<"page">> := 1, <<"lastPage">> := 1, <<"items">> := [_ | _]}, M2:list_rows(5))
+    end).
+
+from_fields_test() ->
+    with_app(fun(Cfg, Dir) ->
+        Spec = <<"title:string, price:number, done:boolean, count:integer, notes:text:nullable, email:email, id, 9bad, :x, odd:weird, "
+                 "Mixed-Case!:INT, blank: , tail">>,
+        ?assertEqual([{<<"title">>, <<"string">>, true}, {<<"price">>, <<"float">>, true}, {<<"done">>, <<"bool">>, true},
+                      {<<"count">>, <<"int">>, true}, {<<"notes">>, <<"text">>, false}, {<<"email">>, <<"email">>, true},
+                      {<<"odd">>, <<"string">>, true}, {<<"mixedcase">>, <<"int">>, true}, {<<"blank">>, <<"string">>, true},
+                      {<<"tail">>, <<"string">>, true}],
+                     [{N, T, R} || #{name := N, type := T, required := R} <- lyn_crud:parse_fields(Spec)]),
+        ?assertMatch([#{label := <<"Due Date">>}], lyn_crud:parse_fields(<<"due_date:string">>)),
+        ?assertEqual([], lyn_crud:parse_fields(<<" , ,">>)),
+        R = lyn_crud:generate("Category", Cfg, #{fields => <<"name:string,rank:int,score:float,shown:bool,about:text:nullable">>, virtual => true}),
+        ?assertMatch(#{table := <<"categories">>, mode := <<"VirtualList">>, migration := <<"database/migrations/", _/binary>>}, R),
+        {ok, Sql} = file:read_file(filename:join(Dir, maps:get(migration, R))),
+        ?assertNotEqual(nomatch, binary:match(Sql, <<"name TEXT NOT NULL,\n    rank INTEGER NOT NULL,\n    score REAL NOT NULL,\n    shown INTEGER NOT NULL,\n    about TEXT,\n">>)),
+        ?assertNotEqual(nomatch, binary:match(Sql, <<"-- down\nDROP TABLE IF EXISTS categories;">>)),
+        {ok, Source} = file:read_file(maps:get(path, R)),
+        ?assertNotEqual(nomatch, binary:match(Source, <<"<textarea value=">>)),
+        %% The migration runs, and the page works on the table it made
+        _ = lyn_migrator:migrate(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
+        M = page_module(Dir, "categories.lyne"),
+        ?assertMatch(#{<<"items">> := [#{<<"name">> := <<"A">>, <<"rank">> := 2, <<"score">> := 3.0, <<"shown">> := 1, <<"about">> := <<>>}]},
+                     M:save_row(null, #{<<"name">> => <<"A">>, <<"rank">> => 2, <<"score">> => <<"3">>, <<"shown">> => <<"1">>}, 1))
+    end).
+
+%% Twice at once: one page is made, the other run is told it is there; a folder that can't be written says so
+twice_and_read_only_test() ->
+    with_app(fun(Cfg, Dir) ->
+        Self = self(),
+        [spawn(fun() -> Self ! {done, try lyn_crud:generate(<<"note">>, Cfg, #{fields => <<"body:text">>}) catch error:E -> {error, E} end} end) || _ <- [1, 2]],
+        Results = [receive {done, R} -> R after 20000 -> timeout end || _ <- [1, 2]],
+        ?assertMatch([#{table := <<"notes">>}], [R || #{} = R <- Results]),
+        ?assertMatch([{error, {crud, <<"ui/pages/notes.lyne is there already", _/binary>>}}], [R || {error, _} = R <- Results]),
+        Pages = filename:join([Dir, "ui", "pages"]),
+        ok = file:change_mode(Pages, 8#555),
+        ok = file:change_mode(filename:join(Pages, "notes.lyne"), 8#444),
+        try
+            ?assertEqual(<<"Could not write ui/pages/tags.lyne: permission denied">>,
+                         err(fun() -> lyn_crud:generate(<<"tag">>, Cfg, #{fields => <<"name">>}) end)),
+            ?assertEqual(<<"Could not write ui/pages/notes.lyne: permission denied">>,
+                         err(fun() -> lyn_crud:generate(<<"note">>, Cfg, #{fields => <<"body:text">>, force => true}) end))
+        after file:change_mode(Pages, 8#755), file:change_mode(filename:join(Pages, "notes.lyne"), 8#644) end
+    end).
+
+names_test() ->
+    with_app(fun(Cfg, _) ->
+        ok = lyn_db:exec_raw(<<"CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT)">>),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE stamps (id INTEGER PRIMARY KEY, created_at TEXT, updated_at TEXT)">>),
+        F = <<"name:string">>,
+        Table = fun(Model) -> maps:get(table, lyn_crud:generate(Model, Cfg, #{fields => F, force => true})) end,
+        [?assertEqual({Model, Want}, {Model, Table(Model)})
+         || {Model, Want} <- [{<<"Person">>, <<"person">>}, {<<"box">>, <<"boxes">>}, {<<"bus">>, <<"bus">>}, {<<"church">>, <<"churches">>},
+                              {<<"dish">>, <<"dishes">>}, {<<"quiz">>, <<"quizes">>}, {<<"city">>, <<"cities">>}, {<<"day">>, <<"days">>},
+                              {<<"StatusReport">>, <<"status_reports">>}, {<<" order item ">>, <<"order_items">>}, {atom_model, <<"atom_models">>},
+                              %% Only letters, digits and _ are kept: a path can't come through
+                              {<<"../etc">>, <<"etcs">>}, {<<"_x">>, <<"xes">>}]],
+        [?assertEqual({Bad, <<"Invalid model or table name: '", (string:trim(Bad))/binary, "' (letters, digits and _)">>},
+                      {Bad, err(fun() -> lyn_crud:generate(Bad, Cfg, #{fields => F}) end)})
+         || Bad <- [<<>>, <<"123">>, <<"🎉"/utf8>>, binary:copy(<<"a">>, 70)]],
+        ?assertEqual(<<"There is no table ghosts: give its fields (title:string,price:float,done:bool)">>,
+                     err(fun() -> lyn_crud:generate(<<"ghost">>, Cfg, #{}) end)),
+        ?assertEqual(<<"There is no table ghosts: give its fields (title:string,price:float,done:bool)">>,
+                     err(fun() -> lyn_crud:generate(<<"ghost">>, Cfg, #{fields => <<"id, 9x">>}) end)),
+        ?assertEqual(<<"The table stamps has no column besides id and timestamps">>, err(fun() -> lyn_crud:generate(<<"stamps">>, Cfg, #{}) end)),
+        %% Without a database the table is new
+        lyn_db:close(),
+        ?assertMatch(#{table := <<"widgets">>, migration := <<_/binary>>}, lyn_crud:generate(<<"widget">>, Cfg, #{fields => F}))
+    end).
+
+%% `lyne make:crud` and `lyne make:model` with their options, run in this VM (they stop the VM only on an error)
+cli_test() ->
+    with_app(fun(_Cfg, Dir) ->
+        lyn_db:close(),
+        Out = fun(Args) -> capture(fun() -> lyn_cli:main(Args) end) end,
+        A = Out(["make:crud", "notes", "--fields", "title:string,done:bool", "--virtual", "--auth", Dir]),
+        ?assertMatch({_, _}, binary:match(A, <<"(VirtualList) at /notes">>)),
+        ?assertMatch({_, _}, binary:match(A, <<"Wrote the migration database/migrations/">>)),
+        {ok, Page} = file:read_file(filename:join([Dir, "ui", "pages", "notes.lyne"])),
+        ?assertMatch({_, _}, binary:match(Page, <<"-auth(true).">>)),
+        B = Out(["make:crud", "notes", "--fields=title:string", "--force", Dir]),
+        ?assertMatch({_, _}, binary:match(B, <<"(Paginated DataTable) at /notes">>)),
+        %% The table is there now (made by the migration): its columns, no migration
+        lyn_db:close(),
+        {ok, _} = lyn_db:connect(filename:join([Dir, "database", "app.sqlite"])),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT)">>),
+        lyn_db:close(),
+        C = Out(["make:crud", "tag", Dir]),
+        ?assertMatch({_, _}, binary:match(C, <<"/tags">>)),
+        ?assertEqual({C, nomatch}, {C, binary:match(C, <<"migration">>)}),
+        lyn_db:close(),
+        _ = Out(["make:model", "Tag", Dir]),
+        ?assert(filelib:is_regular(filename:join([Dir, "app", "tag_model.erl"])))
+    end).
+
+capture(Fun) ->
+    Old = group_leader(),
+    Self = self(),
+    Leader = spawn(fun() -> leader_loop(Self, Old, []) end),
+    group_leader(Leader, self()),
+    try Fun()
+    after group_leader(Old, self())
+    end,
+    Leader ! {stop, Self},
+    receive {captured, Text} -> Text after 5000 -> <<>> end.
+
+leader_loop(Owner, Old, Acc) ->
+    receive
+        {io_request, From, Ref, {put_chars, Enc, Chars}} ->
+            From ! {io_reply, Ref, ok},
+            leader_loop(Owner, Old, [unicode:characters_to_binary(Chars, Enc) | Acc]);
+        {io_request, From, Ref, {put_chars, Enc, M, F, A}} ->
+            From ! {io_reply, Ref, ok},
+            leader_loop(Owner, Old, [unicode:characters_to_binary(apply(M, F, A), Enc) | Acc]);
+        {io_request, From, Ref, _} ->
+            From ! {io_reply, Ref, {error, enotsup}},
+            leader_loop(Owner, Old, Acc);
+        {stop, Owner} -> Owner ! {captured, iolist_to_binary(lists:reverse(Acc))}
+    end.

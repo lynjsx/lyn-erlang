@@ -163,6 +163,7 @@ api(Action, Req, Project) ->
             end
     end.
 
+%% (refuse/3 has checked Host, Origin and a cross-site Sec-Fetch-Site for every request already)
 check(read, _Req) -> ok;
 check(call, Req) ->
     Site = string:lowercase(string:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))),
@@ -171,11 +172,7 @@ check(call, Req) ->
         <<"1">> ->
             case HasSite andalso Site =/= <<"same-origin">> andalso Site =/= <<"none">> of
                 true -> {refused, error_json(<<"Cross-site requests to Lyn Studio are not allowed">>, 403)};
-                false ->
-                    case lyn_devguard:origin_problem(Req) of
-                        true -> {refused, error_json(<<"Cross-origin requests to Lyn Studio are not allowed">>, 403)};
-                        false -> ok
-                    end
+                false -> ok
             end;
         _ -> {refused, error_json(<<"Missing X-Lyn-Studio header">>, 403)}
     end;
@@ -184,11 +181,7 @@ check(mutation, _Req) ->
     {refused, lyn_response:with_header(error_json(<<"Method Not Allowed">>, 405), <<"allow">>, <<"POST">>)};
 check(frame, Req) ->
     case string:lowercase(string:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))) of
-        <<"same-origin">> ->
-            case lyn_devguard:origin_problem(Req) of
-                true -> {refused, error_json(<<"Cross-origin requests to Lyn Studio are not allowed">>, 403)};
-                false -> ok
-            end;
+        <<"same-origin">> -> ok;
         _ ->
             {refused, lyn_response:text(<<"Lyn Studio only shows this page inside Studio itself (it needs a browser that sends "
                                           "Sec-Fetch-Site: same-origin).">>, 403)}
@@ -268,13 +261,9 @@ routes(_Req, #{config := Cfg, router := Router} = Project) ->
            end || #{fqn := Fqn} = F <- server_functions()],
     json(#{<<"pages">> => Pages, <<"endpoints">> => Endpoints, <<"serverFunctions">> => Fns}).
 
-fn_params(#{params := Names} = F) ->
-    Types = maps:get(param_types, F, []),
-    [#{<<"name">> => N, <<"type">> => T, <<"optional">> => false} || {N, T} <- lists:zip(Names, pad(Types, length(Names)))];
-fn_params(_) -> [].
-
-pad(L, N) when length(L) >= N -> lists:sublist(L, N);
-pad(L, N) -> L ++ lists:duplicate(N - length(L), <<"mixed">>).
+%% (the compiler gives every server function both, one type per parameter)
+fn_params(#{params := Names, param_types := Types}) ->
+    [#{<<"name">> => N, <<"type">> => T, <<"optional">> => false} || {N, T} <- lists:zip(Names, Types)].
 
 signature(Fqn, Params) ->
     Shown = [case T of <<"mixed">> -> N; _ -> <<N/binary, " :: ", T/binary>> end || #{<<"name">> := N, <<"type">> := T} <- Params],
@@ -419,10 +408,8 @@ open_db(#lyn_config{db_path = Path} = Cfg) ->
     case lyn_db:is_connected() of
         true -> true;
         false when is_binary(Path), Path =/= <<>> ->
-            case lyn_db:connect(lyn_config:resolve_path(Cfg, Path)) of
-                {ok, _} -> true;
-                _ -> need_db()
-            end;
+            {ok, _} = lyn_db:connect(lyn_config:resolve_path(Cfg, Path)),
+            true;
         false -> need_db()
     end.
 
@@ -472,12 +459,7 @@ db_query(Req, #{config := Cfg}) ->
         Why when not AllowWrite ->
             error_json(<<"Not run, because ", Why/binary, ". To run it anyway, enable \"Allow write queries\"">>, 403);
         _ ->
-            Affected = run_sql(fun() ->
-                case lyn_db:execute(Sql, []) of
-                    #{changes := N} -> N;
-                    _ -> 0
-                end
-            end),
+            Affected = run_sql(fun() -> maps:get(changes, lyn_db:execute(Sql, [])) end),
             json(#{<<"type">> => <<"statement">>, <<"affected">> => Affected, <<"durationMs">> => Ms()})
     end.
 

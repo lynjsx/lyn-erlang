@@ -33,10 +33,7 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     Force = maps:get(force, Opts, false) =:= true,
     PagesDir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
     Path = filename:join(PagesDir, binary_to_list(Table) ++ ".lyne"),
-    _ = filelib:is_file(Path) andalso not Force
-        andalso error({crud, <<(rel(Cfg, Path))/binary, " is there already (tick Overwrite in Studio, or pass --force, to replace it)">>}),
-    ok = filelib:ensure_dir(Path),
-    ok = file:write_file(Path, source(Table, Fields, Virtual, Auth)),
+    write(Path, source(Table, Fields, Virtual, Auth), Force, Cfg),
     Migration = case Exists of
         true -> undefined;
         false -> write_migration(Table, Fields, Cfg)
@@ -44,6 +41,20 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     #{path => list_to_binary(Path), table => Table, component => <<Table/binary, "_page">>,
       route => <<"/", Table/binary>>, mode => case Virtual of true -> <<"VirtualList">>; false -> <<"Paginated DataTable">> end,
       migration => Migration, fields => Fields}.
+
+%% Without force the page is made only if it isn't there, so of two runs at once one is told it is
+write(Path, Source, Force, Cfg) ->
+    Written = case filelib:ensure_dir(Path) of
+        ok when Force -> file:write_file(Path, Source);
+        ok ->
+            case file:open(Path, [write, exclusive, binary, raw]) of
+                {ok, Fd} -> try file:write(Fd, Source) after file:close(Fd) end;
+                {error, eexist} -> error({crud, <<(rel(Cfg, Path))/binary, " is there already (tick Overwrite in Studio, or pass --force, to replace it)">>});
+                Error -> Error
+            end;
+        Error -> Error
+    end,
+    Written =:= ok orelse error({crud, iolist_to_binary(["Could not write ", rel(Cfg, Path), ": ", file:format_error(element(2, Written))])}).
 
 parse_fields(Spec) ->
     lists:filtermap(fun(Part0) ->

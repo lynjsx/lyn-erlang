@@ -111,12 +111,23 @@ write_component(Name0, Source0, Cfg, Overwrite) ->
     end,
     case file:read_link_info(Path) of
         {ok, #file_info{type = symlink}} -> error({ui_kit, <<(list_to_binary(Path))/binary, " is a symbolic link; not writing through it">>});
-        {ok, _} when not Overwrite -> error({ui_kit, <<"Component already exists: ", (rel(Cfg, Path))/binary, " (tick Overwrite to replace it)">>});
         _ -> ok
     end,
-    ok = filelib:ensure_dir(Path),
-    ok = file:write_file(Path, Source),
-    Path.
+    %% Without Overwrite the file is made only if it isn't there, so of two adds at once one is told it is
+    Written = case filelib:ensure_dir(Path) of
+        ok when Overwrite -> file:write_file(Path, Source);
+        ok ->
+            case file:open(Path, [write, exclusive, binary, raw]) of
+                {ok, Fd} -> try file:write(Fd, Source) after file:close(Fd) end;
+                {error, eexist} -> error({ui_kit, <<"Component already exists: ", (rel(Cfg, Path))/binary, " (tick Overwrite to replace it)">>});
+                Error -> Error
+            end;
+        Error -> Error
+    end,
+    case Written of
+        ok -> Path;
+        {error, Why} -> error({ui_kit, iolist_to_binary(["Could not write ", rel(Cfg, Path), ": ", file:format_error(Why)])})
+    end.
 
 without_module_line(Source) ->
     re:replace(Source, <<"^\\s*-module\\([^)]*\\)\\.[ \\t]*\\R?">>, <<>>, [multiline, {return, binary}]).

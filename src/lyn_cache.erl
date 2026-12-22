@@ -105,8 +105,7 @@ store() ->
     case current_driver() of
         ets -> <<"EtsStore">>;
         {file, _} -> <<"FileStore">>;
-        {redis, _} -> <<"RedisStore">>;
-        _ -> <<"CustomStore">>
+        {redis, _} -> <<"RedisStore">>
     end.
 
 %% `{ok, [#{key, bytes, expiresAt}]}` (at most Limit), or `unlisted` for a store that can't list its keys (Redis)

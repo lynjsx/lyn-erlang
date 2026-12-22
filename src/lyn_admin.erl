@@ -283,11 +283,10 @@ current_user() ->
 
 can(Ability) -> lyn_permissions:allowed(current_user(), Ability).
 
-is_administrator(undefined) -> false;
+%% (a users table's row, or the app's signed-in user)
 is_administrator(User) when is_map(User) ->
     Role = string:lowercase(string:trim(text(maps:get(<<"role">>, User, maps:get(role, User, <<>>))))),
-    lists:member(Role, ?ADMIN_ROLES) orelse lyn_permissions:allowed(User, <<"*">>) orelse lyn_permissions:allowed(User, <<"admin">>);
-is_administrator(_) -> false.
+    lists:member(Role, ?ADMIN_ROLES) orelse lyn_permissions:allowed(User, <<"*">>) orelse lyn_permissions:allowed(User, <<"admin">>).
 
 %% ---------------------------------------------------------------------------------------------
 %% The console's session
@@ -318,7 +317,7 @@ current_mark(User, _Mark) ->
     case has_users_table() of
         false -> undefined;
         true ->
-            case lyn_db:query_one(<<"SELECT * FROM users WHERE CAST(id AS TEXT) = ?">>, [text(maps:get(<<"id">>, User, <<>>))]) of
+            case users_row(User) of
                 #{} = Row ->
                     case needs_administrator() andalso not is_administrator(Row) of
                         true -> undefined;
@@ -328,6 +327,17 @@ current_mark(User, _Mark) ->
                     end;
                 _ -> undefined
             end
+    end.
+
+%% The users table's row for a signed-in user: by id, or by email or username in a table without an id column
+users_row(User) ->
+    Cols = [string:lowercase(maps:get(<<"name">>, C)) || C <- lyn_db:columns(<<"users">>)],
+    case [K || K <- [<<"id">>, <<"email">>, <<"username">>], lists:member(K, Cols)] of
+        [<<"id">> | _] -> lyn_db:query_one(<<"SELECT * FROM users WHERE CAST(id AS TEXT) = ?">>, [text(maps:get(<<"id">>, User, <<>>))]);
+        [<<"email">> | _] -> lyn_db:query_one(<<"SELECT * FROM users WHERE email = ?">>, [text(maps:get(<<"email">>, User, <<>>))]);
+        %% (a user with only a username has it as their name)
+        [<<"username">>] -> lyn_db:query_one(<<"SELECT * FROM users WHERE username = ?">>, [text(maps:get(<<"name">>, User, <<>>))]);
+        [] -> undefined
     end.
 
 %% Tells one set of LYN_ADMIN_* credentials from another without keeping them in the session: salted and slow
@@ -346,9 +356,8 @@ env_user() ->
 normalize_user(undefined) -> undefined;
 normalize_user(User) when is_map(User) ->
     G = fun(K) -> case maps:get(K, User, maps:get(binary_to_atom(K), User, null)) of undefined -> null; V -> V end end,
-    Name = case G(<<"name">>) of null -> case G(<<"fullName">>) of null -> G(<<"email">>); N -> N end; N -> N end,
-    #{<<"id">> => G(<<"id">>), <<"name">> => Name, <<"email">> => G(<<"email">>), <<"role">> => G(<<"role">>)};
-normalize_user(_) -> undefined.
+    Name = case [V || K <- [<<"name">>, <<"fullName">>, <<"email">>, <<"username">>], V <- [G(K)], V =/= null] of [N | _] -> N; [] -> null end,
+    #{<<"id">> => G(<<"id">>), <<"name">> => Name, <<"email">> => G(<<"email">>), <<"role">> => G(<<"role">>)}.
 
 active_admin_user() ->
     case admin_session_user() of
@@ -512,7 +521,6 @@ dummy_hash() ->
     end.
 
 %% Equal length for the comparison, whatever was typed
-same(undefined, _) -> false;
 same(A, B) -> crypto:hash_equals(crypto:hash(sha256, A), crypto:hash(sha256, B)).
 
 api_logout(#lyn_req{method = <<"POST">>}) ->
@@ -749,11 +757,11 @@ convention(F) ->
     end,
     PathHit orelse prefix_of(<<"admin_">>, Name) orelse ModHit orelse AuthHit.
 
-%% The -admin(...) value as a map with atom keys and binary texts; `undefined` when there is none
+%% The -admin(...) value (the compiler makes it a map: `-admin(true)` is #{}) or what lyn_admin:register/3 was given,
+%% with atom keys; `undefined` when there is none
 admin_meta(undefined) -> undefined;
 admin_meta(M) when is_map(M) ->
-    maps:fold(fun(K, V, A) -> A#{key_atom(K) => V} end, #{}, M);
-admin_meta(_) -> #{}.
+    maps:fold(fun(K, V, A) -> A#{key_atom(K) => V} end, #{}, M).
 
 key_atom(K) when is_atom(K) -> K;
 key_atom(K) when is_binary(K) -> try binary_to_existing_atom(K) catch _:_ -> K end;
@@ -900,15 +908,13 @@ field_list(_) -> [].
 opts(V) when is_map(V) -> maps:fold(fun(K, X, A) -> A#{key_atom(K) => X} end, #{}, V);
 opts(_) -> #{}.
 
-fn_params(#{params := Names} = F, Fields) ->
-    Types = maps:get(param_types, F, []),
-    Typed = lists:zip(Names, Types ++ lists:duplicate(max(0, length(Names) - length(Types)), <<"mixed">>)),
+%% (the compiler gives every server function both, one type per parameter)
+fn_params(#{params := Names, param_types := Types}, Fields) ->
     [begin
          Snake = lyn_server_registry:snake(N),
          Opts = proplists:get_value(Snake, Fields, proplists:get_value(N, Fields, #{})),
          param(Snake, value_type(Opts, T), Opts, <<"arg">>)
-     end || {N, T} <- lists:sublist(Typed, length(Names))];
-fn_params(_, _) -> [].
+     end || {N, T} <- lists:zip(Names, Types)].
 
 endpoint_params(Method, Placeholders, Fields) ->
     TakesBody = lists:member(Method, [<<"POST">>, <<"PUT">>, <<"PATCH">>]),
@@ -1124,7 +1130,6 @@ a_type(<<"float">>) -> <<"a number">>;
 a_type(<<"bool">>) -> <<"true or false">>.
 
 %% /api/admin/notes/{id} with id 7: /api/admin/notes/7
-endpoint_url(null, _) -> <<"/">>;
 endpoint_url(Path, Values) ->
     maps:fold(fun(K, V, P) -> binary:replace(P, <<"{", K/binary, "}">>, uri_string:quote(text(V)), [global]) end, Path, Values).
 

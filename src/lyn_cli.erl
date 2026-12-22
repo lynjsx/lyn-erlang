@@ -200,7 +200,13 @@ cmd_serve(Opts, IsDev) ->
         studio = IsDev andalso (not IsProd) andalso Cfg0#lyn_config.studio
     },
     Project = lyn_project:load(Cfg),
-    lyn_http_server:start(Project).
+    try lyn_http_server:start(Project)
+    catch
+        error:{cannot_start, eaddrinuse} ->
+            stop("port ~p on ~ts is in use: is another server running there? Start this one on another port with --port=", [Cfg#lyn_config.port, Cfg#lyn_config.host]);
+        error:{cannot_start, Reason} ->
+            stop("can't listen on ~ts:~p (~p)", [Cfg#lyn_config.host, Cfg#lyn_config.port, Reason])
+    end.
 
 cmd_check(Args) ->
     Dir = case Args of [D | _] -> filename:absname(D, caller_cwd()); [] -> caller_cwd() end,
@@ -389,8 +395,8 @@ cmd_make_crud(Model, Opts) ->
     try lyn_crud:generate(list_to_binary(Model), Cfg, maps:with([fields, virtual, auth, force], Opts)) of
         #{path := Path, route := Route, mode := Mode} = R ->
             io:format("Generated ~ts (~ts) at ~ts~n", [Path, Mode, Route]),
-            case maps:get(migration, R, null) of
-                null -> ok;
+            case maps:get(migration, R, undefined) of
+                undefined -> ok;
                 M -> io:format("Wrote the migration ~ts: run lyne migrate~n", [M])
             end
     catch error:{crud, Why} ->

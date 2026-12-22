@@ -72,8 +72,8 @@ words_problem([{Kind, Text} | Rest], I, First) ->
         Word -> <<Word/binary, " is not for reading">>
     end.
 
-%% Servers read 1.0INTO as 1.0 INTO: a word that starts with digits is checked from each of its positions
-denied_word(<<>>) -> undefined;
+%% Servers read 1.0INTO as 1.0 INTO: a word that starts with digits is checked from each of its positions (a word
+%% is never empty)
 denied_word(<<C, _/binary>> = Upper) ->
     Digit = C >= $0 andalso C =< $9,
     Positions = case Digit of true -> lists:seq(0, byte_size(Upper) - 1); false -> [0] end,
@@ -112,8 +112,9 @@ select(Sql) ->
     end.
 
 tokens(Sql) ->
-    case binary:match(Sql, <<0>>) of
-        nomatch -> tokens(Sql, []);
+    case {binary:match(Sql, <<0>>), unicode:characters_to_binary(Sql)} of
+        {nomatch, Sql} -> tokens(Sql, []);
+        {nomatch, _} -> {error, <<"it is not UTF-8 text">>};
         _ -> {error, <<"it contains a NUL byte">>}
     end.
 
@@ -155,10 +156,9 @@ tokens(S, Acc) ->
             tokens(R, [{mark, <<C>>} | Acc])
     end.
 
+%% (W is whole UTF-8 characters: the text is UTF-8, and a word takes every byte of a character)
 odd_space(W) ->
-    try re:run(W, <<"[\\p{Z}\\x{85}]">>, [unicode]) =/= nomatch
-    catch _:_ -> false
-    end.
+    re:run(W, <<"[\\p{Z}\\x{85}]">>, [unicode]) =/= nomatch.
 
 %% The length of a quoted text, the quotes included; a doubled closing quote (other than ]) stays inside
 quoted(S, At, Close, Open) ->

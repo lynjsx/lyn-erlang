@@ -166,7 +166,21 @@ launcher_test_() ->
             ?assertMatch({_, _}, binary:match(Model, <<"fillable => [<<\"name\">>]">>)),
             [begin Out = In(C), Has("is there already", Out), Has("exit 1", Out) end || C <- ["make:page reports", "make:model item", "make:crud items"]],
             Has("is there already", Run("new shop")),
-            Has("letters, digits and _", In("make:page ../../x"))
+            Has("letters, digits and _", In("make:page ../../x")),
+            %% A port that is taken: said so, nothing started
+            {ok, Taken} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+            {ok, Port} = inet:port(Taken),
+            try
+                Busy = In("serve --host=127.0.0.1 --port=" ++ integer_to_list(Port)),
+                Has("port " ++ integer_to_list(Port) ++ " on 127.0.0.1 is in use", Busy),
+                Has("exit 1", Busy)
+            after gen_tcp:close(Taken) end,
+            %% make:crud with its options
+            Crud = In("make:crud notes --fields=title:string,done:bool --virtual --auth"),
+            Has("(VirtualList) at /notes", Crud),
+            Has("Wrote the migration database/migrations/", Crud),
+            Has("exit 0", In("make:crud notes --fields title:string --force")),
+            Has("There is no table ghosts", In("make:crud ghost"))
         after
             file:del_dir_r(Dir)
         end
