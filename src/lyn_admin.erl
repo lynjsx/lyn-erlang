@@ -18,7 +18,7 @@
 
 -include("lyn.hrl").
 
--export([configure/1, group/2, register/3, prefix/0, handles/1, handle/2,
+-export([configure/1, group/2, register/3, unregister/1, prefix/0, handles/1, handle/2,
          discover/2, export_csv/2, import_csv/2, parse_csv/1]).
 
 -define(DEFAULT_PREFIX, <<"/_lyn/admin">>).
@@ -62,6 +62,10 @@ register(Id, Fun, Meta) when is_function(Fun), is_map(Meta) ->
         error({admin_register, iolist_to_binary(io_lib:format("~ts: the fun takes ~p argument(s) but fields names ~p", [text(Id), A, length(Fields)]))}),
     Reg = persistent_term:get({?MODULE, registered}, #{}),
     persistent_term:put({?MODULE, registered}, Reg#{text(Id) => #{handler => Fun, meta => Meta}}),
+    ok.
+
+unregister(Id) ->
+    persistent_term:put({?MODULE, registered}, maps:remove(text(Id), persistent_term:get({?MODULE, registered}, #{}))),
     ok.
 
 prefix() ->
@@ -1070,13 +1074,32 @@ invoke(#{<<"kind">> := <<"admin_rpc">>, <<"discovery">> := <<"registered">>, <<"
     end);
 invoke(#{<<"kind">> := <<"endpoint">>, <<"fn">> := Fqn} = Item, Args, Req) ->
     Entry = lyn_server_registry:get_fn(Fqn),
-    Values = maps:from_list([{maps:get(<<"name">>, P), arg_value(P, Args)} || P <- maps:get(<<"params">>, Item)]),
-    Clean = maps:filter(fun(_, V) -> V =/= undefined end, maps:merge(Args, Values)),
-    with_middleware(Entry, Req, fun(R) -> lyn_server_registry:dispatch_endpoint(Entry, Clean, R#lyn_req{params = Clean}) end);
+    %% The endpoint sees the request it would get at its own URL: path values, the query, a JSON body; not the
+    %% console's own request
+    Method = maps:get(<<"method">>, Item, <<"GET">>),
+    Params = maps:get(<<"params">>, Item),
+    Given = [{P, arg_value(P, Args)} || P <- Params],
+    Source = fun(S) -> maps:from_list([{N, V} || {#{<<"name">> := N} = P, V} <- Given, V =/= undefined, maps:get(<<"source">>, P, <<"body">>) =:= S]) end,
+    Declared = [N || #{<<"name">> := N} <- Params],
+    Extra = maps:filter(fun(K, V) -> V =/= null andalso not lists:member(K, Declared) end, Args),
+    HasBody = not lists:member(Method, [<<"GET">>, <<"HEAD">>, <<"DELETE">>]),
+    PathValues = Source(<<"path">>),
+    Query = case HasBody of true -> Source(<<"query">>); false -> maps:merge(Extra, Source(<<"query">>)) end,
+    Body = case HasBody of true -> maps:merge(Extra, Source(<<"body">>)); false -> #{} end,
+    Target = Req#lyn_req{method = Method, path = endpoint_url(maps:get(<<"path">>, Item, <<"/">>), PathValues),
+                         params = PathValues, query = Query, form = #{},
+                         json = case HasBody of true -> Body; false -> undefined end,
+                         body = case HasBody of true -> lyn_json:encode(Body); false -> <<>> end},
+    with_middleware(Entry, Target, fun(R) -> lyn_server_registry:dispatch_endpoint(Entry, PathValues, R) end);
 invoke(#{<<"fn">> := Fqn} = Item, Args, Req) ->
     Entry = lyn_server_registry:get_fn(Fqn),
     Values = [arg_value(P, Args) || P <- maps:get(<<"params">>, Item)],
     with_middleware(Entry, Req, fun(R) -> lyn_server_registry:invoke(Entry, Values, R) end).
+
+%% /api/admin/notes/{id} with id 7: /api/admin/notes/7
+endpoint_url(null, _) -> <<"/">>;
+endpoint_url(Path, Values) ->
+    maps:fold(fun(K, V, P) -> binary:replace(P, <<"{", K/binary, "}">>, uri_string:quote(text(V)), [global]) end, Path, Values).
 
 %% The function's own middleware runs first, as it would for any other way in
 with_middleware(Entry, Req, Call) ->

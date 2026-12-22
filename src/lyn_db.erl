@@ -45,7 +45,9 @@ connect(Name, Path0) ->
     {ok, NewPid}.
 
 close() -> close(default).
+%% Closed means closed: the next query opens the project's database, not the one closed here
 close(Name) ->
+    lyn_state:delete_global(?NS, {path, Name}),
     case lyn_state:get_global(?NS, Name) of
         Pid when is_pid(Pid) ->
             lyn_sqlite_port:close(Pid),

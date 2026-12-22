@@ -87,7 +87,10 @@ value(page, V) ->
     end,
     takes(Fine, <<"a path or {Path, #{layout => false}}; guards are lines of their own">>);
 value(admin, V) ->
-    takes(V =:= true orelse is_text(V) orelse only([title, group, description], V), <<"a title, or a map with title, group and description">>);
+    takes(V =:= true orelse is_text(V) orelse only([title, group, description, type, icon, order, ability, fields, columns, confirm,
+                                                    danger, auto_load, submit_label, group_order, hidden], V),
+          <<"a title, or a map with title, group, description, type, icon, order, ability, fields, columns, confirm, danger, "
+            "auto_load, submit_label, group_order and hidden">>);
 value(service, V) ->
     takes(is_text_or_atom(V) andalso not is_boolean(V) orelse (only([name], V) andalso is_map_key(name, V)), <<"the name of the service that may call">>);
 value(_Marker, V) ->

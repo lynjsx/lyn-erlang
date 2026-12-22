@@ -17,6 +17,7 @@ live_pubsub_and_polling_test() ->
 
 studio_and_admin_endpoints_test() ->
     application:ensure_all_started(lyn),
+    try lyn_db:close() catch _:_ -> ok end,
     Client = lyn_test:new(<<"examples/board">>),
     %% Studio accessible on localhost in dev
     S1 = lyn_test:get(Client, <<"/_lyn/studio">>),
@@ -75,17 +76,20 @@ lsp_protocol_handlers_test() ->
     ?assertNotEqual(undefined, lyn_lsp:hover_doc(<<"state">>)).
 
 cli_new_check_and_build_test() ->
+    %% Loading the new app reads its .env (APP_KEY ...) into this node's environment: put it back after
+    Saved = [{N, os:getenv(N)} || N <- ["APP_ENV", "APP_KEY", "APP_NAME"]],
     TmpDir = lyn_test:tmp_dir("cli"),
     try
         lyn_cli:main(["new", TmpDir]),
         Res = lyn_project:check_all(TmpDir),
         ?assertEqual([], maps:get(errors, Res)),
-        ?assertEqual(2, maps:get(total, Res)),
+        ?assertEqual(3, maps:get(total, Res)),
         lyn_cli:main(["build", TmpDir]),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "server"]))),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "assets", "lyn.js"]))),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "manifest.json"])))
     after
+        [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
         _ = file:del_dir_r(TmpDir)
     end.
 
@@ -141,7 +145,7 @@ launcher_test_() ->
         Link = filename:join(Dir, "lyne"),
         ok = file:make_symlink(filename:join(Here, "bin/lyne"), Link),
         ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
-        Run = fun(Args) -> os:cmd("cd '" ++ Dir ++ "' && env -u LYN_SECRET -u LYN_PACKAGE_ROOT ./lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
+        Run = fun(Args) -> os:cmd("cd '" ++ Dir ++ "' && env -u LYN_SECRET -u APP_KEY -u LYN_PACKAGE_ROOT ./lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
         Has = fun(Text, Out) -> ?assertMatch({_, [_ | _]}, {Out, string:find(Out, Text)}) end,
         try
             Has("Lyn Erlang v", Run("version")),
@@ -153,12 +157,12 @@ launcher_test_() ->
             Has("there is no option --prdo", Run("serve --prdo --port=4949")),
             %% What the scaffolds write passes check, and they never write over a file
             Has("Created", Run("new shop")),
-            In = fun(Args) -> os:cmd("cd '" ++ filename:join(Dir, "shop") ++ "' && env -u LYN_SECRET -u LYN_PACKAGE_ROOT ../lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
+            In = fun(Args) -> os:cmd("cd '" ++ filename:join(Dir, "shop") ++ "' && env -u LYN_SECRET -u APP_KEY -u LYN_PACKAGE_ROOT ../lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
             Has("exit 0", In("make:migration create_items")),
             Has("Migrated", In("migrate")),
             [Has("exit 0", In(C)) || C <- ["make:page reports", "make:component badge", "make:model item", "make:crud items"]],
             Has(" 0 problems", In("check")),
-            {ok, Model} = file:read_file(filename:join(Dir, "shop/lib/item_model.erl")),
+            {ok, Model} = file:read_file(filename:join(Dir, "shop/app/item_model.erl")),
             ?assertMatch({_, _}, binary:match(Model, <<"fillable => [<<\"name\">>]">>)),
             [begin Out = In(C), Has("is there already", Out), Has("exit 1", Out) end || C <- ["make:page reports", "make:model item", "make:crud items"]],
             Has("is there already", Run("new shop")),

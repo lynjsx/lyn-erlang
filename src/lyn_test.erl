@@ -16,6 +16,7 @@
     post_json/3, post_json/4,
     rpc/3, rpc/4,
     upload/4,
+    dispatch/5,
     assert_status/2,
     assert_see/2,
     assert_dont_see/2,

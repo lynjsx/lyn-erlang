@@ -107,6 +107,8 @@ with_app(Fun) -> with_app(app_files(), Fun).
 with_app(Files, Fun) ->
     {ok, _} = application:ensure_all_started(lyn),
     lyn_state:clear_req(),
+    %% Not another test's database (a users table there would make the console ask for a sign-in)
+    try lyn_db:close() catch _:_ -> ok end,
     Dir = lyn_test:tmp_dir("hard"),
     write(Dir, Files),
     try Fun(lyn_test:new(Dir), Dir)

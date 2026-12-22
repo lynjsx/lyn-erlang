@@ -9,7 +9,7 @@
 -include("lyn.hrl").
 
 -export([framework/0, studio_features/0, admin_features/0, studio_text/0, admin_text/0, admin_docs/0,
-         components_repo/0, ui_file/1, page/2, script_json/1]).
+         components_repo/0, ui_file/1, page/2, fill/2, script_json/1]).
 
 -define(COMPONENTS_REPO, <<"lynjsx/erlang-components">>).
 
