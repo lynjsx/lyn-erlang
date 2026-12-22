@@ -151,7 +151,7 @@ compile_problems(Sample, Modules) ->
 hash_command_test() ->
     application:ensure_all_started(lyn),
     [Command] = [T || {_, T} <- all_samples(), starts(T, <<"erl ">>)],
-    Ebin = filename:dirname(code:which(lyn_auth)),
+    Ebin = filename:join(code:lib_dir(lyn), "ebin"),
     Out = os:cmd(binary_to_list(binary:replace(Command, <<"_build/default/lib/lyn/ebin">>, iolist_to_binary(["'", Ebin, "'"])))),
     ?assert(lyn_auth:verify_password(<<"secret">>, list_to_binary(string:trim(Out)))).
 

@@ -143,8 +143,11 @@ erl() ->
         _ -> fail(<<"The demo needs the erl program, and this Erlang has none">>)
     end.
 
-%% No .erlang file, no distribution, one scheduler; at most 512 MB for all its memory and 128 MB for one process
+%% No .erlang file, no distribution, one scheduler; at most 512 MB for all its memory and 128 MB for one process.
+%% (+JMsingle: on Linux, Erlang's compiler to machine code keeps its code in a file in memory, larger than `ulimit -f`
+%% allows; not with this)
 arguments() ->
+    [F || erlang:system_info(emu_flavor) =:= jit, F <- ["+JMsingle", "true"]] ++
     ["+S", "1:1", "+SDio", "1", "+hmax", "16777216", "+MMscs", "512", "-boot", "no_dot_erlang", "-noshell", "-noinput",
      "-pa", filename:join(code:lib_dir(lyn), "ebin"), "-s", atom_to_list(?MODULE), "child"].
 
