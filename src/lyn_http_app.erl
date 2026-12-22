@@ -250,7 +250,7 @@ check_page_guards([Part | Rest], #lyn_req{user = User} = Req) ->
 
 %% Static files from `public/`: no `..`, NUL, backslash or dotfile, and nothing a symlink leads to outside of it
 try_static(Path, Cfg, HeadOnly) ->
-    PubDir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.public_dir)),
+    PubDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.public_dir)),
     Segs = binary:split(Path, <<"/">>, [global, trim_all]),
     Fine = Segs =/= [] andalso binary:match(Path, [<<0>>, <<"\\">>]) =:= nomatch andalso not hidden(Segs),
     case Fine andalso real_file(PubDir, Segs) of

@@ -116,7 +116,7 @@ load_migrations(List) when is_list(List) ->
         _ -> load_from_dir(List)
     end;
 load_migrations(DirBin) when is_binary(DirBin) ->
-    load_from_dir(binary_to_list(DirBin)).
+    load_from_dir(unicode:characters_to_list(DirBin)).
 
 load_from_dir(Dir) ->
     case filelib:is_dir(Dir) of
@@ -130,7 +130,7 @@ load_from_dir(Dir) ->
     end.
 
 sql_file_migration(Path) ->
-    Name = list_to_binary(filename:basename(Path)),
+    Name = unicode:characters_to_binary(filename:basename(Path)),
     {ok, Bin} = file:read_file(Path),
     {UpSql, DownSql} = case binary:split(Bin, <<"-- down">>) of
         [U, D] -> {U, D};
@@ -143,7 +143,7 @@ sql_file_migration(Path) ->
     }.
 
 erl_file_migration(Path) ->
-    Name = list_to_binary(filename:basename(Path)),
+    Name = unicode:characters_to_binary(filename:basename(Path)),
     {ok, Mod, Bin} = compile:file(Path, [binary, return_errors, nowarn_unused_vars]),
     _ = code:purge(Mod),
     {module, Mod} = code:load_binary(Mod, Path, Bin),

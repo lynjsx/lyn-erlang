@@ -59,7 +59,7 @@ init(Opts) ->
     Wal = case maps:get(wal, Opts, Path =/= <<":memory:">>) of true -> 1; false -> 0 end,
     case Path of
         <<":memory:">> -> ok;
-        _ -> ok = filelib:ensure_dir(binary_to_list(Path))
+        _ -> ok = filelib:ensure_dir(unicode:characters_to_list(Path))
     end,
     Bin = port_binary(),
     Port = open_port({spawn_executable, Bin}, [binary, {packet, 4}, exit_status, use_stdio]),

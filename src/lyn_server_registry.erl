@@ -108,19 +108,14 @@ not_found() -> {error, 404, <<"Not found">>, #{}}.
 %% `Via` says which way in, and so which functions are there at all:
 %%   browser  functions called from browser code
 %%   service  `-service` functions (the request carries another service's signature)
-%%   admin    `-admin` functions (the request passed the console's checks)
-%%   studio   every function with an annotation (development on this computer)
+%% (The Admin Console and Studio call functions through invoke/3, after their own checks.)
+%% `Args` is a list, or an object of named arguments.
 respond(Via, Fqn, Args, #lyn_req{} = Req) ->
     case find_for(Via, Fqn) of
         undefined ->
             rpc_response(not_found());
-        Entry0 ->
-            Entry = Entry0,
-            Args1 = case is_map(Args) of true -> args_from_map(Entry, Args); false -> Args end,
-            Given = case Via =:= admin andalso is_list(Args1) andalso length(Args1) < maps:get(arity, Entry) of
-                true -> pad_or_trim_args(Args1, maps:get(arity, Entry));
-                false -> Args1
-            end,
+        Entry ->
+            Given = case is_map(Args) of true -> args_from_map(Entry, Args); false -> Args end,
             lyn_pipeline:run(maps:get(middleware, Entry, []), Req, fun(R) ->
                 rpc_response(invoke_entry(Entry, Given, R))
             end)
@@ -136,8 +131,6 @@ find_for(Via, Fqn) when is_binary(Fqn) ->
                 true -> E#{service => undefined};
                 false -> undefined
             end;
-        {admin, #{admin := A} = E} when A =/= undefined -> E;
-        {studio, #{} = E} -> E;
         _ -> undefined
     end;
 find_for(_, _) -> undefined.
@@ -161,13 +154,12 @@ invoke(Entry, Args, Req) ->
 
 %% Named arguments (`{"title": ..., "dry_run": ...}`, as the Admin Console sends them) in the function's order: each
 %% name is its argument's variable name in snake_case (`DryRun` is `dry_run`), or the variable name itself
-args_from_map(#{params := Names, arity := Arity}, Map) when length(Names) =:= Arity ->
+%% (the compiler names every argument, `Arg2` for a pattern)
+args_from_map(#{params := Names}, Map) ->
     [case maps:find(snake(N), Map) of
          {ok, V} -> V;
          error -> maps:get(N, Map, undefined)
-     end || N <- Names];
-args_from_map(#{arity := Arity}, _Map) ->
-    lists:duplicate(Arity, undefined).
+     end || N <- Names].
 
 %% `DryRun` -> `dry_run`, `_Req` -> `req`
 snake(Name0) ->

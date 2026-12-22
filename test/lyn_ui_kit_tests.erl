@@ -72,7 +72,15 @@ add_and_names_test() ->
         ?assertMatch("status_badge.lyne", filename:basename(lyn_ui_kit:install(Bundle(<<"StatusBadge">>), Cfg, false))),
         ?assertMatch("my_badge.lyne", filename:basename(lyn_ui_kit:install(Bundle(<<"my-badge">>), Cfg, false))),
         [?assertEqual({N, <<"Invalid component name: '", N/binary, "'">>}, {N, err(fun() -> lyn_ui_kit:install(Bundle(N), Cfg, false) end)})
-         || N <- [<<"../up">>, <<"a/b">>, <<"a\\b">>, <<"123">>, <<"__">>, <<"🎉"/utf8>>, <<>>]]
+         || N <- [<<"../up">>, <<"a/b">>, <<"a\\b">>, <<"123">>, <<"__">>, <<"🎉"/utf8>>, <<>>]],
+        %% A components folder that can't be made (its parent is read-only)
+        ok = filelib:ensure_path(filename:join(Dir, "locked")),
+        ok = file:change_mode(filename:join(Dir, "locked"), 8#555),
+        try
+            Locked = Cfg#lyn_config{components = <<"locked/components">>},
+            ?assertMatch(<<"Could not write locked/components/pagination.lyne: ", _/binary>>,
+                         err(fun() -> lyn_ui_kit:add(<<"Pagination">>, Locked, false) end))
+        after file:change_mode(filename:join(Dir, "locked"), 8#755) end
     end).
 
 bundles_test() ->
@@ -158,6 +166,13 @@ registry_test() ->
         ?assertMatch(#{<<"items">> := [#{<<"file">> := <<"a.lyne">>}]}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
         github(#{<<"registry.json">> => <<"{\"components\": 5}">>}),
         ?assertMatch(#{<<"items">> := [], <<"empty">> := true}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
+        %% A registry.json that is JSON but not a registry, or not JSON: the repository's files are listed instead
+        [?assertMatch({Junk, #{<<"source">> := <<"github-tree">>, <<"items">> := [#{<<"file">> := <<"loose.lyne">>}]}},
+                      {Junk, begin
+                                 github(#{<<"registry.json">> => Junk, <<"loose.lyne">> => ?COMPONENT}),
+                                 lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)
+                             end})
+         || Junk <- [<<"42">>, <<"\"text\"">>, <<"null">>, <<"<html>">>]],
         _ = Cfg
     end).
 

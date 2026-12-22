@@ -194,7 +194,7 @@ storage_driver(#lyn_config{storage = S}) ->
 
 %% The file for a key, unless a symlink on the way leads out of the storage folder
 local_path(Key, Cfg) ->
-    Base = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.storage_dir)),
+    Base = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.storage_dir)),
     ok = filelib:ensure_path(Base),
     case {lyn_path:real(Base), unicode:characters_to_list(Key)} of
         {{ok, Root}, Rel} when is_list(Rel), Rel =/= "" -> contained(Root, Root, filename:split(Rel));

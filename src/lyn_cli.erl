@@ -24,7 +24,9 @@ main(Args) ->
         Errors = lyn_compile_error:all(Err),
         [io:format(standard_error, "ERROR: ~ts~n", [lyn_compile_error:format(E)]) || E <- Errors],
         io:format(standard_error, "lyne: ~p error(s); nothing was started.~n", [length(Errors)]),
-        halt(1)
+        halt(1);
+    error:{lyn_config_error, Why} ->
+        stop("~ts", [Why])
     end.
 
 run(["help" | _]) ->
@@ -77,12 +79,12 @@ run(["schedule:work" | _]) ->
 run(["services:start" | _]) ->
     Cfg = lyn_config:load_file(caller_cwd()),
     {ok, Started} = lyn_service:start_all(Cfg),
-    maps:foreach(fun(K, #{url := U}) -> io:format("[lyn-service] ~s -> ~s~n", [K, U]) end, Started),
+    maps:foreach(fun(K, #{url := U}) -> io:format("[lyn-service] ~ts -> ~ts~n", [K, U]) end, Started),
     timer:sleep(infinity);
 run(["lsp" | _]) ->
     lyn_lsp:start();
 run([Other | _]) ->
-    io:format(standard_error, "Unknown command: ~s~n", [Other]),
+    io:format(standard_error, "Unknown command: ~ts~n", [Other]),
     print_help(),
     halt(1).
 
@@ -96,8 +98,18 @@ caller_cwd() ->
 %% The standard layout of every Lyn port (docs/project-structure.md)
 cmd_new(Dir0, Opts) ->
     Dir = filename:absname(Dir0, caller_cwd()),
-    [ok = filelib:ensure_dir(filename:join([Dir | F] ++ ["x"])) || F <- [["ui", "pages"], ["ui", "components"], ["public"],
-                                                                     ["database", "migrations"], ["app"]]],
+    %% As in every port: a new folder, or an empty one; never into a project or someone's files
+    case file:list_dir(Dir) of
+        {ok, [_ | _]} -> stop("~ts is there already and isn't empty: choose another folder", [Dir]);
+        {error, enotdir} -> stop("~ts is a file", [Dir]);
+        _ -> ok
+    end,
+    case filelib:ensure_path(Dir) of
+        ok -> ok;
+        {error, Why} -> stop("can't make ~ts: ~ts", [Dir, file:format_error(Why)])
+    end,
+    [ok = filelib:ensure_path(filename:join([Dir | F])) || F <- [["ui", "pages"], ["ui", "components"], ["public"],
+                                                                ["database", "migrations"], ["app"]]],
     AppName = app_name(filename:basename(Dir)),
     ok = write_new(filename:join(Dir, "lyn.json"), project_json(AppName)),
     _ = file:write_file(filename:join(Dir, ".env"), iolist_to_binary([
@@ -154,7 +166,7 @@ cmd_new(Dir0, Opts) ->
           "button{background:#7952ed;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-size:18px;cursor:pointer}\n"
           "button:disabled{opacity:.4;cursor:not-allowed}\n">>),
     _ = Opts,
-    io:format("Created Lyn Erlang app in ~s~nNext steps:~n  cd ~s~n  lyne dev~n", [Dir, Dir0]).
+    io:format("Created Lyn Erlang app in ~ts~nNext steps:~n  cd ~ts~n  lyne dev~n", [Dir, Dir0]).
 
 %% "my-shop" is "My Shop"
 app_name(Base) ->
@@ -262,7 +274,7 @@ cmd_build(Opts) ->
         <<"#!/usr/bin/env bash\nset -euo pipefail\n">>,
         <<"DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n">>,
         <<"APP_ROOT=\"$(cd \"$DIR/..\" && pwd)\"\n">>,
-        <<"LYN_ROOT=\"${LYN_PACKAGE_ROOT:-">>, list_to_binary(PkgRoot), <<"}\"\n">>,
+        <<"LYN_ROOT=\"${LYN_PACKAGE_ROOT:-">>, unicode:characters_to_binary(PkgRoot), <<"}\"\n">>,
         <<"export LYN_ENV=prod\n">>,
         <<"export LYN_HOT=0\n">>,
         <<"export LYN_STUDIO=0\n">>,
@@ -278,7 +290,7 @@ cmd_build(Opts) ->
         <<"modules">> => [atom_to_binary(maps:get(module, C), utf8) || C <- maps:get(compiled, Project)],
         <<"server">> => <<"dist/server">>
     })),
-    io:format("Built ~p modules + browser assets + runnable server into ~s~n", [length(maps:get(compiled, Project)), OutDir]).
+    io:format("Built ~p modules + browser assets + runnable server into ~ts~n", [length(maps:get(compiled, Project)), OutDir]).
 
 cmd_migrate(Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
@@ -298,7 +310,7 @@ cmd_migrate_status(Opts) ->
     Rows = lyn_migrator:status(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
     lists:foreach(
         fun(#{name := N, ran := R, batch := B}) ->
-            io:format("  [~s] ~s (batch ~p)~n", [case R of true -> "x"; false -> " " end, N, B])
+            io:format("  [~s] ~ts (batch ~p)~n", [case R of true -> "x"; false -> " " end, N, B])
         end,
         Rows
     ).
@@ -312,7 +324,7 @@ cmd_make_page(Name, Opts) ->
         <<"-page(\"/">>, Slug, <<"\").\n\n">>,
         Slug, <<"() ->\n    <main>\n        <h1>">>, Slug, <<"</h1>\n    </main>.\n">>
     ])),
-    io:format("Created ~s~n", [Path]).
+    io:format("Created ~ts~n", [Path]).
 
 cmd_make_component(Name, Opts) ->
     Dir = maps:get(dir, Opts, caller_cwd()),
@@ -323,14 +335,14 @@ cmd_make_component(Name, Opts) ->
         <<"-component.\n\n">>,
         Slug, <<"(Props) ->\n    <div>{maps:get(<<\"label\">>, Props, <<\"\">>)}</div>.\n">>
     ])),
-    io:format("Created ~s~n", [Path]).
+    io:format("Created ~ts~n", [Path]).
 
 cmd_make_model(Name, Opts) ->
     Dir = maps:get(dir, Opts, caller_cwd()),
     Slug = scaffold_name(Name),
     Path = filename:join([Dir, "app", Slug ++ "_model.erl"]),
     ok = filelib:ensure_dir(Path),
-    Table = list_to_binary(Slug ++ "s"),
+    Table = unicode:characters_to_binary(Slug ++ "s"),
     Cols = table_columns(Table, Dir),
     Stamps = lists:member(<<"created_at">>, Cols) andalso lists:member(<<"updated_at">>, Cols),
     Fillable = lists:join(<<", ">>, [[<<"<<\"">>, C, <<"\">>">>] || C <- Cols, not lists:member(C, [<<"id">>, <<"created_at">>, <<"updated_at">>, <<"deleted_at">>])]),
@@ -340,7 +352,7 @@ cmd_make_model(Name, Opts) ->
         <<"model() ->\n    lyn_model:define(#{\n        table => <<\"">>, Table, <<"\">>,\n        fillable => [">>, Fillable, <<"],\n        timestamps => ">>,
         atom_to_binary(Stamps), <<"\n    }).\n">>
     ])),
-    io:format("Created ~s~n", [Path]).
+    io:format("Created ~ts~n", [Path]).
 
 %% The columns of a table that is there already, to start from
 table_columns(Table, Dir) ->
@@ -364,7 +376,7 @@ cmd_make_migration(Name, Opts) ->
     Path = filename:join([Dir, "database", "migrations", File]),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, <<"-- up\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  name TEXT NOT NULL,\n  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE IF EXISTS items;\n">>),
-    io:format("Created ~s~n", [Path]).
+    io:format("Created ~ts~n", [Path]).
 
 %% A name that can be a module, a function and a file
 scaffold_name(Name) ->
@@ -392,7 +404,7 @@ stop(Format, Args) ->
 cmd_make_crud(Model, Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
     _ = lyn_db:connect(lyn_config:resolve_path(Cfg, Cfg#lyn_config.db_path)),
-    try lyn_crud:generate(list_to_binary(Model), Cfg, maps:with([fields, virtual, auth, force], Opts)) of
+    try lyn_crud:generate(unicode:characters_to_binary(Model), Cfg, maps:with([fields, virtual, auth, force], Opts)) of
         #{path := Path, route := Route, mode := Mode} = R ->
             io:format("Generated ~ts (~ts) at ~ts~n", [Path, Mode, Route]),
             case maps:get(migration, R, undefined) of
@@ -415,14 +427,14 @@ parse_opts([], Acc) -> Acc;
 parse_opts(["--prod" | Rest], Acc) -> parse_opts(Rest, Acc#{prod => true});
 parse_opts(["--port", P | Rest], Acc) -> parse_opts(Rest, Acc#{port => list_to_integer(P)});
 parse_opts(["--port=" ++ P | Rest], Acc) -> parse_opts(Rest, Acc#{port => list_to_integer(P)});
-parse_opts(["--host", H | Rest], Acc) -> parse_opts(Rest, Acc#{host => list_to_binary(H)});
-parse_opts(["--host=" ++ H | Rest], Acc) -> parse_opts(Rest, Acc#{host => list_to_binary(H)});
+parse_opts(["--host", H | Rest], Acc) -> parse_opts(Rest, Acc#{host => unicode:characters_to_binary(H)});
+parse_opts(["--host=" ++ H | Rest], Acc) -> parse_opts(Rest, Acc#{host => unicode:characters_to_binary(H)});
 parse_opts(["--out", O | Rest], Acc) -> parse_opts(Rest, Acc#{out => O});
 parse_opts(["--out=" ++ O | Rest], Acc) -> parse_opts(Rest, Acc#{out => O});
-parse_opts(["--queue", Q | Rest], Acc) -> parse_opts(Rest, Acc#{queue => list_to_binary(Q)});
+parse_opts(["--queue", Q | Rest], Acc) -> parse_opts(Rest, Acc#{queue => unicode:characters_to_binary(Q)});
 parse_opts(["--steps", S | Rest], Acc) -> parse_opts(Rest, Acc#{steps => list_to_integer(S)});
-parse_opts(["--fields", F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => list_to_binary(F)});
-parse_opts(["--fields=" ++ F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => list_to_binary(F)});
+parse_opts(["--fields", F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => unicode:characters_to_binary(F)});
+parse_opts(["--fields=" ++ F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => unicode:characters_to_binary(F)});
 parse_opts(["--virtual" | Rest], Acc) -> parse_opts(Rest, Acc#{virtual => true});
 parse_opts(["--auth" | Rest], Acc) -> parse_opts(Rest, Acc#{auth => true});
 parse_opts(["--force" | Rest], Acc) -> parse_opts(Rest, Acc#{force => true});

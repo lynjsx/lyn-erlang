@@ -321,13 +321,15 @@ current_mark(User, _Mark) ->
                 #{} = Row ->
                     case needs_administrator() andalso not is_administrator(Row) of
                         true -> undefined;
-                        false ->
-                            Pw = text(maps:get(<<"password_hash">>, Row, maps:get(<<"password">>, Row, <<>>))),
-                            binary:part(binary:encode_hex(crypto:hash(sha256, <<"lyn-admin|", Pw/binary>>), lowercase), 0, 32)
+                        false -> row_mark(Row)
                     end;
                 _ -> undefined
             end
     end.
+
+row_mark(Row) ->
+    Pw = text(maps:get(<<"password_hash">>, Row, maps:get(<<"password">>, Row, <<>>))),
+    binary:part(binary:encode_hex(crypto:hash(sha256, <<"lyn-admin|", Pw/binary>>), lowercase), 0, 32).
 
 %% The users table's row for a signed-in user: by id, or by email or username in a table without an id column
 users_row(User) ->
@@ -458,12 +460,10 @@ login_with(Identity, Password, Req, Account, AccountKey, Address) ->
                     fail(Status, Msg);
                 ok ->
                     ok = lyn_auth:console_login(?SESSION_KEY, User),
-                    case authenticate_fun() of
-                        undefined ->
-                            case current_mark(User, undefined) of
-                                undefined -> lyn_auth:session_delete(?MARK_KEY);
-                                Mark -> lyn_auth:session_put(?MARK_KEY, Mark)
-                            end;
+                    %% (the row just read, or LYN_ADMIN_*: each later request checks that the password is still this one)
+                    case {authenticate_fun(), Row} of
+                        {undefined, #{}} -> lyn_auth:session_put(?MARK_KEY, row_mark(Row));
+                        {undefined, _} -> lyn_auth:session_put(?MARK_KEY, current_mark(User, undefined));
                         _ -> lyn_auth:session_delete(?MARK_KEY)
                     end,
                     lyn_rate_limit:reset(AccountKey),
@@ -1025,7 +1025,7 @@ placeholders(Path) ->
 
 source(_Cfg, undefined, _Line) -> <<>>;
 source(#lyn_config{root = Root0}, File, Line) ->
-    Root = unicode:characters_to_binary(filename:absname(binary_to_list(Root0))),
+    Root = unicode:characters_to_binary(filename:absname(unicode:characters_to_list(Root0))),
     Abs = unicode:characters_to_binary(filename:absname(text(File))),
     Rel = case string:prefix(Abs, <<Root/binary, "/">>) of nomatch -> Abs; R -> R end,
     case Line of L when is_integer(L), L > 0 -> <<Rel/binary, ":", (integer_to_binary(L))/binary>>; _ -> Rel end.

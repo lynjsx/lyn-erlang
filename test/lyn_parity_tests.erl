@@ -359,7 +359,9 @@ studio_remote_components_test() ->
                                                                        <<"version">> => <<"1.0.0">>, <<"description">> => <<"A badge">>,
                                                                        <<"category">> => <<"Display">>, <<"demo">> => <<"badge.demo.lyne">>}]}),
         <<"badge.lyne">> => <<"-component.\nbadge(#{<<\"label\">> := L}) ->\n    <span class=\"badge\">{L}</span>.\n">>,
-        <<"badge.demo.lyne">> => <<"-component.\nbadge_demo() ->\n    <Badge label=\"Demo\" />.\n">>
+        <<"badge.demo.lyne">> => <<"-component.\nbadge_demo() ->\n    <Badge label=\"Demo\" />.\n">>,
+        %% A demo file with several components: the one named demo is shown
+        <<"named.demo.lyne">> => <<"-component.\ndemo() ->\n    <Badge label=\"Named one\" />.\n\n-component.\nother_part() ->\n    <b>Other part</b>.\n">>
     },
     Sha = binary:copy(<<"a">>, 40),
     lyn_ui_kit:set_fetcher(fun(Url) ->
@@ -384,6 +386,8 @@ studio_remote_components_test() ->
             ?assertEqual(200, status(Demo)),
             ?assertEqual(<<"SAMEORIGIN">>, header(Demo, <<"x-frame-options">>)),
             ?assertNotEqual(nomatch, binary:match(maps:get(body, Demo), <<"Demo">>)),
+            Named = maps:get(body, sget(C, <<"ui/remote/demo?file=badge.lyne&demo=named.demo.lyne&", Q/binary>>, #{<<"sec-fetch-site">> => <<"same-origin">>})),
+            ?assertEqual({true, nomatch}, {binary:match(Named, <<"Named one">>) =/= nomatch, binary:match(Named, <<"Other part">>)}),
             Installed = json(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"badge.lyne">>, <<"repo">> => <<"someone/components">>,
                                                                   <<"branch">> => <<"main">>})),
             ?assertMatch(#{<<"ok">> := true, <<"path">> := _, <<"namespace">> := _, <<"commit">> := Sha, <<"sha256">> := _}, Installed),

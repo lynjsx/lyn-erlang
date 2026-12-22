@@ -50,6 +50,11 @@ loaded at the start (the bootstrap runs on its own, first).
 Every key may be left out; the default is used then. `lyne new` writes them all so they are easy to find and
 change. Paths are relative to the folder lyn.json is in (absolute paths work too).
 
+A key set to `null` is the same as leaving it out, and keys lyn-erlang doesn't know are ignored. A lyn.json that
+isn't a JSON object, or a value of the wrong type (`"port": "http"`, a number where a folder goes), stops every
+`lyne` command and the app with a message naming the key. lyn.json may be saved with Windows line endings and a
+byte order mark.
+
 | Key | Meaning | Default |
 | --- | --- | --- |
 | `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
@@ -96,6 +101,7 @@ Projects made before this layout keep working unchanged:
 `public/style.css` and `database/migrations/` (with a `.gitkeep`). lyn-erlang has one preset.
 
 The app's name comes from its folder: `lyne new my-shop` names it "My Shop" in `lyn.json` and `.env`.
+`lyne new` makes a new folder, or fills an empty one; it never writes into a folder that has files in it.
 
 ## Upgrading an existing project
 

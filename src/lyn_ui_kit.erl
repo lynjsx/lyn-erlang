@@ -42,7 +42,7 @@ catalog() ->
 
 %% Where components go: lyn.json's `components` (ui/components)
 components_dir(#lyn_config{components = C} = Cfg) ->
-    binary_to_list(lyn_config:resolve_path(Cfg, C)).
+    unicode:characters_to_list(lyn_config:resolve_path(Cfg, C)).
 
 %% The modules there are named after their files
 components_module(#lyn_config{components = C}) ->
@@ -50,7 +50,7 @@ components_module(#lyn_config{components = C}) ->
     <<"lyne_", (string:trim(Clean, both, "_"))/binary, "_*">>.
 
 installed(Cfg, Name) ->
-    filelib:is_regular(filename:join(components_dir(Cfg), binary_to_list(file_name(Name)) ++ ".lyne")).
+    filelib:is_regular(filename:join(components_dir(Cfg), unicode:characters_to_list(file_name(Name)) ++ ".lyne")).
 
 %% Copies a kit component into the app; the file's path
 add(Name, Cfg, Overwrite) ->
@@ -68,10 +68,10 @@ add(Name, Cfg, Overwrite) ->
 %% A project file as a `lyn-ui/v1` bundle
 export(File, Meta) ->
     {ok, Source} = file:read_file(File),
-    Compiled = lyn_file_compiler:compile_source(Source, #{file => list_to_binary(File)}),
+    Compiled = lyn_file_compiler:compile_source(Source, #{file => unicode:characters_to_binary(File)}),
     Names = [maps:get(name, C) || C <- maps:get(components, maps:get(meta, Compiled))],
-    Names =:= [] andalso error({ui_kit, <<"No Lyn components found in ", (list_to_binary(filename:basename(File)))/binary>>}),
-    Name = file_name(maps:get(name, Meta, list_to_binary(filename:basename(File, ".lyne")))),
+    Names =:= [] andalso error({ui_kit, <<"No Lyn components found in ", (unicode:characters_to_binary(filename:basename(File)))/binary>>}),
+    Name = file_name(maps:get(name, Meta, unicode:characters_to_binary(filename:basename(File, ".lyne")))),
     #{
         <<"schema">> => ?SCHEMA,
         <<"name">> => Name,
@@ -103,14 +103,14 @@ write_component(Name0, Source0, Cfg, Overwrite) ->
     Name = file_name(Name0),
     Source = without_module_line(Source0),
     Dir = components_dir(Cfg),
-    Path = filename:join(Dir, binary_to_list(Name) ++ ".lyne"),
+    Path = filename:join(Dir, unicode:characters_to_list(Name) ++ ".lyne"),
     %% It has to compile before it goes into the app
-    try lyn_file_compiler:compile_source(Source, #{file => list_to_binary(Path), root => Cfg#lyn_config.root})
+    try lyn_file_compiler:compile_source(Source, #{file => unicode:characters_to_binary(Path), root => Cfg#lyn_config.root})
     catch throw:{lyn_compile_error, Err} ->
         error({ui_kit, <<"The component doesn't compile: ", (lyn_compile_error:format(Err))/binary>>})
     end,
     case file:read_link_info(Path) of
-        {ok, #file_info{type = symlink}} -> error({ui_kit, <<(list_to_binary(Path))/binary, " is a symbolic link; not writing through it">>});
+        {ok, #file_info{type = symlink}} -> error({ui_kit, <<(unicode:characters_to_binary(Path))/binary, " is a symbolic link; not writing through it">>});
         _ -> ok
     end,
     %% Without Overwrite the file is made only if it isn't there, so of two adds at once one is told it is
@@ -145,7 +145,7 @@ file_name(Name0) ->
     end.
 
 rel(#lyn_config{root = Root}, Path) ->
-    P = list_to_binary(Path),
+    P = unicode:characters_to_binary(Path),
     case string:prefix(P, <<Root/binary, "/">>) of nomatch -> P; R -> R end.
 
 %% ---------------------------------------------------------------------------------------------
@@ -340,7 +340,7 @@ remote_install(File0, Repo, Branch, Commit, {Cfg, Overwrite}) ->
     Ref = case Commit of undefined -> Branch; _ -> Commit end,
     Preview = (remote_preview(File, Repo, Ref))#{<<"branch">> => valid_branch(Branch)},
     #{<<"repo">> := R, <<"commit">> := C, <<"sha256">> := Sha} = Preview,
-    LockFile = filename:join(binary_to_list(Cfg#lyn_config.root), ?LOCK_FILE),
+    LockFile = filename:join(unicode:characters_to_list(Cfg#lyn_config.root), ?LOCK_FILE),
     Lock = read_lock(LockFile),
     [error({ui_kit, <<File/binary, " from ", R/binary, "@", C/binary, " doesn't match the sha256 in lyn-ui.lock.json: the download was changed on the way, nothing was installed">>})
      || E <- maps:values(maps:get(<<"components">>, Lock, #{})), is_map(E),

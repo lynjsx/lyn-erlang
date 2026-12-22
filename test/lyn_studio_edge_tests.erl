@@ -288,7 +288,20 @@ cache_test() ->
         try
             lyn_cache:put(<<"on disk">>, 1, 60),
             ?assertMatch(#{<<"store">> := <<"FileStore">>, <<"entries">> := [#{<<"key">> := <<"on disk">>}]}, json(sget(C, <<"cache">>))),
-            ?assertMatch(#{<<"ok">> := true}, json(spost(C, <<"cache/forget">>, #{<<"key">> => <<"on disk">>})))
+            ?assertMatch(#{<<"ok">> := true}, json(spost(C, <<"cache/forget">>, #{<<"key">> => <<"on disk">>}))),
+            %% What else a cache folder may hold: an entry from before keys were kept (read, not listed), an expired
+            %% one, a file that isn't an entry, and one that can't be read
+            CacheDir = filename:join(Dir, "cache"),
+            lyn_cache:put(<<"old">>, 1, 60),
+            [OldFile] = filelib:wildcard(filename:join(CacheDir, "*.cache")),
+            ok = file:write_file(OldFile, term_to_binary({infinity, <<"legacy">>})),
+            ?assertEqual(<<"legacy">>, lyn_cache:get(<<"old">>)),
+            ok = file:write_file(filename:join(CacheDir, "expired.cache"), term_to_binary({1, v, <<"expired">>})),
+            ok = file:write_file(filename:join(CacheDir, "junk.cache"), <<"not a term">>),
+            ok = file:write_file(filename:join(CacheDir, "locked.cache"), term_to_binary({infinity, v, <<"locked">>})),
+            ok = file:change_mode(filename:join(CacheDir, "locked.cache"), 8#000),
+            lyn_cache:put(<<"listed ✓"/utf8>>, 2, 60),
+            ?assertMatch(#{<<"listed">> := true, <<"entries">> := [#{<<"key">> := <<"listed ✓"/utf8>>}]}, json(sget(C, <<"cache">>)))
         after lyn_cache:use_driver(ets) end,
         lyn_cache:flush()
     end).
@@ -476,6 +489,10 @@ odds_and_ends_test() ->
         ok = file:write_file(filename:join(Dir, "ui/pages/open.lyne"), <<"-page(\"/open\").\nopen() -> <p>.\n">>),
         Broken = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),
         ?assertMatch({500, <<_/binary>>}, {status(Broken), err(Broken)}),
+        %% ...or that was deleted since: not found
+        ok = file:delete(filename:join(Dir, "ui/pages/open.lyne")),
+        Gone = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),
+        ?assertMatch({404, <<"Only .lyne files inside configured project sources can be exported">>}, {status(Gone), err(Gone)}),
         %% A store that can't be listed
         lyn_cache:use_driver({redis, <<"redis://127.0.0.1:1">>}),
         try ?assertMatch(#{<<"store">> := <<"RedisStore">>, <<"listed">> := false, <<"entries">> := []}, json(sget(C, <<"cache">>)))

@@ -86,7 +86,7 @@ check_all(#lyn_config{} = Cfg) ->
     Together = case InFiles of
         [] -> [{maps:get(file, E), E} || E <- problems(Compiled, Cfg)];
         _ ->
-            Own = lists:append([declared_module(F) || F <- Files]) ++ erl_modules(binary_to_list(Cfg#lyn_config.root)),
+            Own = lists:append([declared_module(F) || F <- Files]) ++ erl_modules(unicode:characters_to_list(Cfg#lyn_config.root)),
             [{F, E} || {F, #{remotes := Remotes}} <- InFiles, E <- lyn_check:missing_modules(F, Remotes, Own)]
     end,
     Errors = check_lib(Cfg) ++ check_bootstrap(Cfg) ++ InFiles ++ Together,
@@ -119,7 +119,7 @@ load_lib(Cfg) ->
 
 check_lib(Cfg) ->
     lists:flatmap(fun(F) ->
-        Problem = fun(Text, Line) -> {list_to_binary(F), lyn_compile_error:new(iolist_to_binary(Text), list_to_binary(F), Line, 1)} end,
+        Problem = fun(Text, Line) -> {unicode:characters_to_binary(F), lyn_compile_error:new(iolist_to_binary(Text), unicode:characters_to_binary(F), Line, 1)} end,
         case compile_lib(F, Cfg) of
             {ok, Mod, _} ->
                 case lyn_check:is_erlang_module(Mod) of
@@ -133,10 +133,10 @@ check_lib(Cfg) ->
 
 %% The app's Erlang modules: app/ (the bootstrap file aside, which runs on its own), and lib/, the older place
 lib_files(#lyn_config{root = Root} = Cfg) ->
-    R = binary_to_list(Root),
+    R = unicode:characters_to_list(Root),
     Boot = case Cfg#lyn_config.bootstrap of
         undefined -> none;
-        B -> binary_to_list(lyn_config:resolve_path(Cfg, B))
+        B -> unicode:characters_to_list(lyn_config:resolve_path(Cfg, B))
     end,
     App = [F || F <- filelib:wildcard(filename:join([R, "app", "**", "*.erl"])), filename:absname(F) =/= Boot],
     Lib = filelib:wildcard(filename:join([R, "lib", "**", "*.erl"])),
@@ -145,14 +145,14 @@ lib_files(#lyn_config{root = Root} = Cfg) ->
 
 compile_lib(File, #lyn_config{root = Root}) ->
     Lyn = case lyn_package:file(["include", "lyn.hrl"]) of {ok, Hrl} -> [{i, filename:dirname(Hrl)}]; error -> [] end,
-    compile:file(File, [binary, return_errors, debug_info, {i, filename:join(binary_to_list(Root), "include")} | Lyn]).
+    compile:file(File, [binary, return_errors, debug_info, {i, filename:join(unicode:characters_to_list(Root), "include")} | Lyn]).
 
 check_bootstrap(#lyn_config{bootstrap = undefined}) -> [];
 check_bootstrap(#lyn_config{bootstrap = Boot} = Cfg) ->
-    Path = binary_to_list(lyn_config:resolve_path(Cfg, Boot)),
+    Path = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Boot)),
     case filelib:is_regular(Path) andalso compile:file(Path, [binary, return_errors]) of
         {error, Errors, _} ->
-            [{list_to_binary(Path), lyn_compile_error:new(M:format_error(E), Path, loc_line(Loc), 1)} || {_, Es} <- Errors, {Loc, M, E} <- Es];
+            [{unicode:characters_to_binary(Path), lyn_compile_error:new(M:format_error(E), Path, loc_line(Loc), 1)} || {_, Es} <- Errors, {Loc, M, E} <- Es];
         _ -> []
     end.
 
@@ -173,12 +173,12 @@ find_lyne_files(#lyn_config{sources = Sources, pages = Pages} = Cfg) ->
     lists:sort(lists:usort(All)).
 
 scan_dir(DirBin) ->
-    Dir = binary_to_list(DirBin),
+    Dir = unicode:characters_to_list(DirBin),
     case filelib:is_dir(Dir) of
         false -> [];
         true ->
             Files = filelib:wildcard(filename:join([Dir, "**", "*.lyne"])),
-            [list_to_binary(filename:absname(F)) || F <- Files]
+            [unicode:characters_to_binary(filename:absname(F)) || F <- Files]
     end.
 
 compile_and_cache(FileBin, #lyn_config{root = Root} = Cfg) ->
@@ -193,7 +193,7 @@ store_and_load(Compiled, #lyn_config{cache_dir = CacheDir} = Cfg) ->
     ok.
 
 problems(Compiled, #lyn_config{root = Root}) ->
-    lyn_check:with_erl_modules(erl_exports(binary_to_list(Root)), fun() -> lyn_check:project(Compiled) end).
+    lyn_check:with_erl_modules(erl_exports(unicode:characters_to_list(Root)), fun() -> lyn_check:project(Compiled) end).
 
 %% Modules in the project's own .erl files
 erl_modules(Root) ->
@@ -223,13 +223,13 @@ exports(File, Root) ->
 
 write_cache_artifacts(CachePath, #{module := Mod, erl_code := ErlCode, js_code := JsCode}) ->
     ModStr = atom_to_list(Mod),
-    ErlFile = filename:join([binary_to_list(CachePath), "erl", ModStr ++ ".erl"]),
+    ErlFile = filename:join([unicode:characters_to_list(CachePath), "erl", ModStr ++ ".erl"]),
     _ = filelib:ensure_dir(ErlFile),
     _ = file:write_file(ErlFile, ErlCode),
     case JsCode of
         <<>> -> ok;
         _ ->
-            JsFile = filename:join([binary_to_list(CachePath), "js", ModStr ++ ".js"]),
+            JsFile = filename:join([unicode:characters_to_list(CachePath), "js", ModStr ++ ".js"]),
             _ = filelib:ensure_dir(JsFile),
             _ = file:write_file(JsFile, JsCode)
     end,
@@ -237,7 +237,7 @@ write_cache_artifacts(CachePath, #{module := Mod, erl_code := ErlCode, js_code :
 
 maybe_run_bootstrap(#lyn_config{bootstrap = undefined}) -> ok;
 maybe_run_bootstrap(#lyn_config{bootstrap = Boot} = Cfg) ->
-    Path = binary_to_list(lyn_config:resolve_path(Cfg, Boot)),
+    Path = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Boot)),
     case filelib:is_regular(Path) of
         false -> ok;
         true ->
@@ -256,12 +256,12 @@ maybe_run_bootstrap(#lyn_config{bootstrap = Boot} = Cfg) ->
                 {error, Errors, _} ->
                     [{_, [{Loc, M, E} | _]} | _] = Errors,
                     {Line, Col} = case Loc of {L, C} -> {L, C}; L when is_integer(L) -> {L, 1}; _ -> {1, 1} end,
-                    lyn_compile_error:raise(iolist_to_binary(M:format_error(E)), list_to_binary(Path), Line, Col)
+                    lyn_compile_error:raise(iolist_to_binary(M:format_error(E)), unicode:characters_to_binary(Path), Line, Col)
             end
     end.
 
 file_mtime(FileBin) ->
-    case file:read_file_info(binary_to_list(FileBin), [{time, posix}]) of
+    case file:read_file_info(unicode:characters_to_list(FileBin), [{time, posix}]) of
         {ok, Info} -> element(6, Info);
         _ -> 0
     end.

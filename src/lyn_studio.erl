@@ -157,7 +157,7 @@ api(Action, Req, Project) ->
                         throw:{lyn_compile_error, Err} -> error_json(lyn_compile_error:format(Err), 500);
                         Class:Reason:Stack ->
                             logger:error("Lyn Studio ~ts failed: ~p:~p~n~p", [Action, Class, Reason, Stack]),
-                            error_json(message(Class, Reason), 500)
+                            error_json(unicode:characters_to_binary(io_lib:format("~0tp", [Reason])), 500)
                     end;
                 {refused, Res} -> Res
             end
@@ -405,13 +405,7 @@ need_db() ->
 
 %% A query or a migration opens lyn.json's database (making the file), as the app's first query would
 open_db(#lyn_config{db_path = Path} = Cfg) ->
-    case lyn_db:is_connected() of
-        true -> true;
-        false when is_binary(Path), Path =/= <<>> ->
-            {ok, _} = lyn_db:connect(lyn_config:resolve_path(Cfg, Path)),
-            true;
-        false -> need_db()
-    end.
+    lyn_db:is_connected() orelse begin {ok, _} = lyn_db:connect(lyn_config:resolve_path(Cfg, Path)), true end.
 
 columns(Table) ->
     [#{<<"name">> => maps:get(<<"name">>, C), <<"type">> => maps:get(<<"type">>, C, <<>>),
@@ -557,13 +551,9 @@ queue_forget(Req, _Project) ->
 %% The keys of the cache, not the values: those may be what one visitor saw
 cache(_Req, _Project) ->
     Base = #{<<"store">> => lyn_cache:store(), <<"now">> => erlang:system_time(second)},
-    try lyn_cache:entries(200) of
-        {ok, Entries} ->
-            json(Base#{<<"listed">> => true, <<"error">> => null,
-                       <<"entries">> => Entries});
+    case lyn_cache:entries(200) of
+        {ok, Entries} -> json(Base#{<<"listed">> => true, <<"error">> => null, <<"entries">> => Entries});
         unlisted -> json(Base#{<<"listed">> => false, <<"entries">> => [], <<"error">> => null})
-    catch Class:Reason ->
-        json(Base#{<<"listed">> => true, <<"entries">> => [], <<"error">> => message(Class, Reason)})
     end.
 
 cache_forget(Req, _Project) ->
@@ -591,11 +581,7 @@ is_internal_table(T) ->
 
 components_dir(Cfg) -> rel(Cfg, lyn_ui_kit:components_dir(Cfg)).
 
-project_files(#{config := Cfg} = Project) ->
-    case maps:get(files, Project, undefined) of
-        undefined -> lyn_project:find_lyne_files(Cfg);
-        Fs -> Fs
-    end.
+project_files(#{files := Files}) -> Files.
 
 repo_branch(Map) ->
     Repo = case string:trim(to_text(maps:get(<<"repo">>, Map, <<>>))) of <<>> -> lyn_ui_kit:default_repo(); R -> R end,
@@ -607,7 +593,7 @@ installed_safe(Cfg, Name) ->
 
 ui_remote(#lyn_req{query = Q}, #{config := Cfg}) ->
     {Repo, Branch} = repo_branch(Q),
-    CacheDir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.cache_dir)),
+    CacheDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.cache_dir)),
     Data = lyn_ui_kit:remote_list(Repo, Branch, CacheDir, maps:get(<<"refresh">>, Q, <<"0">>) =:= <<"1">>),
     Items = [I#{<<"installed">> => installed_safe(Cfg, maps:get(<<"name">>, I))} || I <- maps:get(<<"items">>, Data)],
     json(Data#{<<"items">> => Items, <<"componentsDir">> => components_dir(Cfg),
@@ -634,11 +620,11 @@ ui_remote_demo(#lyn_req{query = Q} = Req, #{config := Cfg}) ->
             Hash = binary:part(binary:encode_hex(crypto:hash(sha256, [Repo, $@, Branch, $:, File, $:, Demo, CompSrc, DemoSrc]), lowercase), 0, 12),
             Mod = <<"lyn_studio_demo_", Hash/binary>>,
             Combined = <<"-module(", Mod/binary, ").\n\n", (Strip(CompSrc))/binary, "\n\n", (Strip(DemoSrc))/binary, "\n">>,
-            DemoDir = filename:join(binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.cache_dir)), "studio-demos"),
-            Path = filename:join(DemoDir, binary_to_list(Mod) ++ ".lyne"),
+            DemoDir = filename:join(unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.cache_dir)), "studio-demos"),
+            Path = filename:join(DemoDir, unicode:characters_to_list(Mod) ++ ".lyne"),
             ok = filelib:ensure_dir(Path),
             ok = file:write_file(Path, Combined),
-            Compiled = lyn_file_compiler:compile_and_load(Combined, #{file => list_to_binary(Path), root => Cfg#lyn_config.root}),
+            Compiled = lyn_file_compiler:compile_and_load(Combined, #{file => unicode:characters_to_binary(Path), root => Cfg#lyn_config.root}),
             ModAtom = maps:get(module, Compiled),
             lyn_component_registry:register_module(ModAtom),
             Comps = maps:get(components, maps:get(meta, Compiled)),
@@ -705,10 +691,10 @@ ui_export(Req, #{config := Cfg} = Project) ->
     RelFile = string:trim(string:trim(to_text(maps:get(<<"file">>, Body, <<>>))), leading, "/\\"),
     (RelFile =:= <<>> orelse binary:match(RelFile, <<"..">>) =/= nomatch)
         andalso throw({studio_error, 400, <<"Valid project .lyne file is required">>}),
-    Root = filename:absname(binary_to_list(Cfg#lyn_config.root)),
-    Abs = filename:absname(filename:join(Root, binary_to_list(RelFile))),
-    Known = [filename:absname(binary_to_list(to_bin(F))) || F <- project_files(Project)],
-    case lists:member(Abs, Known) andalso lists:suffix(".lyne", Abs) andalso not is_symlink(Abs) of
+    Root = filename:absname(unicode:characters_to_list(Cfg#lyn_config.root)),
+    Abs = filename:absname(filename:join(Root, unicode:characters_to_list(RelFile))),
+    Known = [filename:absname(unicode:characters_to_list(to_bin(F))) || F <- project_files(Project)],
+    case lists:member(Abs, Known) andalso lists:suffix(".lyne", Abs) andalso plain_file(Abs) of
         false -> error_json(<<"Only .lyne files inside configured project sources can be exported">>, 404);
         true ->
             Meta = maps:from_list([{K, V} || {K, Key} <- [{name, <<"name">>}, {version, <<"version">>}, {author, <<"author">>}, {description, <<"description">>}],
@@ -716,9 +702,10 @@ ui_export(Req, #{config := Cfg} = Project) ->
             json(#{<<"ok">> => true, <<"bundle">> => lyn_ui_kit:export(Abs, Meta)})
     end.
 
-is_symlink(Path) ->
+%% A file of its own: not a link (to a file outside the project), and still there
+plain_file(Path) ->
     case file:read_link_info(Path) of
-        {ok, Info} -> element(3, Info) =:= symlink;
+        {ok, Info} -> element(3, Info) =:= regular;
         _ -> false
     end.
 
@@ -752,8 +739,6 @@ headers() ->
 body(#lyn_req{json = J}) when is_map(J) -> J;
 body(_) -> #{}.
 
-message(error, Reason) when is_binary(Reason) -> Reason;
-message(_Class, Reason) -> unicode:characters_to_binary(io_lib:format("~0tp", [Reason])).
 
 safe(Fun, Default) ->
     try Fun() catch _:_ -> Default end.
@@ -765,7 +750,7 @@ int(_, D) -> D.
 
 rel(_Cfg, <<>>) -> <<>>;
 rel(#lyn_config{root = Root0}, Path0) ->
-    Root = unicode:characters_to_binary(filename:absname(binary_to_list(Root0))),
+    Root = unicode:characters_to_binary(filename:absname(unicode:characters_to_list(Root0))),
     Path = unicode:characters_to_binary(filename:absname(Path0)),
     case string:prefix(Path, <<Root/binary, "/">>) of
         nomatch -> to_bin(Path0);

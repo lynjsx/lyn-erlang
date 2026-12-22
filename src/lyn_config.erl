@@ -26,53 +26,58 @@ load(Dir) ->
 -spec load_file(binary() | string()) -> #lyn_config{}.
 load_file(Dir0) ->
     Dir = filename:absname(to_list(Dir0)),
-    RootBin = list_to_binary(Dir),
+    RootBin = unicode:characters_to_binary(Dir),
     load_dotenv(filename:join(Dir, ".env")),
-    JsonPath = filename:join(Dir, "lyn.json"),
-    Raw = case file:read_file(JsonPath) of
-        {ok, Bin} ->
-            case lyn_json:decode_safe(Bin) of
-                {ok, M} when is_map(M) -> M;
-                _ -> #{}
-            end;
-        _ ->
-            #{}
-    end,
-    EnvName = string:lowercase(string:trim(to_bin(env(<<"LYN_ENV">>, maps:get(<<"env">>, Raw, <<"dev">>))))),
+    Raw = read_json(filename:join(Dir, "lyn.json")),
+    EnvName = string:lowercase(string:trim(env(<<"LYN_ENV">>, text_key(<<"env">>, Raw, <<"dev">>)))),
     IsProd = is_prod_name(EnvName),
-    DebugDefault = not IsProd,
-    %% Production never shows debug output, whatever LYN_DEBUG or lyn.json say
-    Debug = (not IsProd) andalso parse_bool(env(<<"LYN_DEBUG">>, maps:get(<<"debug">>, Raw, DebugDefault)), DebugDefault),
-    HotDefault = not IsProd,
-    Hot = (not IsProd) andalso parse_bool(env(<<"LYN_HOT">>, maps:get(<<"hotReload">>, Raw, maps:get(<<"hot_reload">>, Raw, HotDefault))), HotDefault),
-    StudioDefault = not IsProd,
-    Studio = (not IsProd) andalso parse_bool(env(<<"LYN_STUDIO">>, maps:get(<<"studio">>, Raw, StudioDefault)), StudioDefault),
+    %% (lyn.json is checked whole, also where production ignores it)
+    DevDefault = not IsProd,
+    [DebugJson, HotJson, StudioJson, AdminJson] =
+        [bool_key(<<"debug">>, Raw, DevDefault),
+         bool_key(<<"hotReload">>, Raw, bool_key(<<"hot_reload">>, Raw, DevDefault)),
+         bool_key(<<"studio">>, Raw, DevDefault),
+         bool_key(<<"admin">>, Raw, DevDefault)],
+    %% Production never shows debug output, reloads code or opens Studio, whatever the variables or lyn.json say
+    Debug = (not IsProd) andalso parse_bool(env(<<"LYN_DEBUG">>), DebugJson),
+    Hot = (not IsProd) andalso parse_bool(env(<<"LYN_HOT">>), HotJson),
+    Studio = (not IsProd) andalso parse_bool(env(<<"LYN_STUDIO">>), StudioJson),
     %% The admin console is off in production until the app asks for it
-    AdminDefault = not IsProd,
-    Admin = parse_bool(env(<<"LYN_ADMIN">>, maps:get(<<"admin">>, Raw, AdminDefault)), AdminDefault),
+    Admin = parse_bool(env(<<"LYN_ADMIN">>), AdminJson),
     %% `sources`: a list of folders, or (as in ports with namespaces) an object whose keys are the folders
-    Sources = case maps:get(<<"sources">>, Raw, [<<"ui">>]) of
-        SM when is_map(SM) -> [to_bin(S) || S <- lists:sort(maps:keys(SM))];
-        SL when is_list(SL) -> [to_bin(S) || S <- SL];
-        S1 -> [to_bin(S1)]
+    Sources = case maps:get(<<"sources">>, Raw, null) of
+        null -> [<<"ui">>];
+        SM when is_map(SM) -> lists:sort(maps:keys(SM));
+        SL when is_list(SL) ->
+            case lists:all(fun(S) -> is_binary(S) andalso S =/= <<>> end, SL) of
+                true -> SL;
+                false -> bad_key(<<"sources">>, <<"a list of folders, like [\"ui\"]">>)
+            end;
+        S1 when is_binary(S1), S1 =/= <<>> -> [S1];
+        _ -> bad_key(<<"sources">>, <<"a list of folders, like [\"ui\"]">>)
     end,
     Name = case maps:get(<<"name">>, Raw, undefined) of
         undefined ->
-            case maps:get(<<"title">>, Raw, undefined) of
-                undefined -> undefined;
-                T -> notice(<<"lyn.json: \"title\" is now \"name\"">>), to_bin(T)
+            case maps:get(<<"title">>, Raw, null) of
+                null -> undefined;
+                T ->
+                    notice(<<"lyn.json: \"title\" is now \"name\"">>),
+                    name_value(<<"title">>, T)
             end;
         null -> undefined;
-        N -> to_bin(N)
+        N -> name_value(<<"name">>, N)
     end,
-    Components = to_bin(maps:get(<<"components">>, Raw, <<"ui/components">>)),
-    Pages = to_bin(maps:get(<<"pages">>, Raw, <<"ui/pages">>)),
-    PublicDir = to_bin(maps:get(<<"public">>, Raw, <<"public">>)),
-    CacheDir = to_bin(maps:get(<<"cache">>, Raw, <<".lyn-cache">>)),
-    StorageDir = to_bin(maps:get(<<"storageDir">>, Raw, maps:get(<<"storage_dir">>, Raw, <<"storage">>))),
-    MigDir = to_bin(maps:get(<<"migrations">>, Raw, <<"database/migrations">>)),
-    DbPath = to_bin(env(<<"LYN_DB_PATH">>, maps:get(<<"database">>, Raw, <<"database/app.sqlite">>))),
-    Nav = to_bin(maps:get(<<"navigation">>, Raw, <<"spa">>)),
+    Components = text_key(<<"components">>, Raw, <<"ui/components">>),
+    Pages = text_key(<<"pages">>, Raw, <<"ui/pages">>),
+    PublicDir = text_key(<<"public">>, Raw, <<"public">>),
+    CacheDir = text_key(<<"cache">>, Raw, <<".lyn-cache">>),
+    StorageDir = text_key(<<"storageDir">>, Raw, text_key(<<"storage_dir">>, Raw, <<"storage">>)),
+    MigDir = text_key(<<"migrations">>, Raw, <<"database/migrations">>),
+    DbPath = env(<<"LYN_DB_PATH">>, text_key(<<"database">>, Raw, <<"database/app.sqlite">>)),
+    Nav = case text_key(<<"navigation">>, Raw, <<"spa">>) of
+        Mode when Mode =:= <<"spa">>; Mode =:= <<"mpa">>; Mode =:= <<"ssr">> -> Mode;
+        _ -> bad_key(<<"navigation">>, <<"\"spa\" or \"mpa\"">>)
+    end,
     Bootstrap = case maps:get(<<"bootstrap">>, Raw, undefined) of
         undefined ->
             %% The standard place, also when lyn.json doesn't name it
@@ -81,37 +86,48 @@ load_file(Dir0) ->
                 false -> undefined
             end;
         null -> undefined;
-        B ->
-            case B of
-                <<"app/", _/binary>> -> ok;
-                _ -> notice(<<"lyn.json: the bootstrap file now goes in app/ (\"bootstrap\": \"app/bootstrap.erl\")">>)
-            end,
-            to_bin(B)
+        <<"app/", _/binary>> = B -> B;
+        B when is_binary(B), B =/= <<>> ->
+            notice(<<"lyn.json: the bootstrap file now goes in app/ (\"bootstrap\": \"app/bootstrap.erl\")">>),
+            B;
+        _ -> bad_key(<<"bootstrap">>, <<"the path of an Erlang file, like \"app/bootstrap.erl\"">>)
     end,
-    Host = to_bin(env(<<"HOST">>, maps:get(<<"host">>, Raw, <<"127.0.0.1">>))),
-    Port = parse_int(env(<<"PORT">>, maps:get(<<"port">>, Raw, 8080)), 8080),
+    Host = env(<<"HOST">>, text_key(<<"host">>, Raw, <<"127.0.0.1">>)),
+    Port = parse_int(env(<<"PORT">>), port_key(Raw)),
     %% (`lyn new` writes APP_KEY, as in every Lyn port; LYN_SECRET is the older name)
-    Secret0 = to_bin(env(<<"LYN_SECRET">>, maps:get(<<"secret">>, Raw, env(<<"APP_KEY">>, <<>>)))),
+    Secret0 = env(<<"LYN_SECRET">>, opt_key(<<"secret">>, Raw, env(<<"APP_KEY">>, <<>>))),
     Secret = case Secret0 of
         <<>> -> ensure_secret(Dir, IsProd);
         S -> S
     end,
-    ServiceSecret = to_bin(env(<<"LYN_SERVICE_SECRET">>, maps:get(<<"serviceSecret">>, Raw, <<>>))),
-    SessDriver = to_bin(env(<<"LYN_SESSION_DRIVER">>, maps:get(<<"sessionDriver">>, Raw, <<"file">>))),
-    SessDir = to_bin(maps:get(<<"sessionDir">>, Raw, <<".lyn-cache/sessions">>)),
-    SessCookie = to_bin(maps:get(<<"sessionCookie">>, Raw, <<"lyn_session">>)),
-    SessTtl = parse_int(maps:get(<<"sessionTtl">>, Raw, 86400), 86400),
-    CacheDriver = to_bin(env(<<"LYN_CACHE_DRIVER">>, maps:get(<<"cacheDriver">>, Raw, <<"ets">>))),
-    CacheFileDir = to_bin(maps:get(<<"cacheFileDir">>, Raw, <<".lyn-cache/cache">>)),
-    RedisUrl = opt_bin(env(<<"REDIS_URL">>, maps:get(<<"redisUrl">>, Raw, undefined))),
-    MercureUrl = opt_bin(env(<<"MERCURE_URL">>, maps:get(<<"mercureUrl">>, Raw, undefined))),
-    MercureJwt = opt_bin(env(<<"MERCURE_JWT">>, maps:get(<<"mercureJwt">>, Raw, undefined))),
-    Mail = maps:get(<<"mail">>, Raw, #{}),
-    Storage = maps:get(<<"storage">>, Raw, #{}),
-    OAuth = maps:get(<<"oauth">>, Raw, #{}),
-    Services = maps:get(<<"services">>, Raw, #{}),
-    Proxies = [to_bin(P) || P <- maps:get(<<"trustedProxies">>, Raw, [])],
-    Csp = opt_bin(maps:get(<<"csp">>, Raw, undefined)),
+    ServiceSecret = env(<<"LYN_SERVICE_SECRET">>, opt_key(<<"serviceSecret">>, Raw, <<>>)),
+    SessDriver = env(<<"LYN_SESSION_DRIVER">>, text_key(<<"sessionDriver">>, Raw, <<"file">>)),
+    SessDir = text_key(<<"sessionDir">>, Raw, <<".lyn-cache/sessions">>),
+    SessCookie = text_key(<<"sessionCookie">>, Raw, <<"lyn_session">>),
+    SessTtl = case maps:get(<<"sessionTtl">>, Raw, null) of
+        null -> 86400;
+        Ttl -> case parse_int(Ttl, 0) of
+                   TtlN when TtlN > 0 -> TtlN;
+                   _ -> bad_key(<<"sessionTtl">>, <<"a number of seconds">>)
+               end
+    end,
+    CacheDriver = env(<<"LYN_CACHE_DRIVER">>, text_key(<<"cacheDriver">>, Raw, <<"ets">>)),
+    CacheFileDir = text_key(<<"cacheFileDir">>, Raw, <<".lyn-cache/cache">>),
+    RedisUrl = env(<<"REDIS_URL">>, opt_key(<<"redisUrl">>, Raw, undefined)),
+    MercureUrl = env(<<"MERCURE_URL">>, opt_key(<<"mercureUrl">>, Raw, undefined)),
+    MercureJwt = env(<<"MERCURE_JWT">>, opt_key(<<"mercureJwt">>, Raw, undefined)),
+    [Mail, Storage, OAuth, Services, _Limits] =
+        [object_key(K, Raw) || K <- [<<"mail">>, <<"storage">>, <<"oauth">>, <<"services">>, <<"limits">>]],
+    Proxies = case maps:get(<<"trustedProxies">>, Raw, null) of
+        null -> [];
+        PL when is_list(PL) ->
+            case lists:all(fun(P) -> is_binary(P) andalso P =/= <<>> end, PL) of
+                true -> PL;
+                false -> bad_key(<<"trustedProxies">>, <<"a list of addresses">>)
+            end;
+        _ -> bad_key(<<"trustedProxies">>, <<"a list of addresses">>)
+    end,
+    Csp = opt_key(<<"csp">>, Raw, undefined),
     #lyn_config{
         root = RootBin,
         sources = Sources,
@@ -161,6 +177,72 @@ notice(Text) ->
             io:format(standard_error, "~ts~n", [Text])
     end.
 
+%% lyn.json's settings: none when there is no lyn.json; an error naming the file when it isn't a JSON object
+read_json(Path) ->
+    case file:read_file(Path) of
+        {ok, Bin} ->
+            %% (Windows editors may start the file with a byte order mark)
+            Text = case Bin of <<16#EF, 16#BB, 16#BF, Rest/binary>> -> Rest; _ -> Bin end,
+            case lyn_json:decode_safe(Text) of
+                {ok, M} when is_map(M) -> M;
+                _ ->
+                    error({lyn_config_error, iolist_to_binary(
+                        [unicode:characters_to_binary(Path),
+                         <<" is not a JSON object. Fix it, or remove it to use the defaults (see docs/project-structure.md)">>])})
+            end;
+        {error, enoent} -> #{};
+        {error, Why} ->
+            error({lyn_config_error, iolist_to_binary(
+                [<<"can't read ">>, unicode:characters_to_binary(Path), <<": ">>, file:format_error(Why)])})
+    end.
+
+%% A key that names a folder, a file or a word: a string. Left out or null, it is the default.
+text_key(Key, Raw, Default) ->
+    case maps:get(Key, Raw, null) of
+        null -> Default;
+        V when is_binary(V), V =/= <<>> -> V;
+        _ -> bad_key(Key, <<"a string">>)
+    end.
+
+%% A key whose empty string means "none": a secret, a URL
+opt_key(Key, Raw, Default) ->
+    case maps:get(Key, Raw, null) of
+        <<>> -> Default;
+        _ -> text_key(Key, Raw, Default)
+    end.
+
+bool_key(Key, Raw, Default) ->
+    case maps:get(Key, Raw, null) of
+        null -> Default;
+        V -> case parse_bool(V, undefined) of
+                 undefined -> bad_key(Key, <<"true or false">>);
+                 B -> B
+             end
+    end.
+
+object_key(Key, Raw) ->
+    case maps:get(Key, Raw, null) of
+        null -> #{};
+        M when is_map(M) -> M;
+        _ -> bad_key(Key, <<"an object">>)
+    end.
+
+port_key(Raw) ->
+    case parse_int(case maps:get(<<"port">>, Raw, null) of null -> 8080; V -> V end, -1) of
+        %% (0: any free port, which tests use)
+        P when P >= 0, P =< 65535 -> P;
+        _ -> bad_key(<<"port">>, <<"a port number (1-65535)">>)
+    end.
+
+name_value(Key, V) ->
+    case is_binary(V) andalso string:trim(V) =/= <<>> of
+        true -> V;
+        false -> bad_key(Key, <<"the app's name, a string">>)
+    end.
+
+bad_key(Key, What) ->
+    error({lyn_config_error, <<"lyn.json: \"", Key/binary, "\" is ", What/binary>>}).
+
 load_dotenv(Path) ->
     case file:read_file(Path) of
         {ok, Bin} ->
@@ -172,7 +254,11 @@ load_dotenv(Path) ->
     end.
 
 parse_env_line(Line0) ->
-    Line = string:trim(Line0),
+    %% .env is UTF-8 text; a line that isn't is read as Latin-1
+    Line = string:trim(case unicode:characters_to_binary(Line0) of
+                           Utf8 when is_binary(Utf8) -> Utf8;
+                           _ -> unicode:characters_to_binary(Line0, latin1)
+                       end),
     case Line of
         <<>> -> ok;
         <<"#", _/binary>> -> ok;
@@ -183,14 +269,14 @@ parse_env_line(Line0) ->
             end,
             case binary:split(Line1, <<"=">>) of
                 [K0, V0] ->
-                    K = binary_to_list(string:trim(K0)),
-                    V = binary_to_list(unquote(string:trim(V0))),
+                    K = unicode:characters_to_list(string:trim(K0)),
+                    V = unicode:characters_to_list(unquote(string:trim(V0))),
                     case os:getenv(K) of
                         false -> os:putenv(K, V);
                         _ -> ok
                     end,
                     Keys = persistent_term:get({?MODULE, dotenv_keys}, []),
-                    persistent_term:put({?MODULE, dotenv_keys}, lists:usort([list_to_binary(K) | Keys]));
+                    persistent_term:put({?MODULE, dotenv_keys}, lists:usort([unicode:characters_to_binary(K) | Keys]));
                 _ ->
                     ok
             end
@@ -243,14 +329,14 @@ env(Key, Default) ->
     case os:getenv(K) of
         false -> Default;
         "" -> Default;
-        Val -> list_to_binary(Val)
+        Val -> unicode:characters_to_binary(Val)
     end.
 
 resolve_path(#lyn_config{root = Root}, Rel) ->
     RelStr = to_list(Rel),
     case filename:pathtype(RelStr) of
-        absolute -> list_to_binary(RelStr);
-        _ -> list_to_binary(filename:absname(RelStr, to_list(Root)))
+        absolute -> unicode:characters_to_binary(RelStr);
+        _ -> unicode:characters_to_binary(filename:absname(RelStr, to_list(Root)))
     end.
 
 is_prod(#lyn_config{env = Env}) -> is_prod_name(Env).
@@ -335,20 +421,8 @@ parse_bool(_, Def) -> Def.
 parse_int(N, _) when is_integer(N) -> N;
 parse_int(B, Def) when is_binary(B) ->
     try binary_to_integer(string:trim(B)) catch _:_ -> Def end;
-parse_int(L, Def) when is_list(L) ->
-    try list_to_integer(string:trim(L)) catch _:_ -> Def end;
 parse_int(_, Def) -> Def.
 
-opt_bin(undefined) -> undefined;
-opt_bin(null) -> undefined;
-opt_bin(<<>>) -> undefined;
-opt_bin(V) -> to_bin(V).
 
-to_bin(B) when is_binary(B) -> B;
-to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
-to_bin(L) when is_list(L) -> list_to_binary(L);
-to_bin(I) when is_integer(I) -> integer_to_binary(I).
-
-to_list(B) when is_binary(B) -> binary_to_list(B);
-to_list(L) when is_list(L) -> L;
-to_list(A) when is_atom(A) -> atom_to_list(A).
+to_list(B) when is_binary(B) -> unicode:characters_to_list(B);
+to_list(L) when is_list(L) -> L.

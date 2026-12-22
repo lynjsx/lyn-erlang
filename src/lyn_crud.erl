@@ -31,14 +31,14 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     Virtual = maps:get(virtual, Opts, false) =:= true,
     Auth = maps:get(auth, Opts, false) =:= true,
     Force = maps:get(force, Opts, false) =:= true,
-    PagesDir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
-    Path = filename:join(PagesDir, binary_to_list(Table) ++ ".lyne"),
+    PagesDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
+    Path = filename:join(PagesDir, unicode:characters_to_list(Table) ++ ".lyne"),
     write(Path, source(Table, Fields, Virtual, Auth), Force, Cfg),
     Migration = case Exists of
         true -> undefined;
         false -> write_migration(Table, Fields, Cfg)
     end,
-    #{path => list_to_binary(Path), table => Table, component => <<Table/binary, "_page">>,
+    #{path => unicode:characters_to_binary(Path), table => Table, component => <<Table/binary, "_page">>,
       route => <<"/", Table/binary>>, mode => case Virtual of true -> <<"VirtualList">>; false -> <<"Paginated DataTable">> end,
       migration => Migration, fields => Fields}.
 
@@ -123,7 +123,7 @@ label(Name) ->
     iolist_to_binary(lists:join(<<" ">>, [<<(string:uppercase(binary:part(W, 0, 1)))/binary, (binary:part(W, 1, byte_size(W) - 1))/binary>> || W <- Words])).
 
 write_migration(Table, Fields, Cfg) ->
-    Dir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
+    Dir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
     {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
     Name = lists:flatten(io_lib:format("~4..0w~2..0w~2..0w_~2..0w~2..0w~2..0w_create_~ts.sql", [Y, Mo, D, H, Mi, S, Table])),
     Path = filename:join(Dir, Name),

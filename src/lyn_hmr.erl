@@ -113,7 +113,7 @@ notify_subs(Subs, Event) ->
     maps:foreach(fun(Pid, _) -> Pid ! {lyn_hmr_event, Event} end, Subs).
 
 file_mtime(FileBin) ->
-    case file:read_file_info(binary_to_list(FileBin), [{time, posix}]) of
+    case file:read_file_info(unicode:characters_to_list(FileBin), [{time, posix}]) of
         {ok, Info} -> element(6, Info);
         _ -> 0
     end.

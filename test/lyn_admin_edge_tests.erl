@@ -70,6 +70,9 @@ gives_nested() -> #{1 => one, key => [<<\"x\">>], 1.5 => half}.
 set_limit(N, Tags, Ratio) when is_integer(N), is_list(Tags), is_float(Ratio) -> #{n => N, tags => Tags, ratio => Ratio}.
 
 -rpc.
+weigh(W, Name, Who, Flag, {pair, _}, Opts) when is_number(W), is_atom(Name), is_binary(Who), is_boolean(Flag), is_map(Opts) -> W.
+
+-rpc.
 gives_response() -> lyn_response:json(#{<<\"made\">> => true}, 201).
 
 -rpc.
@@ -362,6 +365,13 @@ ability_test() ->
         ?assertEqual(403, status(invoke(App, <<"admin_rpc:edge_hidden:ordered">>))),
         lyn_permissions:define_role(<<"member">>, [<<"console.use">>, <<"zeta.use">>]),
         ?assertEqual(200, status(invoke(App, <<"admin_rpc:edge_hidden:ordered">>))),
+        %% The app's own policy for an item's ability says no in its own words, or fails: a JSON answer either way
+        lyn_permissions:define_policy(<<"zeta.use">>, fun(_, _) -> lyn_rpc_error:raise(<<"Not during the audit">>, 409) end),
+        Said = aget(App, <<"schema">>),
+        ?assertMatch({409, #{<<"ok">> := false, <<"error">> := <<"Not during the audit">>}}, {status(Said), json(Said)}),
+        lyn_permissions:define_policy(<<"zeta.use">>, fun(_, _) -> error(policy_broke) end),
+        Broke = aget(App, <<"schema">>),
+        ?assertMatch({500, #{<<"ok">> := false, <<"error">> := <<"error:policy_broke">>}}, {status(Broke), json(Broke)}),
         lyn_permissions:clear()
     end).
 
@@ -719,6 +729,9 @@ more_discovery_test() ->
         %% Guards say what the inputs are
         ?assertEqual([{<<"n">>, <<"number">>, <<"int">>}, {<<"tags">>, <<"json">>, <<"array">>}, {<<"ratio">>, <<"number">>, <<"float">>}],
                      P(<<"admin_rpc:admin_ops:set_limit">>)),
+        ?assertEqual([{<<"w">>, <<"float">>}, {<<"name">>, <<"mixed">>}, {<<"who">>, <<"string">>}, {<<"flag">>, <<"bool">>},
+                      {<<"arg">>, <<"mixed">>}, {<<"opts">>, <<"array">>}],
+                     [{N, V} || {N, _, V} <- P(<<"admin_rpc:admin_ops:weigh">>)]),
         %% A path with nothing but api/admin, fields that aren't a list, a group with nothing for a slug
         ?assertMatch(#{<<"group">> := <<"General">>}, item(C, <<"endpoint:GET:/api/admin">>)),
         ?assertMatch(#{<<"params">> := [], <<"group">> := <<"🎉"/utf8>>, <<"groupSlug">> := <<"general">>}, item(C, <<"endpoint:POST:/api/admin/loose">>)),
@@ -799,7 +812,14 @@ more_accounts_test() ->
         S3 = client(login(C, <<"root">>, <<"pw-pw-pw-pw">>)),
         ?assertEqual(200, status(aget(S3, <<"schema">>))),
         _ = lyn_db:execute(<<"UPDATE users SET role = 'member'">>, []),
-        ?assertEqual(401, status(aget(S3, <<"schema">>)))
+        ?assertEqual(401, status(aget(S3, <<"schema">>))),
+        %% Signed in, then the table loses every column that finds an account: signed out
+        _ = lyn_db:execute(<<"UPDATE users SET role = 'admin'">>, []),
+        reset_limits(),
+        S4 = client(login(C, <<"root">>, <<"pw-pw-pw-pw">>)),
+        ?assertEqual(200, status(aget(S4, <<"schema">>))),
+        ok = lyn_db:exec_raw(<<"ALTER TABLE users RENAME COLUMN username TO handle">>),
+        ?assertEqual(401, status(aget(S4, <<"schema">>)))
     end).
 
 more_dev_accounts_test() ->

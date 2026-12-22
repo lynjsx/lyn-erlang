@@ -23,7 +23,7 @@ compile_file(FilePath, Opts) ->
             compile_source(Source, Opts#{file => to_bin(FilePath)});
         {error, Reason} ->
             lyn_compile_error:raise(
-                iolist_to_binary(io_lib:format("Could not read ~s: ~p", [FilePath, Reason])),
+                iolist_to_binary(io_lib:format("Could not read ~ts: ~p", [FilePath, Reason])),
                 FilePath, 1, 1
             )
     end.

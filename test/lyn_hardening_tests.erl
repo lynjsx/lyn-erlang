@@ -244,7 +244,12 @@ s2_s3_only_called_rpc_functions_answer_test() ->
             ?assertEqual({Fqn, 404, maps:get(body, Missing)}, {Fqn, status_of(A), maps:get(body, A)})
         end, [<<"hard_actions:uncalled">>, <<"hard_actions:helper">>, <<"hard_actions:wipe">>, <<"hard_actions:charge">>, <<"hard_actions:pay">>,
               <<"hard_index:index">>, <<"erlang:halt">>, <<"os:cmd">>, <<>>]),
-        ?assertEqual(400, status_of(lyn_test:rpc(C, <<"hard_actions:used">>, [])))
+        ?assertEqual(400, status_of(lyn_test:rpc(C, <<"hard_actions:used">>, []))),
+        %% Named arguments, as the RPC Playground may send them
+        Named = lyn_test:rpc(C, <<"hard_actions:used">>, #{<<"x">> => 7}),
+        ?assertEqual({200, <<"used:7">>}, {status_of(Named), result(Named)}),
+        ?assertEqual({200, <<"used:8">>}, {200, result(lyn_test:rpc(C, <<"hard_actions:used">>, #{<<"X">> => 8}))}),
+        ?assertEqual(404, status_of(lyn_test:rpc(C, <<"hard_actions:uncalled">>, #{<<"x">> => 1})))
     end).
 
 s4_middleware_and_guards_refuse_when_unknown_test() ->
