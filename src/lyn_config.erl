@@ -18,6 +18,7 @@
 ]).
 
 -define(MIN_SECRET, 32).
+-define(WRONG_KEYS, {?MODULE, wrong_keys}).
 
 -spec load(binary() | string()) -> #lyn_config{}.
 load(Dir) ->
@@ -25,11 +26,21 @@ load(Dir) ->
 
 -spec load_file(binary() | string()) -> #lyn_config{}.
 load_file(Dir0) ->
+    erase(?WRONG_KEYS),
     Dir = filename:absname(to_list(Dir0)),
     RootBin = unicode:characters_to_binary(Dir),
     load_dotenv(filename:join(Dir, ".env")),
     Raw = read_json(filename:join(Dir, "lyn.json")),
-    EnvName = string:lowercase(string:trim(env(<<"LYN_ENV">>, text_key(<<"env">>, Raw, <<"dev">>)))),
+    EnvJson = case maps:get(<<"env">>, Raw, null) of
+        null -> <<"dev">>;
+        E when is_binary(E), E =/= <<>> -> E;
+        %% (not "the default is used": that is development, with Studio open, on a server that meant production)
+        _ -> stop_key(<<"env">>, <<"\"dev\" or \"production\"">>)
+    end,
+    %% APP_ENV is what `lyne new` writes into .env, as in every port. It can only make the app more careful: "dev"
+    %% there, left from the start, doesn't undo a lyn.json that says production.
+    AppEnv = string:lowercase(string:trim(env(<<"APP_ENV">>, <<>>))),
+    EnvName = string:lowercase(string:trim(env(<<"LYN_ENV">>, case is_prod_name(AppEnv) of true -> AppEnv; false -> EnvJson end))),
     IsProd = is_prod_name(EnvName),
     %% (lyn.json is checked whole, also where production ignores it)
     DevDefault = not IsProd,
@@ -51,10 +62,10 @@ load_file(Dir0) ->
         SL when is_list(SL) ->
             case lists:all(fun(S) -> is_binary(S) andalso S =/= <<>> end, SL) of
                 true -> SL;
-                false -> bad_key(<<"sources">>, <<"a list of folders, like [\"ui\"]">>)
+                false -> stop_key(<<"sources">>, <<"a list of folders, like [\"ui\"]">>)
             end;
         S1 when is_binary(S1), S1 =/= <<>> -> [S1];
-        _ -> bad_key(<<"sources">>, <<"a list of folders, like [\"ui\"]">>)
+        _ -> stop_key(<<"sources">>, <<"a list of folders, like [\"ui\"]">>)
     end,
     Name = case maps:get(<<"name">>, Raw, undefined) of
         undefined ->
@@ -76,7 +87,7 @@ load_file(Dir0) ->
     DbPath = env(<<"LYN_DB_PATH">>, text_key(<<"database">>, Raw, <<"database/app.sqlite">>)),
     Nav = case text_key(<<"navigation">>, Raw, <<"spa">>) of
         Mode when Mode =:= <<"spa">>; Mode =:= <<"mpa">>; Mode =:= <<"ssr">> -> Mode;
-        _ -> bad_key(<<"navigation">>, <<"\"spa\" or \"mpa\"">>)
+        _ -> wrong_key(<<"navigation">>, <<"\"spa\" or \"mpa\"">>, <<"spa">>)
     end,
     Bootstrap = case maps:get(<<"bootstrap">>, Raw, undefined) of
         undefined ->
@@ -90,7 +101,7 @@ load_file(Dir0) ->
         B when is_binary(B), B =/= <<>> ->
             notice(<<"lyn.json: the bootstrap file now goes in app/ (\"bootstrap\": \"app/bootstrap.erl\")">>),
             B;
-        _ -> bad_key(<<"bootstrap">>, <<"the path of an Erlang file, like \"app/bootstrap.erl\"">>)
+        _ -> stop_key(<<"bootstrap">>, <<"the path of an Erlang file, like \"app/bootstrap.erl\"">>)
     end,
     Host = env(<<"HOST">>, text_key(<<"host">>, Raw, <<"127.0.0.1">>)),
     Port = parse_int(env(<<"PORT">>), port_key(Raw)),
@@ -108,7 +119,7 @@ load_file(Dir0) ->
         null -> 86400;
         Ttl -> case parse_int(Ttl, 0) of
                    TtlN when TtlN > 0 -> TtlN;
-                   _ -> bad_key(<<"sessionTtl">>, <<"a number of seconds">>)
+                   _ -> wrong_key(<<"sessionTtl">>, <<"a number of seconds">>, 86400)
                end
     end,
     CacheDriver = env(<<"LYN_CACHE_DRIVER">>, text_key(<<"cacheDriver">>, Raw, <<"ets">>)),
@@ -123,11 +134,13 @@ load_file(Dir0) ->
         PL when is_list(PL) ->
             case lists:all(fun(P) -> is_binary(P) andalso P =/= <<>> end, PL) of
                 true -> PL;
-                false -> bad_key(<<"trustedProxies">>, <<"a list of addresses">>)
+                false -> wrong_key(<<"trustedProxies">>, <<"a list of addresses">>, [])
             end;
-        _ -> bad_key(<<"trustedProxies">>, <<"a list of addresses">>)
+        _ -> wrong_key(<<"trustedProxies">>, <<"a list of addresses">>, [])
     end,
     Csp = opt_key(<<"csp">>, Raw, undefined),
+    Wrong = lists:reverse(case erase(?WRONG_KEYS) of undefined -> []; W -> W end),
+    [notice(<<"lyn.json: ", Problem/binary, " (the default is used)">>) || Problem <- Wrong],
     #lyn_config{
         root = RootBin,
         sources = Sources,
@@ -163,9 +176,10 @@ load_file(Dir0) ->
         service_secret = ServiceSecret,
         trusted_proxies = Proxies,
         csp = Csp,
-        extra = Raw,
+        extra = maps:without([K || <<"\"", Rest/binary>> <- Wrong, [K | _] <- [binary:split(Rest, <<"\"">>)]], Raw),
         name = Name,
-        components = Components
+        components = Components,
+        problems = [<<"lyn.json: ", Problem/binary>> || Problem <- Wrong]
     }.
 
 %% Says once (per Erlang node) that a project uses an older key or folder
@@ -201,7 +215,7 @@ text_key(Key, Raw, Default) ->
     case maps:get(Key, Raw, null) of
         null -> Default;
         V when is_binary(V), V =/= <<>> -> V;
-        _ -> bad_key(Key, <<"a string">>)
+        _ -> wrong_key(Key, <<"a string">>, Default)
     end.
 
 %% A key whose empty string means "none": a secret, a URL
@@ -215,7 +229,7 @@ bool_key(Key, Raw, Default) ->
     case maps:get(Key, Raw, null) of
         null -> Default;
         V -> case parse_bool(V, undefined) of
-                 undefined -> bad_key(Key, <<"true or false">>);
+                 undefined -> wrong_key(Key, <<"true or false">>, Default);
                  B -> B
              end
     end.
@@ -224,23 +238,32 @@ object_key(Key, Raw) ->
     case maps:get(Key, Raw, null) of
         null -> #{};
         M when is_map(M) -> M;
-        _ -> bad_key(Key, <<"an object">>)
+        _ -> wrong_key(Key, <<"an object">>, #{})
     end.
 
 port_key(Raw) ->
     case parse_int(case maps:get(<<"port">>, Raw, null) of null -> 8080; V -> V end, -1) of
         %% (0: any free port, which tests use)
         P when P >= 0, P =< 65535 -> P;
-        _ -> bad_key(<<"port">>, <<"a port number (1-65535)">>)
+        _ -> wrong_key(<<"port">>, <<"a port number (1-65535)">>, 8080)
     end.
 
 name_value(Key, V) ->
     case is_binary(V) andalso string:trim(V) =/= <<>> of
         true -> V;
-        false -> bad_key(Key, <<"the app's name, a string">>)
+        false -> wrong_key(Key, <<"the app's name, a string">>, undefined)
     end.
 
-bad_key(Key, What) ->
+%% A key with a wrong value: named once where the app starts, and by `lyne check`, `lyne build` and Studio's
+%% diagnostics until it is right. The other keys still count.
+wrong_key(Key, What, Default) ->
+    Problem = <<"\"", Key/binary, "\" is ", What/binary>>,
+    Wrong = case get(?WRONG_KEYS) of undefined -> []; W -> W end,
+    put(?WRONG_KEYS, [Problem | lists:delete(Problem, Wrong)]),
+    Default.
+
+%% One without which the app must not start: no source folders, no app; no bootstrap, no sign-in and access rules
+stop_key(Key, What) ->
     error({lyn_config_error, <<"lyn.json: \"", Key/binary, "\" is ", What/binary>>}).
 
 load_dotenv(Path) ->

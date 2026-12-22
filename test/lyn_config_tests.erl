@@ -53,27 +53,21 @@ unreadable_lyn_json_test() ->
         ?assertError({lyn_config_error, <<"can't read ", _/binary>>}, lyn_config:load(Dir))
     after file:del_dir_r(Dir) end.
 
+%% A key with a wrong value is named, its default is used, and the other keys still count
 wrong_types_test() ->
     Cases = [
         {<<"{\"name\": 5}">>, <<"\"name\" is the app's name, a string">>},
         {<<"{\"name\": \"  \"}">>, <<"\"name\" is the app's name, a string">>},
         {<<"{\"name\": [\"a\"]}">>, <<"\"name\" is the app's name, a string">>},
         {<<"{\"title\": {\"x\": 1}}">>, <<"\"title\" is the app's name, a string">>},
-        {<<"{\"sources\": 5}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
-        {<<"{\"sources\": [\"ui\", 1]}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
-        {<<"{\"sources\": [\"\"]}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
-        {<<"{\"sources\": true}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
         {<<"{\"pages\": {}}">>, <<"\"pages\" is a string">>},
         {<<"{\"pages\": false}">>, <<"\"pages\" is a string">>},
         {<<"{\"components\": 1.5}">>, <<"\"components\" is a string">>},
         {<<"{\"database\": \"\"}">>, <<"\"database\" is a string">>},
         {<<"{\"migrations\": [\"a\"]}">>, <<"\"migrations\" is a string">>},
         {<<"{\"cache\": true}">>, <<"\"cache\" is a string">>},
-        {<<"{\"env\": 1}">>, <<"\"env\" is a string">>},
         {<<"{\"navigation\": \"pjax\"}">>, <<"\"navigation\" is \"spa\" or \"mpa\"">>},
         {<<"{\"navigation\": 1}">>, <<"\"navigation\" is a string">>},
-        {<<"{\"bootstrap\": 5}">>, <<"\"bootstrap\" is the path of an Erlang file, like \"app/bootstrap.erl\"">>},
-        {<<"{\"bootstrap\": \"\"}">>, <<"\"bootstrap\" is the path of an Erlang file, like \"app/bootstrap.erl\"">>},
         {<<"{\"port\": \"http\"}">>, <<"\"port\" is a port number (1-65535)">>},
         {<<"{\"port\": -1}">>, <<"\"port\" is a port number (1-65535)">>},
         {<<"{\"port\": 65536}">>, <<"\"port\" is a port number (1-65535)">>},
@@ -96,7 +90,63 @@ wrong_types_test() ->
         {<<"{\"csp\": 5}">>, <<"\"csp\" is a string">>},
         {<<"{\"secret\": 12345}">>, <<"\"secret\" is a string">>}
     ],
+    Default = load(<<"{}">>),
+    [begin
+         <<"{", Pair/binary>> = J,
+         Cfg = load(<<"{\"host\": \"kept\", ", Pair/binary>>),
+         ?assertEqual({J, [<<"lyn.json: ", Want/binary>>]}, {J, Cfg#lyn_config.problems}),
+         %% Everything else as if the key weren't there, and nothing of the wrong value left in `extra`
+         [Key] = maps:keys(lyn_json:decode(J)),
+         ?assertEqual({J, false}, {J, maps:is_key(Key, Cfg#lyn_config.extra)}),
+         Same = Cfg#lyn_config{root = Default#lyn_config.root, secret = Default#lyn_config.secret, problems = [],
+                               extra = maps:with([<<"host">>], Cfg#lyn_config.extra)},
+         Expected = Default#lyn_config{host = <<"kept">>, extra = #{<<"host">> => <<"kept">>}},
+         ?assertEqual({J, []}, {J, [{A, B} || {A, B} <- lists:zip(tuple_to_list(Expected), tuple_to_list(Same)), A =/= B]})
+     end || {J, Want} <- Cases],
+    %% Two wrong keys: both are named
+    ?assertMatch([<<"lyn.json: \"name\"", _/binary>>, <<"lyn.json: \"port\"", _/binary>>],
+                 lists:sort((load(<<"{\"name\": 5, \"port\": \"x\"}">>))#lyn_config.problems)),
+    %% The next project read by this process starts without them
+    ?assertEqual([], (load(<<"{}">>))#lyn_config.problems).
+
+%% Three keys stop the app: without them it would run as another app than the one that was meant (without its pages,
+%% without the sign-in its bootstrap sets up, or in development mode with Studio open)
+keys_that_stop_test() ->
+    Cases = [
+        {<<"{\"sources\": 5}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
+        {<<"{\"sources\": [\"ui\", 1]}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
+        {<<"{\"sources\": [\"\"]}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
+        {<<"{\"sources\": true}">>, <<"\"sources\" is a list of folders, like [\"ui\"]">>},
+        {<<"{\"env\": 1}">>, <<"\"env\" is \"dev\" or \"production\"">>},
+        {<<"{\"env\": \"\"}">>, <<"\"env\" is \"dev\" or \"production\"">>},
+        {<<"{\"bootstrap\": 5}">>, <<"\"bootstrap\" is the path of an Erlang file, like \"app/bootstrap.erl\"">>},
+        {<<"{\"bootstrap\": \"\"}">>, <<"\"bootstrap\" is the path of an Erlang file, like \"app/bootstrap.erl\"">>}
+    ],
     [?assertEqual({J, <<"lyn.json: ", Want/binary>>}, {J, refused(J)}) || {J, Want} <- Cases].
+
+%% APP_ENV, which `lyne new` writes into .env: "production" there is production, "dev" doesn't undo lyn.json's
+app_env_test() ->
+    Saved = [{N, os:getenv(N)} || N <- ["APP_ENV", "LYN_ENV"]],
+    Dir = project("config_env", <<"{\"secret\": \"0123456789abcdef0123456789abcdef\"}">>),
+    Prod = fun(Json, Env) ->
+        ok = file:write_file(filename:join(Dir, "lyn.json"), lyn_json:encode(Json#{<<"secret">> => <<"0123456789abcdef0123456789abcdef">>})),
+        ok = file:write_file(filename:join(Dir, ".env"), Env),
+        [os:unsetenv(N) || {N, _} <- Saved],
+        Cfg = lyn_config:load(Dir),
+        {lyn_config:is_prod(Cfg), Cfg#lyn_config.studio, Cfg#lyn_config.hot_reload}
+    end,
+    try
+        ?assertEqual({false, true, true}, Prod(#{}, <<>>)),
+        ?assertEqual({false, true, true}, Prod(#{}, <<"APP_ENV=local\n">>)),
+        [?assertEqual({E, {true, false, false}}, {E, Prod(#{}, <<"APP_ENV=", E/binary, "\n">>)}) || E <- [<<"production">>, <<"prod">>, <<" PRODUCTION ">>]],
+        ?assertEqual({true, false, false}, Prod(#{<<"env">> => <<"production">>}, <<"APP_ENV=dev\n">>)),
+        %% LYN_ENV is asked first
+        ?assertEqual({false, true, true}, Prod(#{}, <<"APP_ENV=production\nLYN_ENV=dev\n">>)),
+        ?assertEqual({true, false, false}, Prod(#{}, <<"APP_ENV=dev\nLYN_ENV=production\n">>))
+    after
+        [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
+        file:del_dir_r(Dir)
+    end.
 
 %% null is the same as leaving a key out
 nulls_are_defaults_test() ->

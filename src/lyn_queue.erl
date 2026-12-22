@@ -41,8 +41,25 @@ ensure_table() ->
           "available_at INTEGER NOT NULL, "
           "leased_until INTEGER NOT NULL DEFAULT 0, "
           "last_error TEXT, "
-          "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);">>
-    ).
+          "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+          "updated_at INTEGER, "
+          "last_trace TEXT);">>
+    ),
+    %% (a table from before 0.3 doesn't have these two)
+    Have = [N || #{<<"name">> := N} <- lyn_db:query(<<"PRAGMA table_info(lyn_jobs)">>, [])],
+    [add_column(C) || <<Name:10/binary, _/binary>> = C <- [<<"updated_at INTEGER">>, <<"last_trace TEXT">>], not lists:member(Name, Have)],
+    ok.
+
+%% (another process may add it at the same moment)
+add_column(Column) ->
+    try lyn_db:exec_raw(<<"ALTER TABLE lyn_jobs ADD COLUMN ", Column/binary>>)
+    catch Class:Reason ->
+        Text = iolist_to_binary(io_lib:format("~p", [Reason])),
+        case binary:match(Text, <<"duplicate column">>) of
+            nomatch -> erlang:raise(Class, Reason, []);
+            _ -> ok
+        end
+    end.
 
 register_handler(JobName, Fun) when is_function(Fun, 2) orelse is_function(Fun, 1) ->
     lyn_state:put_global(queue_handlers, to_bin(JobName), Fun),
@@ -88,7 +105,8 @@ progress(JobId, Percent, Msg) ->
     MsgBin = to_bin(Msg),
     case erlang:get({lyn_lease, JobId}) of
         undefined ->
-            lyn_db:execute(<<"UPDATE lyn_jobs SET progress = ?, progress_msg = ? WHERE id = ?">>, [Pct, MsgBin, JobId]);
+            lyn_db:execute(<<"UPDATE lyn_jobs SET progress = ?, progress_msg = ?, updated_at = ? WHERE id = ?">>,
+                           [Pct, MsgBin, erlang:system_time(second), JobId]);
         Attempt ->
             Until = erlang:system_time(second) + ?LEASE,
             held(JobId, Attempt, <<"progress = ?, progress_msg = ?, leased_until = ?">>, [Pct, MsgBin, Until])
@@ -105,19 +123,25 @@ progress(JobId, Percent, Msg) ->
 %% Changes a running job, but only for the attempt that holds it.
 held(Id, Attempt, Set, Values) ->
     #{changes := N} = lyn_db:execute(
-        <<"UPDATE lyn_jobs SET ", Set/binary, " WHERE id = ? AND status = 'running' AND attempts = ?">>,
-        Values ++ [Id, Attempt]
+        <<"UPDATE lyn_jobs SET ", Set/binary, ", updated_at = ? WHERE id = ? AND status = 'running' AND attempts = ?">>,
+        Values ++ [erlang:system_time(second), Id, Attempt]
     ),
     N =:= 1.
 
 status(JobId) ->
     ensure_table(),
-    lyn_db:query_one(<<"SELECT * FROM lyn_jobs WHERE id = ?">>, [JobId]).
+    case lyn_db:query_one(<<"SELECT * FROM lyn_jobs WHERE id = ?">>, [JobId]) of
+        undefined -> undefined;
+        Row -> for_app(Row)
+    end.
+
+%% (where in the code a job failed is for Studio: an app may show its visitors what it gets here)
+for_app(Row) -> maps:remove(<<"last_trace">>, Row).
 
 list() -> list(50).
 list(Limit) ->
     ensure_table(),
-    lyn_db:query(<<"SELECT * FROM lyn_jobs ORDER BY id DESC LIMIT ?">>, [Limit]).
+    [for_app(R) || R <- lyn_db:query(<<"SELECT * FROM lyn_jobs ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 run_next() -> run_next(<<"default">>).
 run_next(Queue0) ->
@@ -133,8 +157,8 @@ run_next(Queue0) ->
             undefined -> undefined;
             #{<<"id">> := Id, <<"attempts">> := Att} = R ->
                 lyn_db:execute(
-                    <<"UPDATE lyn_jobs SET status = 'running', attempts = ?, leased_until = ? WHERE id = ?">>,
-                    [Att + 1, LeaseUntil, Id]
+                    <<"UPDATE lyn_jobs SET status = 'running', attempts = ?, leased_until = ?, updated_at = ? WHERE id = ?">>,
+                    [Att + 1, LeaseUntil, Now, Id]
                 ),
                 R#{<<"attempts">> => Att + 1}
         end
@@ -148,7 +172,7 @@ run_next(Queue0) ->
             try
                 case Attempts > MaxAtt of
                     %% its last worker died without a word, and so did those before
-                    true -> fail_job(Id, <<"The worker stopped while running this job">>, Attempts, MaxAtt);
+                    true -> fail_job(Id, <<"The worker stopped while running this job">>, null, Attempts, MaxAtt);
                     false -> execute_job(Id, JobName, Payload, Attempts, MaxAtt)
                 end
             after
@@ -159,7 +183,7 @@ run_next(Queue0) ->
 execute_job(Id, JobName, Payload, Attempts, MaxAtt) ->
     case lyn_state:get_global(queue_handlers, JobName) of
         undefined ->
-            fail_job(Id, <<"No handler registered for job ", JobName/binary>>, Attempts, MaxAtt);
+            fail_job(Id, <<"No handler registered for job ", JobName/binary>>, null, Attempts, MaxAtt);
         Fun ->
             try
                 Res = case erlang:fun_info(Fun, arity) of
@@ -174,16 +198,17 @@ execute_job(Id, JobName, Payload, Attempts, MaxAtt) ->
                         {taken_over, Id}
                 end
             catch
-                Class:Reason ->
+                Class:Reason:Stack ->
                     Err = iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])),
-                    fail_job(Id, Err, Attempts, MaxAtt)
+                    Where = unicode:characters_to_binary(erl_error:format_exception(Class, Reason, Stack)),
+                    fail_job(Id, Err, string:slice(Where, 0, 4000), Attempts, MaxAtt)
             end
     end.
 
-fail_job(Id, Err, Attempts, MaxAtt) ->
+fail_job(Id, Err, Trace, Attempts, MaxAtt) ->
     case Attempts >= MaxAtt of
         true ->
-            case held(Id, Attempts, <<"status = 'failed', last_error = ?">>, [Err]) of
+            case held(Id, Attempts, <<"status = 'failed', last_error = ?, last_trace = ?">>, [Err, Trace]) of
                 true ->
                     lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"failed">>, <<"error">> => Err}),
                     {failed, Id, Err};
@@ -193,7 +218,7 @@ fail_job(Id, Err, Attempts, MaxAtt) ->
         false ->
             Backoff = round(math:pow(2, Attempts)) * 5,
             NextAt = erlang:system_time(second) + Backoff,
-            case held(Id, Attempts, <<"status = 'pending', available_at = ?, last_error = ?">>, [NextAt, Err]) of
+            case held(Id, Attempts, <<"status = 'pending', available_at = ?, last_error = ?, last_trace = ?">>, [NextAt, Err, Trace]) of
                 true -> {retrying, Id, Err};
                 false -> {taken_over, Id}
             end
@@ -241,11 +266,13 @@ stats() ->
         <<"queues">> => Queues
     }.
 
+%% (times are Unix seconds)
+-define(ROWS, "SELECT *, CAST(strftime('%s', created_at) AS INTEGER) AS made_at FROM lyn_jobs ").
+
 %% Jobs waiting or running
 active(Limit) ->
     ensure_table(),
-    [job_view(R) || R <- lyn_db:query(
-        <<"SELECT * FROM lyn_jobs WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?">>, [Limit])].
+    [job_view(R) || R <- lyn_db:query(<<?ROWS, "WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 job_view(R) ->
     Running = maps:get(<<"status">>, R) =:= <<"running">>,
@@ -262,21 +289,37 @@ job_view(R) ->
         <<"reservedBy">> => null,
         <<"uniqueKey">> => null_if_undefined(maps:get(<<"unique_key">>, R, undefined)),
         <<"lastError">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
-        <<"createdAt">> => maps:get(<<"created_at">>, R)
+        <<"createdAt">> => maps:get(<<"made_at">>, R)
     }.
+
+%% When something last happened to the job
+last_change(#{<<"updated_at">> := At}) when is_integer(At) -> At;
+last_change(#{<<"made_at">> := At}) -> At.
 
 failed(Limit) ->
     ensure_table(),
-    [#{
-        <<"id">> => maps:get(<<"id">>, R),
-        <<"queue">> => maps:get(<<"queue">>, R),
-        <<"name">> => maps:get(<<"job">>, R),
-        <<"payload">> => payload(R),
-        <<"attempts">> => maps:get(<<"attempts">>, R),
-        <<"exception_class">> => <<"error">>,
-        <<"error_message">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
-        <<"failed_at">> => maps:get(<<"created_at">>, R)
-    } || R <- lyn_db:query(<<"SELECT * FROM lyn_jobs WHERE status = 'failed' ORDER BY id DESC LIMIT ?">>, [Limit])].
+    [begin
+         {Class, Message} = what_failed(maps:get(<<"last_error">>, R, undefined)),
+         #{
+             <<"id">> => maps:get(<<"id">>, R),
+             <<"queue">> => maps:get(<<"queue">>, R),
+             <<"name">> => maps:get(<<"job">>, R),
+             <<"payload">> => maps:get(<<"payload">>, R),
+             <<"attempts">> => maps:get(<<"attempts">>, R),
+             <<"exception_class">> => Class,
+             <<"error_message">> => Message,
+             <<"trace">> => null_if_undefined(maps:get(<<"last_trace">>, R, undefined)),
+             <<"failed_at">> => last_change(R)
+         }
+     end || R <- lyn_db:query(<<?ROWS, "WHERE status = 'failed' ORDER BY id DESC LIMIT ?">>, [Limit])].
+
+%% `error:badarg` as its class and its reason
+what_failed(Text) when is_binary(Text) ->
+    case binary:split(Text, <<":">>) of
+        [Class, Reason] when Class =:= <<"error">>; Class =:= <<"exit">>; Class =:= <<"throw">> -> {Class, Reason};
+        _ -> {<<"error">>, Text}
+    end;
+what_failed(_) -> {<<"error">>, <<>>}.
 
 recent_progress(Limit) ->
     ensure_table(),
@@ -287,21 +330,22 @@ recent_progress(Limit) ->
         <<"status">> => maps:get(<<"status">>, R),
         <<"progress">> => maps:get(<<"progress">>, R),
         <<"message">> => maps:get(<<"progress_msg">>, R),
+        <<"result">> => null,
         <<"error">> => null_if_undefined(maps:get(<<"last_error">>, R, undefined)),
-        <<"updatedAt">> => maps:get(<<"created_at">>, R)
-    } || R <- lyn_db:query(<<"SELECT * FROM lyn_jobs WHERE progress > 0 OR progress_msg <> '' OR status IN ('running', 'failed') "
+        <<"updatedAt">> => last_change(R)
+    } || R <- lyn_db:query(<<?ROWS, "WHERE progress > 0 OR progress_msg <> '' OR status IN ('running', 'failed') "
                              "ORDER BY id DESC LIMIT ?">>, [Limit])].
 
 %% A failed job runs again, from its first attempt; the same id
 retry(Id) ->
     ensure_table(),
-    #{changes := N} = lyn_db:execute(<<"UPDATE lyn_jobs SET status = 'pending', attempts = 0, available_at = ?, leased_until = 0 "
+    #{changes := N} = lyn_db:execute(<<"UPDATE lyn_jobs SET status = 'pending', attempts = 0, available_at = ?1, updated_at = ?1, leased_until = 0 "
                                        "WHERE id = ? AND status = 'failed'">>, [erlang:system_time(second), Id]),
     case N of 1 -> {ok, Id}; 0 -> {error, not_failed} end.
 
 retry_all() ->
     ensure_table(),
-    #{changes := N} = lyn_db:execute(<<"UPDATE lyn_jobs SET status = 'pending', attempts = 0, available_at = ?, leased_until = 0 "
+    #{changes := N} = lyn_db:execute(<<"UPDATE lyn_jobs SET status = 'pending', attempts = 0, available_at = ?1, updated_at = ?1, leased_until = 0 "
                                        "WHERE status = 'failed'">>, [erlang:system_time(second)]),
     N.
 

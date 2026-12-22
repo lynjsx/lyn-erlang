@@ -44,7 +44,7 @@ same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
     end.
 
 host_port(#lyn_req{host = Host0}, Default) ->
-    case uri_string:parse(<<"x://", (lowercase(Host0))/binary>>) of
+    case uri_string:parse(<<"x://", (lyn_bytes:lowercase(Host0))/binary>>) of
         #{host := H} = U -> {H, maps:get(port, U, Default)};
         _ -> none
     end.
@@ -59,8 +59,4 @@ refuse() ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Cross-site request refused">>}, 403).
 
 header(Req, Key) ->
-    lowercase(string:trim(lyn_request:header(Req, Key, <<>>))).
-
-%% (ASCII letters only in a value that isn't UTF-8)
-lowercase(B) ->
-    try string:lowercase(B) catch error:_ -> << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= B >> end.
+    lyn_bytes:lowercase(lyn_bytes:trim(lyn_request:header(Req, Key, <<>>))).

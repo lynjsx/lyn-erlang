@@ -248,8 +248,8 @@ parse_header_lines([], Acc) ->
 parse_header_lines([Line | Rest], Acc) ->
     case re:run(Line, <<"^([A-Za-z0-9!#$%&'*+.^_`|~-]+):[ \\t]*([^\\x00-\\x08\\x0a-\\x1f\\x7f]*)\\z">>, [{capture, all_but_first, binary}]) of
         {match, [Name, Val0]} ->
-            K = string:lowercase(Name),
-            Val = string:trim(Val0),
+            K = lyn_bytes:lowercase(Name),
+            Val = lyn_bytes:trim(Val0, " \t"),
             case Acc of
                 #{K := _} when K =:= <<"content-length">>; K =:= <<"transfer-encoding">>; K =:= <<"host">>;
                                K =:= <<"origin">>; K =:= <<"authorization">> ->
@@ -266,7 +266,7 @@ parse_header_lines([Line | Rest], Acc) ->
 
 body_kind(#{<<"transfer-encoding">> := _, <<"content-length">> := _}) -> bad;
 body_kind(#{<<"transfer-encoding">> := TE}) ->
-    case string:lowercase(TE) of <<"chunked">> -> chunked; _ -> bad end;
+    case lyn_bytes:lowercase(TE) of <<"chunked">> -> chunked; _ -> bad end;
 body_kind(#{<<"content-length">> := CL}) ->
     case re:run(CL, <<"^[0-9]{1,15}\\z">>) of nomatch -> bad; _ -> {bytes, binary_to_integer(CL)} end;
 body_kind(_) -> {bytes, 0}.

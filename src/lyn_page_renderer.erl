@@ -31,7 +31,8 @@ render_page(Route, Params, #lyn_req{} = Req, #{config := Cfg, router := Router})
         Redirect -> Redirect
     end.
 
-%% One component as a whole page, without layouts (Lyn Studio's component demos)
+%% One component as a whole page, without layouts and with the runtime in it: it has no server to ask (Lyn Studio's
+%% component demos)
 render_component_document(Mod, Name, Title, #lyn_req{} = Req, Cfg) ->
     lyn_component_registry:reset_page_usage(),
     lyn_page:reset(),
@@ -40,7 +41,12 @@ render_component_document(Mod, Name, Title, #lyn_req{} = Req, Cfg) ->
     lyn_page:set_request(Req),
     lyn_page:title(Title),
     Html = invoke_component(#{fqn => Name, module => Mod, name => Name}, #{}),
-    finalize_document(lyn_raw_html:new(lyn_html:render_children(Html)), Cfg, Req).
+    Page = finalize_document(lyn_raw_html:new(lyn_html:render_children(Html)), Cfg, Req),
+    Linked = <<"<script src=\"/_lyn/runtime.js?v=", (lyn_browser_runtime:version())/binary, "\"></script>">>,
+    case binary:split(Page, Linked) of
+        [Before, After] -> <<Before/binary, "<script>", (lyn_browser_runtime:script(<<"lyn">>))/binary, "</script>", After/binary>>;
+        [_] -> Page
+    end.
 
 render_not_found(#lyn_req{} = Req, #{config := Cfg, router := Router}) ->
     lyn_component_registry:reset_page_usage(),

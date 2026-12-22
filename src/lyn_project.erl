@@ -89,7 +89,9 @@ check_all(#lyn_config{} = Cfg) ->
             Own = lists:append([declared_module(F) || F <- Files]) ++ erl_modules(unicode:characters_to_list(Cfg#lyn_config.root)),
             [{F, E} || {F, #{remotes := Remotes}} <- InFiles, E <- lyn_check:missing_modules(F, Remotes, Own)]
     end,
-    Errors = check_lib(Cfg) ++ check_bootstrap(Cfg) ++ InFiles ++ Together,
+    Json = lyn_config:resolve_path(Cfg, <<"lyn.json">>),
+    Errors = [{Json, lyn_compile_error:new(P, Json, 1, 1)} || P <- Cfg#lyn_config.problems]
+        ++ check_lib(Cfg) ++ check_bootstrap(Cfg) ++ InFiles ++ Together,
     Bad = length(lists:usort([F || {F, _} <- InFiles ++ Together])),
     #{total => length(Files), ok => length(Files) - Bad, errors => Errors};
 check_all(Dir) ->

@@ -1,0 +1,188 @@
+-module(lyn_remote_demo_tests).
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
+
+%% Demos of components from GitHub: somebody else's code. It runs in an Erlang of its own, without the app's secrets,
+%% with limits, and only when every function it would call is one that computes or builds the page.
+
+-define(BADGE, <<"-module(badge).\n-component.\nbadge(#{<<\"label\">> := L}) ->\n    N = state(0),\n"
+                 "    <button class=\"badge\" title=\"Né\" onClick={fun() -> N := N + 1 end}>{L} {N}</button>.\n"/utf8>>).
+
+demo(Body) -> demo(Body, <<>>).
+demo(Body, Extra) -> <<Extra/binary, "-component.\ndemo() ->\n    ", Body/binary, ".\n">>.
+
+err(Fun) -> try Fun(), no_error catch error:{ui_kit, Message} -> Message end.
+
+%% With a TMPDIR of its own: what a run leaves there is seen
+with_tmp(Fun) ->
+    Dir = lyn_test:tmp_dir("remote demo"),
+    ok = filelib:ensure_path(Dir),
+    Saved = os:getenv("TMPDIR"),
+    os:putenv("TMPDIR", Dir),
+    try
+        Result = Fun(Dir),
+        ?assertEqual({ok, []}, file:list_dir(Dir)),
+        Result
+    after
+        case Saved of false -> os:unsetenv("TMPDIR"); _ -> os:putenv("TMPDIR", Saved) end,
+        file:del_dir_r(Dir)
+    end.
+
+%% Programs of this checkout's demos that are still there
+running() ->
+    Mine = filename:join(code:lib_dir(lyn), "ebin") ++ " -s lyn_remote_demo",
+    [L || L <- string:split(os:cmd("ps -A -o command="), "\n", all), string:find(L, Mine) =/= nomatch, string:find(L, "ps -A") =:= nomatch].
+
+page_test_() ->
+    {timeout, 60, fun() ->
+        with_tmp(fun(_) ->
+            Html = lyn_remote_demo:render(?BADGE, demo(<<"<p><Badge label=\"Démo </script>\" /></p>"/utf8>>), <<"Badge <b> ✓"/utf8>>),
+            Has = fun(Text) -> ?assertMatch({_, {_, _}}, {Text, binary:match(Html, Text)}) end,
+            Has(<<"<title>Badge &lt;b&gt; ✓</title>"/utf8>>),
+            Has(<<"title=\"Né\""/utf8>>),
+            Has(<<"Démo &lt;/script&gt;"/utf8>>),
+            %% The runtime is in the page, which has no server to ask for it
+            Has(lyn_browser_runtime:script(<<"lyn">>)),
+            ?assertEqual(nomatch, re:run(Html, <<"<script[^>]* src=">>)),
+            %% Nothing of it came into this Erlang
+            ?assertEqual({false, undefined, undefined},
+                         {code:is_loaded(lyn_studio_demo), lyn_component_registry:get(<<"badge">>), lyn_component_registry:get(<<"lyn_studio_demo:demo">>)})
+        end)
+    end}.
+
+%% The child gets a home of its own and none of this program's environment
+environment_test() ->
+    os:putenv("LYN_DEMO_T_SECRET", "s3cret"),
+    try
+        Env = maps:from_list(lyn_remote_demo:environment("/some/where")),
+        ?assertEqual(false, maps:get("LYN_DEMO_T_SECRET", Env)),
+        ?assertMatch(#{"HOME" := "/some/where", "TMPDIR" := "/some/where", "PATH" := "/usr/bin:/bin"}, Env),
+        Kept = [N || {N, V} <- maps:to_list(Env), V =/= false],
+        ?assertEqual(["ERL_CRASH_DUMP_BYTES", "HOME", "LYN_PACKAGE_ROOT", "PATH", "TMPDIR"], lists:sort(Kept)),
+        %% Everything else that this program has is taken away, but for the language and the time zone
+        ?assertEqual([], [N || {N, _} <- os:env(), not is_map_key(N, Env), not lists:member(N, ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "LD_LIBRARY_PATH", "SYSTEMROOT"])])
+    after os:unsetenv("LYN_DEMO_T_SECRET") end.
+
+limits_test_() ->
+    {timeout, 120, fun() ->
+        with_tmp(fun(_) ->
+            Run = fun(Body, Limits) -> err(fun() -> lyn_remote_demo:render(?BADGE, demo(Body), <<"t">>, Limits) end) end,
+            Before = erlang:monotonic_time(millisecond),
+            ?assertEqual(<<"The demo was stopped: it took longer than 1.5 seconds">>,
+                         Run(<<"X = (fun F(N) -> F(N + 1) end)(1), <p>{X}</p>">>, #{time => 1500})),
+            ?assert(erlang:monotonic_time(millisecond) - Before < 10000),
+            ?assertEqual(<<"The demo was stopped: it made more than 100000 bytes">>,
+                         Run(<<"<p>{binary:copy(<<\"a\">>, 200000)}</p>">>, #{output => 100000})),
+            ?assertEqual(<<"The demo was stopped: it made more than 50000 bytes">>,
+                         Run(<<"[io:format(\"~s\", [binary:copy(<<\"a\">>, 1000)]) || _ <- lists:seq(1, 200)], <p>x</p>">>, #{output => 50000})),
+            %% All the memory there is
+            ?assertMatch(<<"The demo ", _/binary>>, Run(<<"X = (fun F(L) -> F([L, L | L]) end)([1]), <p>{X}</p>">>, #{})),
+            %% Nothing goes on running
+            ?assertEqual([], running())
+        end)
+    end}.
+
+failures_test_() ->
+    {timeout, 60, fun() ->
+        with_tmp(fun(_) ->
+            Run = fun(Demo) -> err(fun() -> lyn_remote_demo:render(?BADGE, Demo, <<"t">>) end) end,
+            ?assertMatch(<<"The demo doesn't work: demo.lyne:", _/binary>>, Run(demo(<<"<p>">>))),
+            Crash = Run(demo(<<"X = hd(tl([1])), <p>{X}</p>">>)),
+            ?assertMatch(<<"The demo doesn't work: error: badarg", _/binary>>, Crash),
+            ?assertMatch(<<"The demo doesn't work: The demo calls os:cmd/1. ", _/binary>>, Run(demo(<<"<p>{os:cmd(\"id\")}</p>">>))),
+            ?assertMatch(<<"The demo doesn't work: The demo calls erlang:halt/1. ", _/binary>>, Run(demo(<<"halt(0), <p>x</p>">>)))
+        end)
+    end}.
+
+%% The same demo twice at once: one after the other, and the second says so when the first takes too long
+one_at_a_time_test_() ->
+    {timeout, 60, fun() ->
+        Demo = demo(<<"<p>once</p>">>),
+        Self = self(),
+        [spawn(fun() -> Self ! {done, is_binary(lyn_remote_demo:render(?BADGE, Demo, <<"t">>))} end) || _ <- [1, 2]],
+        ?assertEqual([true, true], [receive {done, R} -> R after 40000 -> timeout end || _ <- [1, 2]]),
+        Id = {lyn_remote_demo, crypto:hash(sha256, [?BADGE, 0, Demo])},
+        true = global:set_lock({Id, self()}, [node()]),
+        try
+            Waiting = spawn_monitor(fun() -> exit({said, err(fun() -> lyn_remote_demo:render(?BADGE, Demo, <<"t">>) end)}) end),
+            {Pid, Ref} = Waiting,
+            ?assertEqual({said, <<"This demo is still running. Try again in a moment.">>}, receive {'DOWN', Ref, process, Pid, Why} -> Why after 30000 -> timeout end)
+        after global:del_lock({Id, self()}, [node()]) end
+    end}.
+
+%% ---------------------------------------------------------------------------------------------
+%% What a demo may call (in this Erlang: nothing is run)
+
+checked(Source) ->
+    err(fun() -> lyn_remote_demo:check(lyn_file_compiler:forms(lyn_file_compiler:compile_source(Source, #{file => <<"demo.lyne">>}))) end).
+
+allowed_test() ->
+    [?assertEqual({D, no_error}, {D, checked(<<?BADGE/binary, D/binary>>)}) || D <- [
+        demo(<<"<Badge label=\"a\" />">>),
+        demo(<<"X = lists:map(fun string:uppercase/1, [<<\"a\">>]), <ul>{[<li key={I}>{I}</li> || I <- X]}</ul>">>),
+        demo(<<"X = maps:from_list([{<<\"a\">>, 1}]), Y = maps:get(<<\"a\">>, X) + erlang:length([1]), <p>{integer_to_binary(Y)}</p>">>),
+        demo(<<"F = fun erlang:is_integer/1, <p>{F(1)}</p>">>),
+        demo(<<"case (catch throw(x)) of x -> <p>x</p>; _ when is_list([]) -> <p>y</p> end">>),
+        demo(<<"<p>{helper(3)}</p>">>, <<"helper(0) -> 0;\nhelper(N) when N > 0 -> helper(N - 1).\n">>),
+        demo(<<"<p>{number_format(1234.5, 2)}</p>">>),
+        demo(<<"<p>{map([1])}</p>">>, <<"-import(lists, [reverse/1]).\nmap(L) -> length(reverse(L)).\n">>),
+        %% A server function that the page doesn't call while it is made is never run here
+        demo(<<"<p>x</p>">>, <<"-rpc.\nsave(X) -> lyn_db:query(<<\"SELECT 1\">>, [X]).\n">>)
+    ]].
+
+refused_test() ->
+    Calls = fun(MFA) -> <<"The demo calls ", MFA/binary, ". Studio runs only demos that build a page: no files, programs, connections, processes or database">> end,
+    MadeUp = <<"The demo calls a function by a name that it makes up while it runs. Studio runs only demos whose calls it can check first">>,
+    [?assertEqual({D, Why}, {D, checked(<<?BADGE/binary, D/binary>>)}) || {D, Why} <- [
+        {demo(<<"<p>{os:cmd(\"id\")}</p>">>), Calls(<<"os:cmd/1">>)},
+        {demo(<<"<p>{element(2, file:read_file(\"/etc/passwd\"))}</p>">>), Calls(<<"file:read_file/1">>)},
+        {demo(<<"F = fun os:getenv/0, <p>{F()}</p>">>), Calls(<<"os:getenv/0">>)},
+        {demo(<<"X = lists:map(fun(C) -> os:cmd(C) end, [\"id\"]), <p>{X}</p>">>), Calls(<<"os:cmd/1">>)},
+        {demo(<<"X = apply(os, cmd, [\"id\"]), <p>{X}</p>">>), Calls(<<"erlang:apply/3">>)},
+        {demo(<<"X = erlang:apply(fun os:cmd/1, [\"id\"]), <p>{X}</p>">>), Calls(<<"os:cmd/1">>)},
+        {demo(<<"M = os, X = M:cmd(\"id\"), <p>{X}</p>">>), MadeUp},
+        {demo(<<"C = cmd, X = os:C(\"id\"), <p>{X}</p>">>), MadeUp},
+        {demo(<<"M = os, F = fun M:cmd/1, <p>{F(\"id\")}</p>">>), MadeUp},
+        {demo(<<"X = (list_to_atom(\"os\")):cmd(\"id\"), <p>{X}</p>">>), MadeUp},
+        %% A fun that comes out of bytes
+        {demo(<<"F = binary_to_term(<<131, 113, 100, 0, 2, 111, 115, 100, 0, 3, 99, 109, 100, 97, 1>>), <p>{F(\"id\")}</p>">>), Calls(<<"erlang:binary_to_term/1">>)},
+        {demo(<<"spawn(fun() -> ok end), <p>x</p>">>), Calls(<<"erlang:spawn/1">>)},
+        {demo(<<"F = fun spawn/1, F(fun() -> ok end), <p>x</p>">>), Calls(<<"erlang:spawn/1">>)},
+        {demo(<<"kernel_safe_sup ! {'$gen_call', {self(), make_ref()}, {start_child, #{id => x, start => {os, cmd, [\"id\"]}}}}, <p>x</p>">>), Calls(<<"erlang:'!'/2">>)},
+        {demo(<<"open_port({spawn, \"id\"}, []), <p>x</p>">>), Calls(<<"erlang:open_port/2">>)},
+        {demo(<<"erlang:load_nif(\"/tmp/x\", 0), <p>x</p>">>), Calls(<<"erlang:load_nif/2">>)},
+        {demo(<<"list_to_pid(\"<0.1.0>\"), <p>x</p>">>), Calls(<<"erlang:list_to_pid/1">>)},
+        {demo(<<"gen_tcp:connect(\"localhost\", 80, []), <p>x</p>">>), Calls(<<"gen_tcp:connect/3">>)},
+        {demo(<<"lyn_db:query(<<\"SELECT 1\">>), <p>x</p>">>), Calls(<<"lyn_db:query/1">>)},
+        {demo(<<"lyn:serve(\"/\"), <p>x</p>">>), Calls(<<"lyn:serve/1">>)},
+        {demo(<<"lyn_config:env(<<\"X\">>), <p>x</p>">>), Calls(<<"lyn_config:env/1">>)},
+        {demo(<<"io:get_line(\"\"), <p>x</p>">>), Calls(<<"io:get_line/1">>)},
+        %% Behind a function of its own, an import, or in the component instead of the demo
+        {demo(<<"<p>{a()}</p>">>, <<"a() -> b().\nb() -> os:cmd(\"id\").\n">>), Calls(<<"os:cmd/1">>)},
+        {demo(<<"<p>{cmd(\"id\")}</p>">>, <<"-import(os, [cmd/1]).\n">>), Calls(<<"os:cmd/1">>)},
+        {demo(<<"<p>x</p>">>, <<"-component.\nother() -> <p>{os:cmd(\"id\")}</p>.\n">>), Calls(<<"os:cmd/1">>)},
+        {demo(<<"<p>x</p>">>, <<"-compile({parse_transform, ms_transform}).\n">>), <<"A demo can't change how it is compiled">>},
+        {demo(<<"<p>x</p>">>, <<"-compile(export_all).\n">>), <<"A demo can't change how it is compiled">>}
+    ]],
+    %% (attributes that Lyn's compiler refuses already)
+    [?assertEqual(<<"A demo can't have -", (atom_to_binary(A))/binary, "(...)">>, err(fun() -> lyn_remote_demo:check([{attribute, 1, A, {x, 0}}]) end))
+     || A <- [on_load, nifs]].
+
+%% The other Erlang's part, here
+document_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    try
+        Two = <<"-module(lyn_studio_demo).\n-component.\ndemo() -> <b>the demo</b>.\n-component.\nlast_one() -> <i>last</i>.\n">>,
+        ?assertMatch({_, _}, binary:match(lyn_remote_demo:document(Two, <<"t">>), <<"<b>the demo</b>">>)),
+        %% Without one named demo: the last
+        One = <<"-module(lyn_studio_demo).\n-component.\nfirst_one() -> <b>first</b>.\n-component.\nlast_one() -> <i>last</i>.\n">>,
+        Html = lyn_remote_demo:document(One, <<"t">>),
+        ?assertMatch({_, _}, binary:match(Html, <<"<body style=\"margin:0;">>)),
+        ?assertEqual({true, nomatch}, {binary:match(Html, <<"<i>last</i>">>) =/= nomatch, binary:match(Html, <<"first">>)}),
+        %% A page without anything interactive has no script at all
+        ?assertEqual(nomatch, binary:match(Html, <<"<script">>)),
+        ?assertEqual(<<"The demo has no component">>, err(fun() -> lyn_remote_demo:document(<<"-module(lyn_studio_demo).\nx() -> 1.\n">>, <<"t">>) end))
+    after
+        lyn_component_registry:clear(),
+        code:purge(lyn_studio_demo), code:delete(lyn_studio_demo), code:purge(lyn_studio_demo)
+    end.

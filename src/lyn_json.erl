@@ -2,7 +2,7 @@
 
 -include("lyn.hrl").
 
--export([encode/1, encode_pretty/1, encode_safe_script/1, decode/1, decode_safe/1, within_depth/2, normalize/1]).
+-export([encode/1, encode_pretty/1, encode_safe_script/1, decode/1, decode_safe/1, within_depth/2, normalize/1, sanitize_utf8/1]).
 
 %% Encode Erlang term to UTF-8 JSON binary.
 %% Uses OTP 27+ built-in `json` module with safe normalization for undefined/nil/atoms/records/tuples.
@@ -88,14 +88,16 @@ key_to_bin(K) when is_integer(K) -> integer_to_binary(K);
 key_to_bin(K) when is_list(K) -> sanitize_utf8(iolist_to_binary(K));
 key_to_bin(K) -> iolist_to_binary(io_lib:format("~p", [K])).
 
-sanitize_utf8(Bin) when is_binary(Bin) ->
-    case unicode:characters_to_binary(Bin, utf8, utf8) of
-        Valid when is_binary(Valid) -> Valid;
-        {incomplete, Good, _Rest} -> <<Good/binary, 16#EF, 16#BF, 16#BD>>;
-        {error, Good, Rest} ->
-            Skip = case byte_size(Rest) > 1 of
-                true -> binary:part(Rest, 1, byte_size(Rest) - 1);
-                false -> <<>>
-            end,
-            <<Good/binary, 16#EF, 16#BF, 16#BD, (sanitize_utf8(Skip))/binary>>
+%% Bytes that aren't UTF-8 are replaced, each by the replacement character
+sanitize_utf8(Bin) ->
+    case unicode:characters_to_binary(Bin) of
+        Bin -> Bin;
+        _ -> iolist_to_binary(utf8_parts(Bin))
+    end.
+
+utf8_parts(Bin) ->
+    case unicode:characters_to_binary(Bin) of
+        Valid when is_binary(Valid) -> [Valid];
+        {incomplete, Good, _} -> [Good, <<16#EF, 16#BF, 16#BD>>];
+        {error, Good, <<_, Rest/binary>>} -> [Good, <<16#EF, 16#BF, 16#BD>> | utf8_parts(Rest)]
     end.

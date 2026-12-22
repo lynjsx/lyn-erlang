@@ -112,7 +112,7 @@ actions() ->
         <<"graph">> => {read, fun(_, #{config := Cfg}) -> json(lyn_graph:build(Cfg)) end},
         <<"services">> => {read, fun services/2},
         <<"middlewares">> => {read, fun middlewares/2},
-        <<"impersonation">> => {read, fun(_, _) -> json(impersonation_state(#{<<"accounts">> => lyn_auth:accounts(50)})) end},
+        <<"impersonation">> => {read, fun(_, _) -> json(impersonation_state(#{<<"accounts">> => [lyn_dev_json:row(A) || A <- lyn_auth:accounts(50)]})) end},
         <<"impersonation/start">> => {mutation, fun impersonate_start/2},
         <<"impersonation/stop">> => {mutation, fun(_, _) -> lyn_auth:stop_impersonating(), json(impersonation_state(#{<<"ok">> => true})) end},
         <<"env/reveal">> => {mutation, fun env_reveal/2},
@@ -155,7 +155,7 @@ api(Action, Req, Project) ->
                     catch
                         error:{ui_kit, Msg} -> error_json(Msg, 400);
                         error:{crud, Msg} -> error_json(Msg, 400);
-                        throw:{studio_error, Status, Msg} -> error_json(Msg, Status);
+                        throw:{bad_request, Status, Msg} -> error_json(Msg, Status);
                         throw:{lyn_compile_error, Err} -> error_json(lyn_compile_error:format(Err), 500);
                         Class:Reason:Stack ->
                             logger:error("Lyn Studio ~ts failed: ~p:~p~n~p", [Action, Class, Reason, Stack]),
@@ -168,13 +168,11 @@ api(Action, Req, Project) ->
 %% (refuse/3 has checked Host, Origin and a cross-site Sec-Fetch-Site for every request already)
 check(read, _Req) -> ok;
 check(call, Req) ->
-    Site = string:lowercase(string:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))),
-    HasSite = maps:is_key(<<"sec-fetch-site">>, Req#lyn_req.headers),
     case lyn_request:header(Req, ?HEADER, <<>>) of
         <<"1">> ->
-            case HasSite andalso Site =/= <<"same-origin">> andalso Site =/= <<"none">> of
-                true -> {refused, error_json(<<"Cross-site requests to Lyn Studio are not allowed">>, 403)};
-                false -> ok
+            case lyn_devguard:own_page(Req) of
+                false -> {refused, error_json(<<"Cross-site requests to Lyn Studio are not allowed">>, 403)};
+                true -> ok
             end;
         _ -> {refused, error_json(<<"Missing X-Lyn-Studio header">>, 403)}
     end;
@@ -182,7 +180,7 @@ check(mutation, #lyn_req{method = <<"POST">>} = Req) -> check(call, Req);
 check(mutation, _Req) ->
     {refused, lyn_response:with_header(error_json(<<"Method Not Allowed">>, 405), <<"allow">>, <<"POST">>)};
 check(frame, Req) ->
-    case string:lowercase(string:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))) of
+    case lyn_devguard:fetch_site(Req) of
         <<"same-origin">> -> ok;
         _ ->
             {refused, lyn_response:text(<<"Lyn Studio only shows this page inside Studio itself (it needs a browser that sends "
@@ -271,13 +269,20 @@ signature(Fqn, Params) ->
     Shown = [case T of <<"mixed">> -> N; _ -> <<N/binary, " :: ", T/binary>> end || #{<<"name">> := N, <<"type">> := T} <- Params],
     iolist_to_binary([Fqn, $(, lists:join(<<", ">>, Shown), $)]).
 
+%% The parameters in an endpoint's address: `:id`, `:id::int`, `*rest`. (Its function gets them, and what the query or
+%% the body holds, as one map.)
 route_params(Pattern) ->
-    [Name || Seg <- binary:split(Pattern, <<"/">>, [global, trim_all]),
-             Name <- case Seg of
-                         <<":", Rest/binary>> -> [hd(binary:split(Rest, <<"::">>))];
-                         <<"*", Rest/binary>> -> [Rest];
-                         _ -> []
-                     end].
+    [#{<<"name">> => Name, <<"type">> => Type, <<"optional">> => false}
+     || Seg <- binary:split(Pattern, <<"/">>, [global, trim_all]),
+        {Name, Type} <- case Seg of
+            <<":", Rest/binary>> ->
+                case binary:split(Rest, <<"::">>) of
+                    [N, T] -> [{N, T}];
+                    [N] -> [{N, <<"string">>}]
+                end;
+            <<"*", Rest/binary>> -> [{Rest, <<"string">>}];
+            _ -> []
+        end].
 
 %% Which files' browser code calls each server function
 callers(Project, Cfg) ->
@@ -364,46 +369,41 @@ middlewares(_Req, #{config := Cfg, router := Router}) ->
 
 impersonation_state(Extra) ->
     maps:merge(#{
-        <<"currentUser">> => null_if_undefined(lyn_auth:user()),
+        <<"currentUser">> => case lyn_auth:user() of User when is_map(User) -> lyn_dev_json:row(User); _ -> null end,
         <<"isImpersonating">> => lyn_auth:is_impersonating(),
-        <<"impersonatorId">> => lyn_auth:impersonator_id()
+        <<"impersonatorId">> => lyn_dev_json:cell(lyn_auth:impersonator_id())
     }, Extra).
 
+%% (409, "the app decides itself who is signed in", isn't an answer of this port: the session of a browser always comes
+%% before an access token, so Studio can switch the account of every app)
 impersonate_start(Req, _Project) ->
-    Body = body(Req),
-    Id = maps:get(<<"id">>, Body, null),
-    Email = maps:get(<<"email">>, Body, null),
-    Found = [A || A <- lyn_auth:accounts(100),
-                  (Id =/= null andalso maps:is_key(<<"id">>, A) andalso to_text(maps:get(<<"id">>, A)) =:= to_text(Id))
-                  orelse (is_binary(Email) andalso is_binary(maps:get(<<"email">>, A, null))
-                          andalso string:lowercase(maps:get(<<"email">>, A)) =:= string:lowercase(Email))],
-    Target = case Found of
-        [T | _] -> T;
-        [] when Id =/= null, Id =/= <<>> ->
-            case lyn_auth:find_user(Id) of
-                U when is_map(U) -> U;
-                _ -> #{<<"id">> => Id}
-            end;
-        [] -> throw({studio_error, 400, <<"Specify an account id or email to impersonate">>})
-    end,
-    lyn_auth:impersonate(Target),
-    json(impersonation_state(#{<<"ok">> => true})).
+    Body = lyn_dev_json:body(Req),
+    Id = lyn_dev_json:id(Body),
+    Email = lyn_dev_json:trimmed(<<"email">>, Body),
+    Id =:= null andalso Email =:= <<>> andalso
+        lyn_dev_json:refuse(400, <<"Specify an account id or email to impersonate">>),
+    %% Nothing about the session changes before there is an account to change to
+    case lyn_auth:find_account(Id, Email) of
+        undefined ->
+            Who = case Id of null -> [<<"the email '">>, Email]; _ -> [<<"the id '">>, to_text(Id)] end,
+            lyn_dev_json:refuse(404, iolist_to_binary([<<"No account with ">>, Who, $']));
+        Account ->
+            lyn_auth:impersonate(Account),
+            json(impersonation_state(#{<<"ok">> => true}))
+    end.
 
 env_reveal(Req, _Project) ->
-    case maps:get(<<"key">>, body(Req), <<>>) of
-        Key when is_binary(Key), Key =/= <<>> ->
-            case lyn_config:dotenv_value(Key) of
-                undefined -> error_json(<<"Unknown .env variable">>, 404);
-                Value -> json(#{<<"key">> => Key, <<"value">> => Value})
-            end;
-        _ -> error_json(<<"Unknown .env variable">>, 404)
+    Key = lyn_dev_json:text(<<"key">>, lyn_dev_json:body(Req)),
+    case lyn_config:dotenv_value(Key) of
+        undefined -> error_json(<<"Unknown .env variable">>, 404);
+        Value -> json(#{<<"key">> => Key, <<"value">> => Value})
     end.
 
 %% ---------------------------------------------------------------------------------------------
 %% Database
 
 need_db() ->
-    lyn_db:is_connected() orelse throw({studio_error, 400, <<"Database is not connected">>}).
+    lyn_db:is_connected() orelse lyn_dev_json:refuse(400, <<"Database is not connected">>).
 
 %% A query or a migration opens lyn.json's database (making the file), as the app's first query would
 open_db(#lyn_config{db_path = Path} = Cfg) ->
@@ -425,33 +425,39 @@ db_tables(_Req, _Project) ->
         false -> json(#{<<"connected">> => false, <<"tables">> => []});
         true ->
             json(#{<<"connected">> => true, <<"driver">> => <<"sqlite">>,
-                   <<"tables">> => [#{<<"name">> => T, <<"rows">> => count(T), <<"columns">> => columns(T)} || T <- lyn_db:tables()]})
+                   <<"tables">> => [table_info(T) || T <- lyn_db:tables()]})
+    end.
+
+%% One table that can't be read (a missing extension, a damaged page) doesn't hide the others
+table_info(T) ->
+    try #{<<"name">> => T, <<"rows">> => count(T), <<"columns">> => columns(T)}
+    catch error:{sql_error, _, Msg, _} -> #{<<"name">> => T, <<"rows">> => null, <<"columns">> => [], <<"error">> => to_text(Msg)}
     end.
 
 db_rows(#lyn_req{query = Q}, _Project) ->
     need_db(),
     Table = maps:get(<<"table">>, Q, <<>>),
-    lists:member(Table, lyn_db:tables()) orelse throw({studio_error, 404, <<"Unknown table">>}),
+    lists:member(Table, lyn_db:tables()) orelse lyn_dev_json:refuse(404, <<"Unknown table">>),
     Page = max(1, int(maps:get(<<"page">>, Q, <<"1">>), 1)),
     PerPage = max(1, min(100, int(maps:get(<<"perPage">>, Q, <<"25">>), 25))),
     Total = count(Table),
     Last = max(1, (Total + PerPage - 1) div PerPage),
     Items = lyn_db:query(<<"SELECT * FROM ", (quote(Table))/binary, " LIMIT ? OFFSET ?">>, [PerPage, (Page - 1) * PerPage]),
-    json(#{<<"items">> => Items, <<"total">> => Total, <<"page">> => Page, <<"perPage">> => PerPage,
+    json(#{<<"items">> => [lyn_dev_json:row(I) || I <- Items], <<"total">> => Total, <<"page">> => Page, <<"perPage">> => PerPage,
            <<"lastPage">> => Last, <<"hasMore">> => Page < Last, <<"columns">> => columns(Table)}).
 
 db_query(Req, #{config := Cfg}) ->
     open_db(Cfg),
-    Body = body(Req),
-    Sql = case maps:get(<<"sql">>, Body, <<>>) of S when is_binary(S) -> string:trim(S); _ -> <<>> end,
-    AllowWrite = maps:get(<<"allowWrite">>, Body, false) =:= true,
-    Sql =:= <<>> andalso throw({studio_error, 400, <<"SQL query is required">>}),
+    Body = lyn_dev_json:body(Req),
+    Sql = lyn_dev_json:trimmed(<<"sql">>, Body),
+    AllowWrite = lyn_dev_json:flag(<<"allowWrite">>, Body),
+    Sql =:= <<>> andalso lyn_dev_json:refuse(400, <<"SQL query is required">>),
     T0 = erlang:monotonic_time(microsecond),
     Ms = fun() -> round((erlang:monotonic_time(microsecond) - T0) / 10) / 100 end,
     case lyn_sql_guard:problem(Sql) of
         undefined ->
-            Rows = run_sql(fun() -> lyn_sql_guard:select(Sql) end),
-            json(#{<<"type">> => <<"select">>, <<"rows">> => lists:sublist(Rows, 200), <<"count">> => length(Rows), <<"durationMs">> => Ms()});
+            #{rows := Rows, count := Count} = run_sql(fun() -> lyn_sql_guard:read(Sql) end),
+            json(#{<<"type">> => <<"select">>, <<"rows">> => [lyn_dev_json:row(R) || R <- Rows], <<"count">> => Count, <<"durationMs">> => Ms()});
         Why when not AllowWrite ->
             error_json(<<"Not run, because ", Why/binary, ". To run it anyway, enable \"Allow write queries\"">>, 403);
         _ ->
@@ -461,7 +467,7 @@ db_query(Req, #{config := Cfg}) ->
 
 run_sql(Fun) ->
     try Fun()
-    catch error:{sql_error, _Code, Msg, _} -> throw({studio_error, 400, to_text(Msg)})
+    catch error:{sql_error, _Code, Msg, _} -> lyn_dev_json:refuse(400, to_text(Msg))
     end.
 
 migrations_dir(Cfg) -> lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir).
@@ -511,44 +517,55 @@ queue(_Req, _Project) ->
 
 queue_work(Req, _Project) ->
     need_db(),
-    Body = body(Req),
-    Queues = case string:trim(to_text(maps:get(<<"queue">>, Body, <<>>))) of
-        <<>> ->
+    Body = lyn_dev_json:body(Req),
+    Queues = case [string:trim(X) || X <- binary:split(lyn_dev_json:text(<<"queue">>, Body), <<",">>, [global]), string:trim(X) =/= <<>>] of
+        [] ->
             case maps:keys(maps:get(<<"queues">>, lyn_queue:stats())) of
                 [] -> [<<"default">>];
                 Qs -> Qs
             end;
-        Q -> [string:trim(X) || X <- binary:split(Q, <<",">>, [global]), string:trim(X) =/= <<>>]
+        Named -> Named
     end,
-    Max = max(1, min(100, int(maps:get(<<"maxJobs">>, Body, 25), 25))),
+    Max = lyn_dev_json:number(<<"maxJobs">>, Body, 25, 1, 100),
     Processed = lyn_queue:work_some(Queues, Max),
     json(#{<<"ok">> => true, <<"processed">> => Processed, <<"stats">> => lyn_queue:stats()}).
 
 queue_retry(Req, _Project) ->
-    need_db(),
-    Body = body(Req),
-    case maps:get(<<"all">>, Body, false) of
-        true -> N = lyn_queue:retry_all(), json(#{<<"ok">> => true, <<"retried">> => N, <<"stats">> => lyn_queue:stats()});
-        _ ->
-            Id = int(maps:get(<<"id">>, Body, 0), 0),
-            Id > 0 orelse throw({studio_error, 400, <<"Specify a failed job id or all=true">>}),
+    case failed_jobs(Req) of
+        all -> json(#{<<"ok">> => true, <<"retried">> => lyn_queue:retry_all(), <<"stats">> => lyn_queue:stats()});
+        Id ->
             case lyn_queue:retry(Id) of
-                {ok, JobId} -> json(#{<<"ok">> => true, <<"retried">> => 1, <<"jobId">> => JobId, <<"stats">> => lyn_queue:stats()});
-                {error, not_failed} -> error_json(iolist_to_binary(io_lib:format("Failed job #~p not found", [Id])), 404)
+                {ok, JobId} ->
+                    json(#{<<"ok">> => true, <<"retried">> => 1, <<"jobId">> => lyn_dev_json:cell(JobId), <<"stats">> => lyn_queue:stats()});
+                {error, not_failed} -> no_failed_job(Id)
             end
     end.
 
 queue_forget(Req, _Project) ->
-    need_db(),
-    Body = body(Req),
-    case maps:get(<<"all">>, Body, false) of
-        true -> N = lyn_queue:flush_failed(), json(#{<<"ok">> => true, <<"removed">> => N, <<"stats">> => lyn_queue:stats()});
-        _ ->
-            Id = int(maps:get(<<"id">>, Body, 0), 0),
-            Id > 0 orelse throw({studio_error, 400, <<"Specify a failed job id or all=true">>}),
-            Deleted = lyn_queue:forget(Id),
-            json(#{<<"ok">> => Deleted, <<"removed">> => case Deleted of true -> 1; false -> 0 end, <<"stats">> => lyn_queue:stats()})
+    case failed_jobs(Req) of
+        all -> json(#{<<"ok">> => true, <<"removed">> => lyn_queue:flush_failed(), <<"stats">> => lyn_queue:stats()});
+        Id ->
+            case lyn_queue:forget(Id) of
+                true -> json(#{<<"ok">> => true, <<"removed">> => 1, <<"stats">> => lyn_queue:stats()});
+                false -> no_failed_job(Id)
+            end
     end.
+
+%% `{"id": 7}` or `{"all": true}`
+failed_jobs(Req) ->
+    need_db(),
+    Body = lyn_dev_json:body(Req),
+    case lyn_dev_json:flag(<<"all">>, Body) of
+        true -> all;
+        false ->
+            case lyn_dev_json:row_id(Body) of
+                null -> lyn_dev_json:refuse(400, <<"Specify a failed job id or all=true">>);
+                Id -> Id
+            end
+    end.
+
+no_failed_job(Id) ->
+    lyn_dev_json:refuse(404, <<"There is no failed job ", (integer_to_binary(Id))/binary, ": it was retried or removed already">>).
 
 %% The keys of the cache, not the values: those may be what one visitor saw
 cache(_Req, _Project) ->
@@ -559,9 +576,9 @@ cache(_Req, _Project) ->
     end.
 
 cache_forget(Req, _Project) ->
-    case maps:get(<<"key">>, body(Req), null) of
-        Key when is_binary(Key), Key =/= <<>> -> json(#{<<"ok">> => lyn_cache:forget(Key) =:= ok});
-        _ -> error_json(<<"Missing key">>, 422)
+    case lyn_dev_json:text(<<"key">>, lyn_dev_json:body(Req)) of
+        <<>> -> error_json(<<"Missing key">>, 422);
+        Key -> json(#{<<"ok">> => lyn_cache:forget(Key) =:= ok})
     end.
 
 %% ---------------------------------------------------------------------------------------------
@@ -585,9 +602,9 @@ components_dir(Cfg) -> rel(Cfg, lyn_ui_kit:components_dir(Cfg)).
 
 project_files(#{files := Files}) -> Files.
 
-repo_branch(Map) ->
-    Repo = case string:trim(to_text(maps:get(<<"repo">>, Map, <<>>))) of <<>> -> lyn_ui_kit:default_repo(); R -> R end,
-    Branch = case string:trim(to_text(maps:get(<<"branch">>, Map, <<>>))) of <<>> -> <<"main">>; B -> B end,
+repo_branch(Fields) ->
+    Repo = case lyn_dev_json:trimmed(<<"repo">>, Fields) of <<>> -> lyn_ui_kit:default_repo(); R -> R end,
+    Branch = case lyn_dev_json:trimmed(<<"branch">>, Fields) of <<>> -> <<"main">>; B -> B end,
     {Repo, Branch}.
 
 installed_safe(Cfg, Name) ->
@@ -603,105 +620,93 @@ ui_remote(#lyn_req{query = Q}, #{config := Cfg}) ->
 
 ui_remote_preview(#lyn_req{query = Q}, _Project) ->
     {Repo, Branch} = repo_branch(Q),
-    case string:trim(to_text(maps:get(<<"file">>, Q, <<>>))) of
+    case lyn_dev_json:trimmed(<<"file">>, Q) of
         <<>> -> error_json(<<"File parameter is required">>, 400);
         File -> json(maps:remove(<<"raw">>, lyn_ui_kit:remote_preview(File, Repo, Branch)))
     end.
 
-%% A remote component and its demo, compiled together and shown in Studio's own iframe
-ui_remote_demo(#lyn_req{query = Q} = Req, #{config := Cfg}) ->
-    {Repo, Branch} = repo_branch(Q),
-    File = string:trim(to_text(maps:get(<<"file">>, Q, <<>>))),
-    Demo = string:trim(to_text(maps:get(<<"demo">>, Q, <<>>))),
-    case File =:= <<>> orelse Demo =:= <<>> of
-        true -> lyn_response:text(<<"Both file and demo parameters are required">>, 400);
-        false ->
-            #{<<"source">> := CompSrc} = lyn_ui_kit:remote_preview(File, Repo, Branch),
-            #{<<"source">> := DemoSrc} = lyn_ui_kit:remote_preview(Demo, Repo, Branch),
-            Strip = fun(S) -> re:replace(S, <<"^\\s*-module\\([^)]*\\)\\.[ \\t]*\\R?">>, <<>>, [multiline, global, {return, binary}]) end,
-            Hash = binary:part(binary:encode_hex(crypto:hash(sha256, [Repo, $@, Branch, $:, File, $:, Demo, CompSrc, DemoSrc]), lowercase), 0, 12),
-            Mod = <<"lyn_studio_demo_", Hash/binary>>,
-            Combined = <<"-module(", Mod/binary, ").\n\n", (Strip(CompSrc))/binary, "\n\n", (Strip(DemoSrc))/binary, "\n">>,
-            DemoDir = filename:join(unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.cache_dir)), "studio-demos"),
-            Path = filename:join(DemoDir, unicode:characters_to_list(Mod) ++ ".lyne"),
-            ok = filelib:ensure_dir(Path),
-            ok = file:write_file(Path, Combined),
-            Compiled = lyn_file_compiler:compile_and_load(Combined, #{file => unicode:characters_to_binary(Path), root => Cfg#lyn_config.root}),
-            ModAtom = maps:get(module, Compiled),
-            lyn_component_registry:register_module(ModAtom),
-            Comps = maps:get(components, maps:get(meta, Compiled)),
-            Comps =:= [] andalso throw({studio_error, 400, <<"The demo has no component">>}),
-            Main = case [C || #{name := <<"demo">>} = C <- Comps] of
-                [C | _] -> C;
-                [] -> lists:last(Comps)
-            end,
-            Title = <<(filename:basename(File, ".lyne"))/binary, " Demo">>,
-            Html0 = lyn_page_renderer:render_component_document(ModAtom, maps:get(name, Main), Title, Req,
-                                                               Cfg#lyn_config{hot_reload = false, navigation = <<"mpa">>}),
-            Html = binary:replace(Html0, <<"<body>">>, <<"<body style=\"margin:0;padding:16px;background:#f8fafc;font-family:ui-sans-serif,system-ui,sans-serif\">">>),
-            lyn_response:new(Html, 200, #{
-                <<"content-type">> => <<"text/html; charset=utf-8">>,
-                <<"cache-control">> => <<"no-store">>,
-                <<"x-frame-options">> => <<"SAMEORIGIN">>,
-                <<"x-content-type-options">> => <<"nosniff">>,
-                <<"content-security-policy">> => <<"frame-ancestors 'self'">>
-            })
+%% A remote component with its demo as a page, for the sandboxed frame in Studio's page. Their code never runs in this
+%% process: see lyn_remote_demo.
+ui_remote_demo(#lyn_req{query = Q}, _Project) ->
+    Answer = fun(Text, Status, Type) ->
+        lyn_response:new(Text, Status, (lyn_remote_demo:headers())#{<<"content-type">> => <<Type/binary, "; charset=utf-8">>})
+    end,
+    try
+        {Repo, Branch} = repo_branch(Q),
+        File = lyn_dev_json:trimmed(<<"file">>, Q),
+        Demo = lyn_dev_json:trimmed(<<"demo">>, Q),
+        (File =:= <<>> orelse Demo =:= <<>>) andalso
+            lyn_dev_json:refuse(400, <<"Both file and demo parameters are required">>),
+        #{<<"source">> := Component, <<"commit">> := Commit} = lyn_ui_kit:remote_preview(File, Repo, Branch),
+        %% (the demo as it is at the component's commit, wherever the branch points by now)
+        #{<<"source">> := DemoSource} = lyn_ui_kit:remote_preview(Demo, Repo, Commit),
+        Title = <<(filename:basename(File, <<".lyne">>))/binary, " Demo">>,
+        Answer(lyn_remote_demo:render(Component, DemoSource, Title), 200, <<"text/html">>)
+    catch
+        throw:{bad_request, Status, Message} -> Answer(Message, Status, <<"text/plain">>);
+        error:{ui_kit, Message} -> Answer(Message, 500, <<"text/plain">>)
     end.
 
 ui_remote_install(Req, #{config := Cfg}) ->
-    Body = body(Req),
+    Body = lyn_dev_json:body(Req),
     {Repo, Branch} = repo_branch(Body),
-    File = string:trim(to_text(maps:get(<<"file">>, Body, <<>>))),
-    File =:= <<>> andalso throw({studio_error, 400, <<"Component file is required">>}),
+    File = lyn_dev_json:trimmed(<<"file">>, Body),
+    Force = lyn_dev_json:flag(<<"force">>, Body),
+    File =:= <<>> andalso lyn_dev_json:refuse(400, <<"Component file is required">>),
     %% The commit the user looked at, not whatever the branch points to by now
-    Commit = case maps:get(<<"commit">>, Body, null) of
-        C when is_binary(C) -> case re:run(C, <<"^(?:[0-9a-f]{40}|[0-9a-f]{64})$">>) of {match, _} -> C; nomatch -> undefined end;
-        _ -> undefined
+    Commit = case lyn_dev_json:text(<<"commit">>, Body) of
+        <<>> -> undefined;
+        C ->
+            case re:run(C, <<"^(?:[0-9a-f]{40}|[0-9a-f]{64})\\z">>) of
+                {match, _} -> C;
+                nomatch -> lyn_dev_json:refuse(422, <<"\"commit\" must be a full commit id (40 or 64 hexadecimal digits)">>)
+            end
     end,
-    Installed = lyn_ui_kit:remote_install(File, Repo, Branch, Commit, {Cfg, maps:get(<<"force">>, Body, false) =:= true}),
+    Installed = lyn_ui_kit:remote_install(File, Repo, Branch, Commit, {Cfg, Force}),
     json(#{<<"ok">> => true, <<"path">> => rel(Cfg, maps:get(<<"path">>, Installed)),
            <<"namespace">> => lyn_ui_kit:components_module(Cfg),
            <<"commit">> => maps:get(<<"commit">>, Installed), <<"sha256">> => maps:get(<<"sha256">>, Installed)}).
 
 ui_add(Req, #{config := Cfg}) ->
-    Body = body(Req),
-    case string:trim(to_text(maps:get(<<"name">>, Body, <<>>))) of
+    Body = lyn_dev_json:body(Req),
+    Force = lyn_dev_json:flag(<<"force">>, Body),
+    case lyn_dev_json:trimmed(<<"name">>, Body) of
         <<>> -> error_json(<<"Component name is required">>, 400);
         Name ->
-            Path = lyn_ui_kit:add(Name, Cfg, maps:get(<<"force">>, Body, false) =:= true),
+            Path = lyn_ui_kit:add(Name, Cfg, Force),
             json(#{<<"ok">> => true, <<"path">> => rel(Cfg, Path), <<"namespace">> => lyn_ui_kit:components_module(Cfg)})
     end.
 
 ui_crud(Req, #{config := Cfg}) ->
-    Body = body(Req),
-    case string:trim(to_text(maps:get(<<"model">>, Body, <<>>))) of
+    Body = lyn_dev_json:body(Req),
+    Options = #{
+        fields => lyn_dev_json:trimmed(<<"fields">>, Body),
+        virtual => lyn_dev_json:flag(<<"virtual">>, Body),
+        auth => lyn_dev_json:flag(<<"auth">>, Body),
+        force => lyn_dev_json:flag(<<"force">>, Body)
+    },
+    case lyn_dev_json:trimmed(<<"model">>, Body) of
         <<>> -> error_json(<<"Model or table name is required">>, 400);
         Model ->
-            Res = lyn_crud:generate(Model, Cfg, #{
-                fields => string:trim(to_text(maps:get(<<"fields">>, Body, <<>>))),
-                virtual => maps:get(<<"virtual">>, Body, false) =:= true,
-                auth => maps:get(<<"auth">>, Body, false) =:= true,
-                force => maps:get(<<"force">>, Body, false) =:= true
-            }),
+            Res = lyn_crud:generate(Model, Cfg, Options),
             json(#{<<"ok">> => true, <<"path">> => rel(Cfg, maps:get(path, Res)), <<"component">> => maps:get(component, Res),
                    <<"table">> => maps:get(table, Res), <<"route">> => maps:get(route, Res), <<"mode">> => maps:get(mode, Res)})
     end.
 
 %% Only the project's own .lyne files
 ui_export(Req, #{config := Cfg} = Project) ->
-    Body = body(Req),
-    RelFile = string:trim(string:trim(to_text(maps:get(<<"file">>, Body, <<>>))), leading, "/\\"),
-    (RelFile =:= <<>> orelse binary:match(RelFile, <<"..">>) =/= nomatch)
-        andalso throw({studio_error, 400, <<"Valid project .lyne file is required">>}),
+    Body = lyn_dev_json:body(Req),
+    Meta = maps:from_list([{K, V} || {K, Key} <- [{name, <<"name">>}, {version, <<"version">>}, {author, <<"author">>}, {description, <<"description">>}],
+                                     V <- [lyn_dev_json:trimmed(Key, Body)], V =/= <<>>]),
+    RelFile = string:trim(lyn_dev_json:trimmed(<<"file">>, Body), leading, "/\\"),
+    (RelFile =:= <<>> orelse binary:match(RelFile, [<<"..">>, <<0>>]) =/= nomatch)
+        andalso lyn_dev_json:refuse(400, <<"Valid project .lyne file is required">>),
     Root = filename:absname(unicode:characters_to_list(Cfg#lyn_config.root)),
     Abs = filename:absname(filename:join(Root, unicode:characters_to_list(RelFile))),
     Known = [filename:absname(unicode:characters_to_list(to_bin(F))) || F <- project_files(Project)],
     case lists:member(Abs, Known) andalso lists:suffix(".lyne", Abs) andalso plain_file(Abs) of
         false -> error_json(<<"Only .lyne files inside configured project sources can be exported">>, 404);
-        true ->
-            Meta = maps:from_list([{K, V} || {K, Key} <- [{name, <<"name">>}, {version, <<"version">>}, {author, <<"author">>}, {description, <<"description">>}],
-                                             V <- [string:trim(to_text(maps:get(Key, Body, <<>>)))], V =/= <<>>]),
-            json(#{<<"ok">> => true, <<"bundle">> => lyn_ui_kit:export(Abs, Meta)})
+        true -> json(#{<<"ok">> => true, <<"bundle">> => lyn_ui_kit:export(Abs, Meta)})
     end.
 
 %% A file of its own: not a link (to a file outside the project), and still there
@@ -712,11 +717,12 @@ plain_file(Path) ->
     end.
 
 ui_install(Req, #{config := Cfg}) ->
-    Body = body(Req),
-    case string:trim(to_text(maps:get(<<"bundle">>, Body, <<>>))) of
+    Body = lyn_dev_json:body(Req),
+    Force = lyn_dev_json:flag(<<"force">>, Body),
+    case lyn_dev_json:trimmed(<<"bundle">>, Body) of
         <<>> -> error_json(<<"Paste a .lyn-ui.json bundle to install">>, 400);
         Json ->
-            Path = lyn_ui_kit:install(Json, Cfg, maps:get(<<"force">>, Body, false) =:= true),
+            Path = lyn_ui_kit:install(Json, Cfg, Force),
             json(#{<<"ok">> => true, <<"path">> => rel(Cfg, Path), <<"namespace">> => lyn_ui_kit:components_module(Cfg)})
     end.
 
@@ -738,10 +744,6 @@ headers() ->
     #{<<"content-type">> => <<"application/json; charset=utf-8">>, <<"cache-control">> => <<"no-store">>,
       <<"x-content-type-options">> => <<"nosniff">>}.
 
-body(#lyn_req{json = J}) when is_map(J) -> J;
-body(_) -> #{}.
-
-
 safe(Fun, Default) ->
     try Fun() catch _:_ -> Default end.
 
@@ -757,9 +759,6 @@ rel(#lyn_config{root = Root0}, Path0) ->
         nomatch -> to_bin(Path0);
         R -> R
     end.
-
-null_if_undefined(undefined) -> null;
-null_if_undefined(V) -> V.
 
 to_text(B) when is_binary(B) -> B;
 to_text(I) when is_integer(I) -> integer_to_binary(I);

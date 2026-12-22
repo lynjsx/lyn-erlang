@@ -120,7 +120,7 @@ matches(Pattern, Channel) ->
     end.
 
 list_param(Key, Q) ->
-    [C || C0 <- binary:split(maps:get(Key, Q, <<>>), <<",">>, [global, trim_all]), C <- [string:trim(C0)], C =/= <<>>].
+    [C || C0 <- binary:split(maps:get(Key, Q, <<>>), <<",">>, [global, trim_all]), C <- [lyn_bytes:trim(C0)], C =/= <<>>].
 
 handle_http(#lyn_req{query = Q, user = User} = Req, Cfg) ->
     Asked = lists:usort(list_param(<<"channels">>, Q)),
@@ -129,7 +129,7 @@ handle_http(#lyn_req{query = Q, user = User} = Req, Cfg) ->
     %% Channels whose grant has run out, or was another user's, fall away; the others go on
     Channels = case TooMany of true -> []; false -> [C || C <- Asked, may_listen(C, Grants, User, Cfg)] end,
     Since = try binary_to_integer(maps:get(<<"since">>, Q, <<"0">>)) catch _:_ -> 0 end,
-    Accept = string:lowercase(to_bin(lyn_request:header(Req, <<"accept">>, <<>>))),
+    Accept = lyn_bytes:lowercase(to_bin(lyn_request:header(Req, <<"accept">>, <<>>))),
     WantsSse = binary:match(Accept, <<"text/event-stream">>) =/= nomatch orelse maps:get(<<"stream">>, Q, <<>>) =:= <<"1">>,
     case lyn_origin:cross_site(Req) of
         true -> lyn_origin:refuse();

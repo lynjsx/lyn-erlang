@@ -99,7 +99,9 @@
     extra = #{} :: map(),
     %% (added at the end: some code reads fields by position)
     name = undefined :: binary() | undefined,
-    components = <<"ui/components">> :: binary()
+    components = <<"ui/components">> :: binary(),
+    %% What is wrong in lyn.json, one text per key whose default is used instead
+    problems = [] :: [binary()]
 }).
 
 -endif.

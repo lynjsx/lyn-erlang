@@ -21,6 +21,8 @@
 -define(EXT, <<".lyne">>).
 -define(BUNDLE_EXT, <<".lyn-ui.json">>).
 -define(MAX_BYTES, 5242880).
+%% The largest component that is installed: compiling takes a few hundred times the memory
+-define(MAX_SOURCE, 200000).
 -define(CACHE_TTL, 300).
 -define(LOCK_FILE, "lyn-ui.lock.json").
 
@@ -72,7 +74,8 @@ export(File, Meta) ->
     Names = [maps:get(name, C) || C <- maps:get(components, maps:get(meta, Compiled))],
     Names =:= [] andalso error({ui_kit, <<"No Lyn components found in ", (unicode:characters_to_binary(filename:basename(File)))/binary>>}),
     Name = file_name(maps:get(name, Meta, unicode:characters_to_binary(filename:basename(File, ".lyne")))),
-    #{
+    Needs = needs(Compiled),
+    (case Needs of [] -> #{}; _ -> #{<<"requires">> => Needs} end)#{
         <<"schema">> => ?SCHEMA,
         <<"name">> => Name,
         <<"version">> => maps:get(version, Meta, <<"1.0.0">>),
@@ -84,19 +87,26 @@ export(File, Meta) ->
         <<"source">> => Source
     }.
 
+%% The components that a file uses and doesn't have itself
+needs(#{meta := #{tags := Tags, components := Components}}) ->
+    Own = [N || #{name := Name} <- Components, N <- [Name, lyn_component_registry:to_pascal(Name)]],
+    lists:usort([T || {T, _} <- Tags, not lists:member(T, Own)]).
+
 %% Installs a bundle (its JSON text); the file's path
 install(Json, Cfg, Overwrite) ->
-    Bundle = case lyn_json:decode_safe(Json) of
+    Bundle = case lyn_json:within_depth(Json, 32) andalso lyn_json:decode_safe(Json) of
         {ok, B} when is_map(B) -> B;
         _ -> error({ui_kit, <<"Invalid .lyn-ui.json bundle: not a JSON object">>})
     end,
     maps:get(<<"schema">>, Bundle, undefined) =:= ?SCHEMA
         orelse error({ui_kit, <<"Unsupported UI bundle schema (expected ", ?SCHEMA/binary, ")">>}),
-    Name = file_name(maps:get(<<"name">>, Bundle, <<>>)),
-    Source = case maps:get(<<"source">>, Bundle, <<>>) of
-        S when is_binary(S), S =/= <<>> -> S;
-        _ -> error({ui_kit, <<"UI bundle is missing component source">>})
-    end,
+    [Name0, Source] = [case maps:get(K, Bundle, null) of
+                           null -> <<>>;
+                           V when is_binary(V) -> V;
+                           _ -> error({ui_kit, <<"The UI bundle's \"", K/binary, "\" must be text">>})
+                       end || K <- [<<"name">>, <<"source">>]],
+    Name = file_name(Name0),
+    Source =:= <<>> andalso error({ui_kit, <<"UI bundle is missing component source">>}),
     write_component(Name, Source, Cfg, Overwrite).
 
 write_component(Name0, Source0, Cfg, Overwrite) ->
@@ -104,10 +114,17 @@ write_component(Name0, Source0, Cfg, Overwrite) ->
     Source = without_module_line(Source0),
     Dir = components_dir(Cfg),
     Path = filename:join(Dir, unicode:characters_to_list(Name) ++ ".lyne"),
+    byte_size(Source) > ?MAX_SOURCE andalso
+        error({ui_kit, <<Name/binary, " is larger than 200,000 bytes, the most a component to install may have">>}),
     %% It has to compile before it goes into the app
-    try lyn_file_compiler:compile_source(Source, #{file => unicode:characters_to_binary(Path), root => Cfg#lyn_config.root})
+    Compiled = try lyn_file_compiler:compile_source(Source, #{file => unicode:characters_to_binary(Path), root => Cfg#lyn_config.root})
     catch throw:{lyn_compile_error, Err} ->
         error({ui_kit, <<"The component doesn't compile: ", (lyn_compile_error:format(Err))/binary>>})
+    end,
+    case [N || N <- needs(Compiled), lyn_component_registry:get(N) =:= undefined, not installed(Cfg, N)] of
+        [] -> ok;
+        Missing -> error({ui_kit, iolist_to_binary([Name, <<" needs ">>, lists:join(<<", ">>, Missing),
+                                                    <<", which this project doesn't have: install that first">>])})
     end,
     case file:read_link_info(Path) of
         {ok, #file_info{type = symlink}} -> error({ui_kit, <<(unicode:characters_to_binary(Path))/binary, " is a symbolic link; not writing through it">>});
@@ -168,7 +185,7 @@ remote_list(Repo0, Branch0, CacheDir, Refresh) ->
             case file:read_file_info(CacheFile, [{time, posix}]) of
                 {ok, #file_info{mtime = M}} when Now - M < ?CACHE_TTL ->
                     case file:read_file(CacheFile) of
-                        {ok, Bin} -> case lyn_json:decode_safe(Bin) of {ok, #{<<"items">> := _} = D0} -> D0#{<<"cached">> => true}; _ -> none end;
+                        {ok, Bin} -> case lyn_json:decode_safe(Bin) of {ok, #{<<"items">> := L} = D0} when is_list(L) -> D0#{<<"cached">> => true}; _ -> none end;
                         _ -> none
                     end;
                 _ -> none
@@ -211,17 +228,18 @@ registry_item(#{<<"file">> := File0} = E, Repo, Commit) when is_binary(File0) ->
             end,
             Contrib = case maps:get(<<"contributor">>, E, #{}) of C when is_map(C) -> C; _ -> #{} end,
             Owner = hd(binary:split(Repo, <<"/">>)),
-            %% (null is the same as leaving a key out)
-            Get = fun(M, K, Default) -> case maps:get(K, M, null) of null -> Default; Given -> Given end end,
+            %% (what isn't text or a number is as if it weren't there; the first one that is counts)
+            Text = fun(Values, Default) -> hd([T || V <- Values, T <- [said(V)], T =/= none] ++ [Default]) end,
+            From = fun(M, K) -> maps:get(K, M, null) end,
             #{
-                <<"name">> => to_text(Get(E, <<"name">>, base_name(File))),
-                <<"version">> => to_text(Get(E, <<"version">>, <<"1.0.0">>)),
-                <<"description">> => to_text(Get(E, <<"description">>, <<>>)),
-                <<"category">> => to_text(Get(E, <<"category">>, <<"General">>)),
-                <<"author">> => to_text(Get(Contrib, <<"name">>, Get(E, <<"author">>, Owner))),
-                <<"website">> => http_url(Get(Contrib, <<"website">>, Get(E, <<"website">>, <<>>))),
-                <<"contributedAt">> => to_text(Get(Contrib, <<"date">>, Get(E, <<"contributedAt">>, Get(E, <<"date">>, <<>>)))),
-                <<"tags">> => [to_text(T) || T <- case maps:get(<<"tags">>, E, []) of L when is_list(L) -> L; _ -> [] end],
+                <<"name">> => Text([From(E, <<"name">>)], base_name(File)),
+                <<"version">> => Text([From(E, <<"version">>)], <<"1.0.0">>),
+                <<"description">> => Text([From(E, <<"description">>)], <<>>),
+                <<"category">> => Text([From(E, <<"category">>)], <<"General">>),
+                <<"author">> => Text([From(Contrib, <<"name">>), From(E, <<"author">>)], Owner),
+                <<"website">> => http_url(Text([From(Contrib, <<"website">>), From(E, <<"website">>)], <<>>)),
+                <<"contributedAt">> => Text([From(Contrib, <<"date">>), From(E, <<"contributedAt">>), From(E, <<"date">>)], <<>>),
+                <<"tags">> => [T || V <- case From(E, <<"tags">>) of L when is_list(L) -> L; _ -> [] end, T <- [said(V)], T =/= none, T =/= <<>>],
                 <<"file">> => File,
                 <<"demo">> => Asset(<<"demo">>),
                 <<"docs">> => Asset(<<"docs">>),
@@ -232,6 +250,11 @@ registry_item(#{<<"file">> := File0} = E, Repo, Commit) when is_binary(File0) ->
             }
     end;
 registry_item(_, _, _) -> skip.
+
+said(V) when is_binary(V) -> V;
+said(V) when is_integer(V) -> integer_to_binary(V);
+said(V) when is_float(V) -> float_to_binary(V, [short]);
+said(_) -> none.
 
 tree_list(Repo, Branch, Commit) ->
     case fetch(<<"https://api.github.com/repos/", Repo/binary, "/git/trees/", Commit/binary, "?recursive=1">>) of
@@ -256,8 +279,10 @@ tree_list(Repo, Branch, Commit) ->
                         Dir = filename:dirname(F),
                         Cat = case Dir of <<".">> -> <<"General">>; _ -> titlecase(filename:basename(Dir)) end,
                         #{<<"name">> => base_name(F), <<"version">> => <<"1.0.0">>, <<"description">> => <<"Component from ", Repo/binary, " (", F/binary, ")">>,
-                          <<"category">> => Cat, <<"author">> => Owner, <<"tags">> => [string:lowercase(Cat), kind_tag(F)], <<"file">> => F,
-                          <<"demo">> => null, <<"docs">> => null, <<"faq">> => null, <<"kind">> => kind(F)}
+                          <<"category">> => Cat, <<"author">> => Owner, <<"website">> => <<"https://github.com/", Owner/binary>>,
+                          <<"contributedAt">> => <<>>, <<"tags">> => [string:lowercase(Cat), kind_tag(F)], <<"file">> => F,
+                          <<"demo">> => null, <<"docs">> => null, <<"faq">> => null, <<"image">> => null, <<"imageUrl">> => null,
+                          <<"kind">> => kind(F)}
                     end || F <- lists:reverse(Standalone)],
             finalize(Repo, Branch, <<"github-tree">>, Items, Commit);
         {S, _} -> error({ui_kit, iolist_to_binary(io_lib:format("Could not query GitHub repository ~ts (HTTP ~p)", [Repo, S]))})
@@ -317,7 +342,7 @@ remote_preview(File0, Repo0, Branch0) ->
         C -> C
     end,
     Url = raw_url(Repo, Commit, File),
-    Body = case fetch(Url) of
+    Body = case file_at(Url, Repo, Commit, File) of
         {200, B} -> B;
         {S, _} -> error({ui_kit, iolist_to_binary(io_lib:format("Could not fetch ~ts from ~ts (HTTP ~p)", [File, Repo, S]))})
     end,
@@ -335,6 +360,20 @@ remote_preview(File0, Repo0, Branch0) ->
             Pinned#{<<"file">> => File, <<"kind">> => K, <<"source">> => Body, <<"bundle">> => null}
     end.
 
+%% (when raw.githubusercontent.com has trouble, GitHub's own API has the file too)
+file_at(Url, Repo, Commit, File) ->
+    case fetch(Url) of
+        {S, _} = Failed when S >= 500 ->
+            Api = [<<"https://api.github.com/repos/">>, Repo, <<"/contents/">>, url_path(File), <<"?ref=">>, Commit],
+            try
+                {200, Json} = fetch(iolist_to_binary(Api)),
+                {ok, #{<<"content">> := Content}} = lyn_json:decode_safe(Json),
+                {200, base64:decode(Content)}
+            catch _:_ -> Failed
+            end;
+        Answer -> Answer
+    end.
+
 %% Installs the file as it is at `Commit` (or where the branch points now); checks it against lyn-ui.lock.json
 remote_install(File0, Repo, Branch, Commit, {Cfg, Overwrite}) ->
     File = string:trim(File0, leading, "/"),
@@ -343,11 +382,10 @@ remote_install(File0, Repo, Branch, Commit, {Cfg, Overwrite}) ->
     Preview = (remote_preview(File, Repo, Ref))#{<<"branch">> => valid_branch(Branch)},
     #{<<"repo">> := R, <<"commit">> := C, <<"sha256">> := Sha} = Preview,
     LockFile = filename:join(unicode:characters_to_list(Cfg#lyn_config.root), ?LOCK_FILE),
-    Lock = read_lock(LockFile),
     [error({ui_kit, <<File/binary, " from ", R/binary, "@", C/binary, " doesn't match the sha256 in lyn-ui.lock.json: the download was changed on the way, nothing was installed">>})
-     || E <- maps:values(maps:get(<<"components">>, Lock, #{})), is_map(E),
+     || E <- maps:values(maps:get(<<"components">>, read_lock(LockFile))), is_map(E),
         maps:get(<<"repo">>, E, undefined) =:= R, maps:get(<<"file">>, E, undefined) =:= File,
-        maps:get(<<"commit">>, E, undefined) =:= C, maps:get(<<"sourceSha256">>, E, Sha) =/= Sha],
+        maps:get(<<"commit">>, E, undefined) =:= C, maps:get(<<"sourceSha256">>, E, undefined) =/= Sha],
     Path = case maps:get(<<"kind">>, Preview) of
         <<"bundle">> -> install(maps:get(<<"raw">>, Preview), Cfg, Overwrite);
         _ -> write_component(base_name(File), maps:get(<<"source">>, Preview), Cfg, Overwrite)
@@ -359,14 +397,39 @@ remote_install(File0, Repo, Branch, Commit, {Cfg, Overwrite}) ->
         <<"sha256">> => binary:encode_hex(crypto:hash(sha256, Written), lowercase),
         <<"installedAt">> => list_to_binary(calendar:system_time_to_rfc3339(erlang:system_time(second), [{offset, "Z"}]))
     },
-    Components = maps:put(rel(Cfg, Path), Installed, maps:get(<<"components">>, Lock, #{})),
-    ok = file:write_file(LockFile, [lyn_json:encode_pretty(Lock#{<<"components">> => Components}), $\n]),
+    record(LockFile, rel(Cfg, Path), Installed, Cfg),
     Installed#{<<"path">> => Path}.
 
+%% Adds an entry to the lock file as it is now: another install may have added its own since this one read it. The
+%% file is replaced by a whole one, so nobody reads half of it.
+record(LockFile, Key, Entry, Cfg) ->
+    global:trans({{?MODULE, LockFile}, self()}, fun() ->
+        #{<<"components">> := Components} = Lock = read_lock(LockFile),
+        New = LockFile ++ "." ++ os:getpid() ++ ".tmp",
+        Text = [lyn_json:encode_pretty(Lock#{<<"components">> => Components#{Key => Entry}}), $\n],
+        Done = case file:write_file(New, Text) of
+            ok -> file:rename(New, LockFile);
+            Failed -> Failed
+        end,
+        case Done of
+            ok -> ok;
+            {error, Why} ->
+                _ = file:delete(New),
+                error({ui_kit, iolist_to_binary(["Installed ", Key, ", but could not write ", rel(Cfg, LockFile), ": ", file:format_error(Why)])})
+        end
+    end, [node()]).
+
+%% (never replaced when it can't be read: it is the record of what was installed)
 read_lock(File) ->
     case file:read_file(File) of
-        {ok, Bin} -> case lyn_json:decode_safe(Bin) of {ok, #{} = L} -> L; _ -> #{<<"components">> => #{}} end;
-        _ -> #{<<"components">> => #{}}
+        {ok, Bin} ->
+            case lyn_bytes:trim(Bin) =/= <<>> andalso lyn_json:decode_safe(Bin) of
+                {ok, #{<<"components">> := Components} = Lock} when is_map(Components) -> Lock#{<<"lockfileVersion">> => 1};
+                false -> #{<<"lockfileVersion">> => 1, <<"components">> => #{}};
+                _ -> error({ui_kit, <<?LOCK_FILE, " is not a Lyn UI lock file">>})
+            end;
+        {error, enoent} -> #{<<"lockfileVersion">> => 1, <<"components">> => #{}};
+        {error, Why} -> error({ui_kit, iolist_to_binary(["Cannot read ", ?LOCK_FILE, ": ", file:format_error(Why)])})
     end.
 
 resolve_commit(Repo, Branch) ->
@@ -416,8 +479,9 @@ fetch(Url) ->
     end.
 
 raw_url(Repo, Ref, File) ->
-    Parts = [uri_string:quote(P) || P <- binary:split(File, <<"/">>, [global])],
-    iolist_to_binary([<<"https://raw.githubusercontent.com/">>, Repo, $/, Ref, $/, lists:join(<<"/">>, Parts)]).
+    iolist_to_binary([<<"https://raw.githubusercontent.com/">>, Repo, $/, Ref, $/, url_path(File)]).
+
+url_path(File) -> lists:join(<<"/">>, [uri_string:quote(P) || P <- binary:split(File, <<"/">>, [global])]).
 
 valid_repo(Repo0) ->
     Repo = string:trim(to_text(Repo0)),

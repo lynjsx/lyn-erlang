@@ -3,8 +3,15 @@
 %% Studio's SQL Runner: is a statement a single read? A statement that isn't runs only when the developer ticks
 %% "Allow write queries". A read runs with `PRAGMA query_only` on, so that SQLite itself refuses a write that got
 %% past these rules. (The same rules as lyn-php's SqlGuard, for SQLite.)
+%%
+%% The app has one connection. query_only is on for this one statement only: a write of the app never meets it, and it
+%% can't stay on when the request that asked for the read is stopped (see lyn_sqlite_port).
 
--export([problem/1, select/1]).
+-export([problem/1, read/1, read/3]).
+
+%% As many rows as the page shows, and as long as a read may keep the app's own queries waiting
+-define(ROWS, 200).
+-define(READ_MS, 10000).
 
 -define(WORDS, [<<"INSERT">>, <<"UPDATE">>, <<"DELETE">>, <<"MERGE">>, <<"UPSERT">>, <<"CREATE">>, <<"DROP">>, <<"ALTER">>,
     <<"TRUNCATE">>, <<"RENAME">>, <<"ATTACH">>, <<"DETACH">>, <<"VACUUM">>, <<"REINDEX">>, <<"ANALYZE">>, <<"ANALYSE">>,
@@ -103,13 +110,10 @@ pragma_problem(Tokens0) ->
             end
     end.
 
-%% Runs a read with SQLite's query_only on
--spec select(binary()) -> [map()].
-select(Sql) ->
-    _ = lyn_db:exec_raw(<<"PRAGMA query_only = ON">>),
-    try lyn_db:query(Sql, [])
-    after _ = lyn_db:exec_raw(<<"PRAGMA query_only = OFF">>)
-    end.
+%% Runs a read: its first rows, and how many there are
+-spec read(binary()) -> #{rows := [map()], count := non_neg_integer()}.
+read(Sql) -> read(Sql, ?ROWS, ?READ_MS).
+read(Sql, Keep, Ms) -> lyn_db:read(Sql, Keep, Ms).
 
 tokens(Sql) ->
     case {binary:match(Sql, <<0>>), unicode:characters_to_binary(Sql)} of

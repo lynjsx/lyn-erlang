@@ -14,6 +14,7 @@
     compile_and_load/2,
     load_compiled/1,
     beam/1,
+    forms/1,
     derive_module_name/2
 ]).
 
@@ -119,21 +120,23 @@ load_compiled(#{file := File} = Compiled) ->
     load_beam(Mod, File, Bin).
 
 %% The compiled file as Erlang bytecode
-beam(#{erl_code := ErlCode, file := File}) ->
+beam(#{file := File} = Compiled) ->
+    case compile:forms(forms(Compiled), [return_errors, return_warnings, nowarn_unused_vars, nowarn_unused_function, nowarn_shadow_vars]) of
+        {ok, Mod, Bin} ->
+            {Mod, Bin};
+        {ok, Mod, Bin, _Warns} ->
+            {Mod, Bin};
+        {error, Errors, _Warns} ->
+            Msg = format_compile_errors(Errors),
+            lyn_compile_error:raise(Msg, File, 1, 1)
+    end.
+
+%% The compiled file as Erlang's abstract code
+forms(#{erl_code := ErlCode, file := File}) ->
     Str = unicode:characters_to_list(ErlCode, utf8),
     case erl_scan:string(Str, 1) of
         {ok, Tokens, _} ->
-            FormToks = split_forms(Tokens),
-            Forms = [parse_generated_form(FT, File, ErlCode) || FT <- FormToks],
-            case compile:forms(Forms, [return_errors, return_warnings, nowarn_unused_vars, nowarn_unused_function, nowarn_shadow_vars]) of
-                {ok, Mod, Bin} ->
-                    {Mod, Bin};
-                {ok, Mod, Bin, _Warns} ->
-                    {Mod, Bin};
-                {error, Errors, _Warns} ->
-                    Msg = format_compile_errors(Errors),
-                    lyn_compile_error:raise(Msg, File, 1, 1)
-            end;
+            [parse_generated_form(FT, File, ErlCode) || FT <- split_forms(Tokens)];
         {error, {Loc, Mod, Err}, _} ->
             lyn_compile_error:raise(
                 iolist_to_binary(io_lib:format("Generated Erlang scan error (~p): ~s", [Loc, Mod:format_error(Err)])),
@@ -1192,7 +1195,13 @@ format_guards(Guards) ->
         || Ands <- Guards
     ])).
 
-%% (the source of the module is UTF-8)
+%% (the source of the module is UTF-8). Bytes past ASCII are written as numbers: `~p` writes those of "é" as the text "Ã©",
+%% and as text they would be encoded once more.
+io_lib_bin(Term) when is_binary(Term) ->
+    case << <<B>> || <<B>> <= Term, B > 126 >> of
+        <<>> -> unicode:characters_to_binary(io_lib:format("~p", [Term]));
+        _ -> iolist_to_binary([<<"<<">>, lists:join($,, [integer_to_list(B) || <<B>> <= Term]), <<">>">>])
+    end;
 io_lib_bin(Term) ->
     unicode:characters_to_binary(io_lib:format("~p", [Term])).
 

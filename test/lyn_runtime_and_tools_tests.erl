@@ -200,7 +200,14 @@ launcher_test_() ->
             Has("lyn.json is not a JSON object", Broken),
             Has("exit 1", Broken),
             ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{\"port\": \"http\"}">>),
-            Has("lyn.json: \"port\" is a port number (1-65535)", Run("serve")),
+            %% One key with a wrong value: named, and neither checked nor built until it is right
+            WrongKey = Run("check"),
+            Has("lyn.json: \"port\" is a port number (1-65535)", WrongKey),
+            Has("exit 1", WrongKey),
+            NotBuilt = Run("build"),
+            Has("not built: lyn.json: \"port\" is a port number (1-65535)", NotBuilt),
+            Has("exit 1", NotBuilt),
+            ?assertNot(filelib:is_file(filename:join(Dir, "dist"))),
             ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
             Has("letters, digits and _", In("make:page ../../x")),
             %% A port that is taken: said so, nothing started

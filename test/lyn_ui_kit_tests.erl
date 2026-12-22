@@ -85,12 +85,20 @@ add_and_names_test() ->
 
 bundles_test() ->
     with_app(fun(Cfg, Dir) ->
-        Bad = fun(Json) -> err(fun() -> lyn_ui_kit:install(Json, Cfg, false) end) end,
+        Bad = fun(Json) -> err(fun() -> lyn_ui_kit:install(iolist_to_binary(Json), Cfg, false) end) end,
         ?assertEqual(<<"Invalid .lyn-ui.json bundle: not a JSON object">>, Bad(<<"[1]">>)),
         ?assertEqual(<<"Invalid .lyn-ui.json bundle: not a JSON object">>, Bad(<<"{">>)),
         ?assertEqual(<<"Unsupported UI bundle schema (expected lyn-ui/v1)">>, Bad(<<"{\"schema\": \"lyn-ui/v2\"}">>)),
         ?assertEqual(<<"UI bundle is missing component source">>, Bad(<<"{\"schema\": \"lyn-ui/v1\", \"name\": \"x\"}">>)),
-        ?assertEqual(<<"UI bundle is missing component source">>, Bad(<<"{\"schema\": \"lyn-ui/v1\", \"name\": \"x\", \"source\": 5}">>)),
+        ?assertEqual(<<"The UI bundle's \"source\" must be text">>, Bad(<<"{\"schema\": \"lyn-ui/v1\", \"name\": \"x\", \"source\": 5}">>)),
+        ?assertEqual(<<"The UI bundle's \"name\" must be text">>, Bad(<<"{\"schema\": \"lyn-ui/v1\", \"name\": [\"x\"], \"source\": \"y\"}">>)),
+        ?assertEqual(<<"Invalid component name: ''">>, Bad(<<"{\"schema\": \"lyn-ui/v1\", \"source\": \"y\"}">>)),
+        ?assertEqual(<<"Invalid .lyn-ui.json bundle: not a JSON object">>, Bad([<<"{\"schema\": \"lyn-ui/v1\", \"x\": ">>, binary:copy(<<"[">>, 100000)])),
+        %% At most 200,000 bytes: compiling takes a few hundred times the memory
+        Sized = fun(N) -> <<?COMPONENT/binary, "%", (binary:copy(<<"x">>, N - byte_size(?COMPONENT) - 2))/binary, "\n">> end,
+        Bundled = fun(N) -> lyn_json:encode(#{<<"schema">> => <<"lyn-ui/v1">>, <<"name">> => <<"big">>, <<"source">> => Sized(N)}) end,
+        ?assertEqual(<<"big is larger than 200,000 bytes, the most a component to install may have">>, Bad(Bundled(200001))),
+        ?assertEqual(200000, filelib:file_size(lyn_ui_kit:install(Bundled(200000), Cfg, false))),
         ?assertMatch(<<"The component doesn't compile: ", _/binary>>,
                      Bad(<<"{\"schema\": \"lyn-ui/v1\", \"name\": \"x\", \"source\": \"-component.\\nx() -> <div>.\"}">>)),
         %% Its -module line goes: the module comes from where it lies
@@ -121,8 +129,8 @@ bundles_test() ->
 registry_test() ->
     with_app(fun(Cfg, Dir) ->
         Registry = #{<<"components">> => [
-            #{<<"name">> => <<"Badge">>, <<"file">> => <<"/badge.lyne">>, <<"version">> => 2, <<"category">> => "Display",
-              <<"tags">> => [<<"UI">>, <<" ">>, ok], <<"demo">> => <<"badge.demo.lyne">>, <<"docs">> => <<"README.md">>, <<"faq">> => <<"../x.md">>,
+            #{<<"name">> => <<"Badge">>, <<"file">> => <<"/badge.lyne">>, <<"version">> => 2, <<"category">> => <<"Display">>,
+              <<"tags">> => [<<"UI">>, <<" ">>, <<>>, true, #{<<"a">> => 1}, 7], <<"demo">> => <<"badge.demo.lyne">>, <<"docs">> => <<"README.md">>, <<"faq">> => <<"../x.md">>,
               <<"image">> => <<"shots/badge.PNG">>, <<"website">> => <<"https://example.com">>,
               <<"contributor">> => #{<<"name">> => <<"Ann">>, <<"date">> => <<"2026-01-01">>}},
             #{<<"file">> => <<"bundles/card.lyn-ui.json">>, <<"image">> => <<"card.exe">>, <<"website">> => <<"javascript:alert(1)">>,
@@ -130,7 +138,8 @@ registry_test() ->
             #{<<"file">> => <<"notes.txt">>},
             #{<<"file">> => 5},
             <<"not a map">>,
-            #{<<"file">> => <<"odd.lyne">>, <<"website">> => 5, <<"name">> => 3.5}
+            #{<<"file">> => <<"odd.lyne">>, <<"website">> => 5, <<"name">> => 3.5, <<"category">> => true, <<"description">> => [<<"a">>],
+              <<"contributor">> => #{<<"date">> => []}, <<"date">> => <<"2026-02-02">>}
         ]},
         Count = github(#{<<"registry.json">> => lyn_json:encode(Registry)}),
         Cache = filename:join(Dir, "cache"),
@@ -142,12 +151,13 @@ registry_test() ->
                        <<"author">> := <<"Ann">>, <<"contributedAt">> := <<"2026-01-01">>, <<"website">> := <<"https://example.com">>,
                        <<"demo">> := <<"badge.demo.lyne">>, <<"docs">> := <<"README.md">>, <<"faq">> := null, <<"image">> := <<"shots/badge.PNG">>,
                        <<"imageUrl">> := <<"https://raw.githubusercontent.com/someone/kit/", ?SHA_S, "/shots/badge.PNG">>,
-                       <<"tags">> := [<<"UI">>, <<" ">>, <<"ok">>], <<"kind">> := <<"lyn">>}, Badge),
+                       <<"tags">> := [<<"UI">>, <<" ">>, <<"7">>], <<"kind">> := <<"lyn">>}, Badge),
         ?assertMatch(#{<<"name">> := <<"card">>, <<"kind">> := <<"bundle">>, <<"image">> := null, <<"imageUrl">> := null, <<"website">> := null,
                        <<"author">> := <<"7">>, <<"tags">> := [], <<"category">> := <<"General">>}, Card),
-        ?assertMatch(#{<<"name">> := <<>>, <<"website">> := null}, Odd),
+        ?assertMatch(#{<<"name">> := <<"3.5">>, <<"website">> := null, <<"category">> := <<"General">>, <<"description">> := <<>>,
+                       <<"contributedAt">> := <<"2026-02-02">>, <<"version">> := <<"1.0.0">>}, Odd),
         ?assertEqual([<<"Display">>, <<"General">>], maps:get(<<"categories">>, L)),
-        ?assertEqual([<<"ok">>, <<"ui">>], maps:get(<<"tags">>, L)),
+        ?assertEqual([<<"7">>, <<"ui">>], maps:get(<<"tags">>, L)),
         %% Asked again within five minutes: from the cache, without GitHub
         Before = asked(Count),
         ?assertMatch(#{<<"cached">> := true, <<"items">> := [_, _, _]}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, false)),
@@ -166,11 +176,11 @@ registry_test() ->
         ?assertMatch(#{<<"items">> := [#{<<"file">> := <<"a.lyne">>}]}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
         github(#{<<"registry.json">> => <<"{\"components\": 5}">>}),
         ?assertMatch(#{<<"items">> := [], <<"empty">> := true}, lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
-        %% null is the same as leaving a key out; true and numbers are text
+        %% null, true and lists are as if the key weren't there; numbers are text
         github(#{<<"registry.json">> => <<"[{\"file\": \"nulls.lyne\", \"name\": null, \"version\": true, \"category\": null,"
                                            " \"author\": null, \"description\": null, \"date\": null, \"website\": null,"
                                            " \"contributor\": {\"name\": null, \"date\": 20260101}}]">>}),
-        ?assertMatch(#{<<"items">> := [#{<<"name">> := <<"nulls">>, <<"version">> := <<"true">>, <<"category">> := <<"General">>,
+        ?assertMatch(#{<<"items">> := [#{<<"name">> := <<"nulls">>, <<"version">> := <<"1.0.0">>, <<"category">> := <<"General">>,
                                          <<"author">> := <<"someone">>, <<"description">> := <<>>, <<"contributedAt">> := <<"20260101">>,
                                          <<"website">> := null}]},
                      lyn_ui_kit:remote_list(<<"someone/kit">>, <<"main">>, Cache, true)),
@@ -222,6 +232,11 @@ tree_test() ->
         ?assertMatch(#{<<"category">> := <<"Bundles">>, <<"kind">> := <<"bundle">>, <<"tags">> := [<<"bundles">>, <<"bundle">>]}, Card),
         ?assertMatch(#{<<"category">> := <<"Forms">>, <<"kind">> := <<"lyn">>}, Input),
         ?assertMatch(#{<<"category">> := <<"General">>, <<"file">> := <<"loose.lyne">>}, Loose),
+        %% Every item has every field, whatever it was found by
+        Fields = lists:sort([<<"name">>, <<"version">>, <<"description">>, <<"category">>, <<"author">>, <<"website">>, <<"contributedAt">>, <<"tags">>,
+                             <<"file">>, <<"demo">>, <<"docs">>, <<"faq">>, <<"image">>, <<"imageUrl">>, <<"kind">>]),
+        [?assertEqual({N, Fields}, {N, lists:sort(maps:keys(I))}) || #{<<"name">> := N} = I <- Items],
+        ?assertMatch(#{<<"website">> := <<"https://github.com/someone">>, <<"contributedAt">> := <<>>, <<"image">> := null, <<"imageUrl">> := null}, Loose),
         %% No tree (an empty repository), an answer that isn't a tree, an error
         github(#{}, {409, <<"Git Repository is empty.">>}),
         ?assertMatch(#{<<"items">> := [], <<"empty">> := true, <<"source">> := <<"github">>},
@@ -323,9 +338,68 @@ install_test() ->
         ok = file:delete(filename:join([Dir, "ui", "components", "badge.lyne"])),
         ?assertMatch(<<"badge.lyne from someone/kit@", _/binary>>, err(fun() -> I(<<"badge.lyne">>, ?SHA, true) end)),
         ?assertNot(filelib:is_file(filename:join([Dir, "ui", "components", "badge.lyne"]))),
-        %% A lock file that isn't JSON starts over
-        ok = file:write_file(filename:join(Dir, "lyn-ui.lock.json"), <<"<<junk>>">>),
+        %% A lock file that can't be read is the record of what was installed: never overwritten, and nothing installed
+        LockFile = filename:join(Dir, "lyn-ui.lock.json"),
+        [begin
+             ok = file:write_file(LockFile, Junk),
+             ?assertEqual({Junk, <<"lyn-ui.lock.json is not a Lyn UI lock file">>}, {Junk, err(fun() -> I(<<"badge.lyne">>, ?SHA, true) end)}),
+             ?assertEqual({ok, Junk}, file:read_file(LockFile)),
+             ?assertNot(filelib:is_file(filename:join([Dir, "ui", "components", "badge.lyne"])))
+         end || Junk <- [<<"<<junk>>">>, <<"[]">>, <<"{}">>, <<"{\"components\": []}">>, <<"{\"components\": {}">>]],
+        ok = file:delete(LockFile),
+        ok = file:make_dir(LockFile),
+        ?assertMatch(<<"Cannot read lyn-ui.lock.json: ", _/binary>>, err(fun() -> I(<<"badge.lyne">>, ?SHA, true) end)),
+        ok = file:del_dir(LockFile),
+        %% An empty one is a new one
+        ok = file:write_file(LockFile, <<"\n">>),
         ?assertMatch(#{<<"commit">> := ?SHA}, I(<<"badge.lyne">>, ?SHA, true)),
         ?assertMatch(#{<<"components">> := #{<<"ui/components/badge.lyne">> := _}},
                      lyn_json:decode(element(2, file:read_file(filename:join(Dir, "lyn-ui.lock.json")))))
+    end).
+
+%% Two installs at the same moment: both are in the lock file
+installs_at_once_test() ->
+    with_app(fun(Cfg, Dir) ->
+        Names = [<<"part", (integer_to_binary(N))/binary>> || N <- lists:seq(1, 12)],
+        github(maps:from_list([{<<N/binary, ".lyne">>, <<"-component.\n", N/binary, "() -> <i>x</i>.\n">>} || N <- Names])),
+        Self = self(),
+        [spawn(fun() ->
+             Self ! {done, try lyn_ui_kit:remote_install(<<N/binary, ".lyne">>, <<"someone/kit">>, <<"main">>, ?SHA, {Cfg, false}), ok catch C:R -> {C, R} end}
+         end) || N <- Names],
+        ?assertEqual([ok || _ <- Names], [receive {done, R} -> R after 30000 -> timeout end || _ <- Names]),
+        #{<<"components">> := Locked, <<"lockfileVersion">> := 1} = lyn_json:decode(element(2, file:read_file(filename:join(Dir, "lyn-ui.lock.json")))),
+        ?assertEqual(lists:sort([<<"ui/components/", N/binary, ".lyne">> || N <- Names]), lists:sort(maps:keys(Locked))),
+        ?assertEqual([], filelib:wildcard(filename:join(Dir, "*.tmp")))
+    end).
+
+%% A component that uses another one: the bundle says so, and an install without it says what is missing
+requires_test() ->
+    with_app(fun(Cfg, Dir) ->
+        lyn_component_registry:clear(),
+        Card = filename:join([Dir, "ui", "components", "card.lyne"]),
+        ok = filelib:ensure_dir(Card),
+        ok = file:write_file(Card, <<"-component.\ncard() -> <div><Badge label=\"a\" /><Frame /></div>.\n\n-component.\nframe() -> <hr />.\n">>),
+        Bundle = lyn_ui_kit:export(Card, #{}),
+        ?assertMatch(#{<<"requires">> := [<<"Badge">>], <<"components">> := [<<"card">>, <<"frame">>]}, Bundle),
+        ok = file:delete(Card),
+        Install = fun() -> lyn_ui_kit:install(lyn_json:encode(Bundle), Cfg, false) end,
+        ?assertEqual(<<"card needs Badge, which this project doesn't have: install that first">>, err(Install)),
+        ?assertNot(filelib:is_file(Card)),
+        ok = file:write_file(filename:join([Dir, "ui", "components", "badge.lyne"]), ?COMPONENT),
+        ?assertEqual(Card, Install()),
+        ?assertNot(maps:is_key(<<"requires">>, lyn_ui_kit:export(filename:join([Dir, "ui", "components", "badge.lyne"]), #{})))
+    end).
+
+%% raw.githubusercontent.com in trouble: the file from GitHub's API; both in trouble: the first answer's error
+raw_server_down_test() ->
+    with_app(fun(_Cfg, _Dir) ->
+        Api = <<"https://api.github.com/repos/someone/kit/contents/a%20b/badge.lyne?ref=", ?SHA/binary>>,
+        Answer = fun(ApiAnswer) ->
+            lyn_ui_kit:set_fetcher(fun(U) -> case U of Api -> ApiAnswer; _ -> {503, <<"down">>} end end),
+            fun() -> lyn_ui_kit:remote_preview(<<"a b/badge.lyne">>, <<"someone/kit">>, ?SHA) end
+        end,
+        Good = Answer({200, lyn_json:encode(#{<<"content">> => <<(base64:encode(?COMPONENT))/binary, "\n">>})}),
+        ?assertMatch(#{<<"source">> := ?COMPONENT}, Good()),
+        [?assertEqual(<<"Could not fetch a b/badge.lyne from someone/kit (HTTP 503)">>, err(Answer(A)))
+         || A <- [{404, <<>>}, {200, <<"junk">>}, {200, <<"{\"content\": \"!!\"}">>}, {200, <<"{}">>}]]
     end).

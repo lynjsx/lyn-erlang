@@ -34,6 +34,7 @@
     set_user_loader/1,
     set_accounts_resolver/1,
     accounts/1,
+    find_account/2,
     impersonator_id/0,
     constant_time_eq/2
 ]).
@@ -299,7 +300,38 @@ accounts(Limit) ->
             catch _:_ -> []
             end
     end,
-    [maps:filter(fun(K, _) -> not secret_key(K) end, R) || R <- lists:sublist(Rows, Limit), is_map(R)].
+    [without_secrets(R) || R <- lists:sublist(Rows, Limit), is_map(R)].
+
+without_secrets(Row) -> maps:filter(fun(K, _) -> not secret_key(K) end, Row).
+
+%% The account with this id (or, when it is `null`, this email address), wherever accounts/1 gets them, or the one the
+%% user loader knows. `undefined` when there is none: nobody is made up from what was asked for.
+find_account(Id, Email) ->
+    Known = case lyn_state:get_global(auth, accounts_resolver) of
+        Fun when is_function(Fun, 1) -> [A || A <- accounts(1000000), is_account(A, Id, Email)];
+        _ -> [without_secrets(R) || R <- account_rows(Id, Email)]
+    end,
+    case Known of
+        [Account | _] -> Account;
+        [] when Id =:= null -> undefined;
+        [] -> find_user(Id)
+    end.
+
+is_account(Account, null, Email) ->
+    case maps:get(<<"email">>, Account, null) of
+        E when is_binary(E) -> string:lowercase(E) =:= string:lowercase(Email);
+        _ -> false
+    end;
+is_account(Account, Id, _) -> lyn_dev_json:same_id(maps:get(<<"id">>, Account, null), Id).
+
+%% (as text on both sides: SQLite would take '7x' for the number 7)
+account_rows(Id, Email) ->
+    {Where, Value} = case Id of
+        null -> {<<"LOWER(email) = LOWER(?)">>, Email};
+        N when is_integer(N) -> {<<"CAST(id AS TEXT) = ?">>, integer_to_binary(N)};
+        _ -> {<<"CAST(id AS TEXT) = ?">>, Id}
+    end,
+    try lyn_db:query(<<"SELECT * FROM users WHERE ", Where/binary, " LIMIT 1">>, [Value]) catch _:_ -> [] end.
 
 secret_key(K) ->
     re:run(to_bin(K), <<"pass(word|wd)?|secret|token|api_?key|_hash$|^hash$|salt|two_factor|otp">>, [caseless]) =/= nomatch.
@@ -459,7 +491,7 @@ resolve_user(Session, Req, Cfg) ->
             case lyn_request:header(Req, <<"authorization">>, <<>>) of
                 <<"Bearer ", Tok/binary>> ->
                     Key = lyn_config:key_for(Cfg, <<"access-token">>),
-                    case verify_token(string:trim(Tok), Key, #{typ => <<"access">>}) of
+                    case verify_token(lyn_bytes:trim(Tok), Key, #{typ => <<"access">>}) of
                         {ok, #{<<"sub">> := Sub} = Claims} when Sub =/= null -> load_user(Claims#{<<"id">> => Sub});
                         _ -> undefined
                     end;

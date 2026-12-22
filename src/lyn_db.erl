@@ -14,6 +14,7 @@
     is_connected/0,
     query/1, query/2, query/3,
     query_one/1, query_one/2,
+    read/3,
     execute/1, execute/2, execute/3,
     exec_raw/1, exec_raw/2,
     insert_get_id/2,
@@ -120,6 +121,16 @@ query_one(Sql, Bindings) ->
     case query(Sql, Bindings) of
         [First | _] -> First;
         [] -> undefined
+    end.
+
+%% For Studio's SQL Runner: one statement that only reads (SQLite refuses it when it writes, whatever it looks like).
+%% Keeps `Keep` rows, counts the others, and stops after `Ms`.
+-spec read(iodata(), non_neg_integer(), pos_integer()) -> #{rows := [map()], count := non_neg_integer()}.
+read(Sql0, Keep, Ms) ->
+    Sql = to_bin(Sql0),
+    case lyn_sqlite_port:read(connection(default), Sql, Keep, Ms) of
+        {ok, #{rows := Rows, changes := Count}} -> #{rows => Rows, count => Count};
+        {error, {Code, Msg}} -> error({sql_error, Code, Msg, Sql})
     end.
 
 execute(Sql) -> execute(Sql, []).

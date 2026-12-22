@@ -4,11 +4,16 @@
 %% Zero-dependency SQLite 3 Port Driver GenServer speaking 4-byte length-prefixed
 %% binary frames (`{packet, 4}`) to `priv/lyn_sqlite_port`.
 %% Serializes transactions per owner process and rolls back automatically on crash.
+%%
+%% How long a query may run is decided in that program, which stops it (`query_ms` in start_link/1, 30 seconds unless
+%% set). This process always waits for the answer: if it gave up first, the late one would answer the next query,
+%% and one visitor would get another one's rows.
 
 -export([
     start_link/1,
     exec_raw/2,
     query/2, query/3,
+    read/4,
     begin_tx/2,
     finish_tx/2,
     close/1,
@@ -19,6 +24,7 @@
 -define(OP_EXEC_RAW, 2).
 -define(OP_QUERY, 3).
 -define(OP_CLOSE, 4).
+-define(OP_READ, 5).
 
 -define(TYPE_NULL, 0).
 -define(TYPE_INT, 1).
@@ -27,6 +33,7 @@
 -define(TYPE_BLOB, 4).
 
 -define(MAX_WAIT, 30000).
+-define(QUERY_MS, 30000).
 
 start_link(Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
@@ -37,8 +44,16 @@ exec_raw(Pid, Sql) ->
 query(Pid, Sql) ->
     query(Pid, Sql, []).
 
+%% The values are encoded here, in the caller: one that SQLite has no type for is this caller's mistake, and mustn't
+%% stop the connection that everyone uses
 query(Pid, Sql, Bindings) ->
-    gen_server:call(Pid, {{query, to_bin(Sql), Bindings}, self()}, infinity).
+    Values = [encode_binding(B) || B <- Bindings],
+    gen_server:call(Pid, {{query, to_bin(Sql), length(Values), Values}, self()}, infinity).
+
+%% One statement that only reads: SQLite refuses it if it writes. The first `Keep` rows, how many there are in all
+%% (`changes`), and an error when it runs longer than `Ms`.
+read(Pid, Sql, Keep, Ms) ->
+    gen_server:call(Pid, {{read, to_bin(Sql), Keep, Ms}, self()}, infinity).
 
 begin_tx(Pid, Sql) ->
     gen_server:call(Pid, {{begin_tx, to_bin(Sql)}, self()}, infinity).
@@ -67,7 +82,7 @@ init(Opts) ->
     case send_and_recv(Port, Frame) of
         {ok, _} ->
             _ = send_and_recv(Port, raw_frame(<<"PRAGMA foreign_keys = ON;">>)),
-            {ok, #{port => Port, path => Path, owner => undefined, waiting => queue:new()}};
+            {ok, #{port => Port, path => Path, owner => undefined, waiting => queue:new(), query_ms => maps:get(query_ms, Opts, ?QUERY_MS)}};
         {error, Reason} ->
             safe_close_port(Port),
             {stop, Reason}
@@ -130,14 +145,16 @@ drain_waiting(State) ->
 
 run_op({exec_raw, Sql}, _Pid, #{port := Port} = State) ->
     {send_and_recv(Port, raw_frame(Sql)), State};
-run_op({query, Sql, Bindings}, _Pid, #{port := Port} = State) ->
+run_op({query, Sql, Count, Values}, _Pid, #{port := Port, query_ms := Ms} = State) ->
     Frame = iolist_to_binary([
-        <<?OP_QUERY, (byte_size(Sql)):32/big-unsigned>>,
+        <<?OP_QUERY, Ms:32/big-unsigned, (byte_size(Sql)):32/big-unsigned>>,
         Sql,
-        <<(length(Bindings)):32/big-unsigned>>,
-        [encode_binding(B) || B <- Bindings]
+        <<Count:32/big-unsigned>>,
+        Values
     ]),
     {send_and_recv(Port, Frame), State};
+run_op({read, Sql, Keep, Ms}, _Pid, #{port := Port} = State) ->
+    {send_and_recv(Port, <<?OP_READ, Keep:32/big-unsigned, Ms:32/big-unsigned, (byte_size(Sql)):32/big-unsigned, Sql/binary>>), State};
 run_op({begin_tx, Sql}, Pid, #{port := Port, owner := undefined} = State) ->
     case send_and_recv(Port, raw_frame(Sql)) of
         {ok, _} = Ok ->
@@ -170,8 +187,6 @@ send_and_recv(Port, Frame) ->
             decode_response(Resp);
         {Port, {exit_status, Status}} ->
             {error, {Status, iolist_to_binary(io_lib:format("SQLite port exited with status ~p", [Status]))}}
-    after 30000 ->
-        {error, {-1, <<"SQLite port query timed out">>}}
     end.
 
 encode_binding(undefined) -> <<?TYPE_NULL>>;
@@ -179,7 +194,9 @@ encode_binding(nil) -> <<?TYPE_NULL>>;
 encode_binding(null) -> <<?TYPE_NULL>>;
 encode_binding(true) -> <<?TYPE_INT, 1:64/big-signed>>;
 encode_binding(false) -> <<?TYPE_INT, 0:64/big-signed>>;
-encode_binding(I) when is_integer(I) -> <<?TYPE_INT, I:64/big-signed>>;
+encode_binding(I) when is_integer(I), I >= -16#8000000000000000, I =< 16#7FFFFFFFFFFFFFFF -> <<?TYPE_INT, I:64/big-signed>>;
+%% More than 64 bits: as text, as SQLite keeps such a number. Its last 64 bits would be another row's id.
+encode_binding(I) when is_integer(I) -> encode_binding(integer_to_binary(I));
 encode_binding(F) when is_float(F) -> <<?TYPE_FLOAT, F:64/big-float>>;
 encode_binding({blob, B}) when is_binary(B) -> <<?TYPE_BLOB, (byte_size(B)):32/big-unsigned, B/binary>>;
 encode_binding(B) when is_binary(B) -> <<?TYPE_TEXT, (byte_size(B)):32/big-unsigned, B/binary>>;
@@ -218,6 +235,9 @@ decode_row_cols([Col | Cols], Rest0, Map) ->
 decode_val(<<?TYPE_NULL, Rest/binary>>) -> {undefined, Rest};
 decode_val(<<?TYPE_INT, V:64/big-signed, Rest/binary>>) -> {V, Rest};
 decode_val(<<?TYPE_FLOAT, V:64/big-float, Rest/binary>>) -> {V, Rest};
+%% (Erlang has no float for infinity: SELECT 9e999. SQLite makes NULL of what isn't a number.)
+decode_val(<<?TYPE_FLOAT, 0:1, _:63, Rest/binary>>) -> {<<"Infinity">>, Rest};
+decode_val(<<?TYPE_FLOAT, 1:1, _:63, Rest/binary>>) -> {<<"-Infinity">>, Rest};
 decode_val(<<?TYPE_TEXT, Len:32/big-unsigned, S:Len/binary, Rest/binary>>) -> {S, Rest};
 decode_val(<<?TYPE_BLOB, Len:32/big-unsigned, B:Len/binary, Rest/binary>>) -> {B, Rest}.
 

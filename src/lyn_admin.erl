@@ -200,12 +200,11 @@ route2(Sub, IsApi, #lyn_req{method = M} = Req, Project) ->
 
 %% X-Lyn-Admin: 1, and nothing saying another site sent it
 admin_call_problem(Req) ->
-    Site = string:lowercase(string:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))),
     case lyn_request:header(Req, ?HEADER, <<>>) of
         <<"1">> ->
-            case maps:is_key(<<"sec-fetch-site">>, Req#lyn_req.headers) andalso Site =/= <<"same-origin">> andalso Site =/= <<"none">> of
-                true -> {refused, fail(403, <<"Cross-site requests to Lyn Admin are not allowed">>)};
-                false ->
+            case lyn_devguard:own_page(Req) of
+                false -> {refused, fail(403, <<"Cross-site requests to Lyn Admin are not allowed">>)};
+                true ->
                     case lyn_devguard:origin_problem(Req) of
                         true -> {refused, fail(403, <<"Cross-origin requests to Lyn Admin are not allowed">>)};
                         false -> ok

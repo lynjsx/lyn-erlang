@@ -11,7 +11,7 @@
 
 -include("lyn.hrl").
 
--export([host_name/1, host_header/1, allowed_hosts/2, host_problem/3, origin_problem/1, cross_site/1,
+-export([host_name/1, host_header/1, allowed_hosts/2, host_problem/3, origin_problem/1, cross_site/1, fetch_site/1, own_page/1,
          loopback/1, is_ip/1, local/1, remote_header/1, reason/1, local_host/1, asks_for_this_computer/1,
          header_name/1, names_address/1]).
 
@@ -53,7 +53,7 @@ remote_header(#lyn_req{headers = Headers} = Req) ->
 
 first_remote([], _Host) -> undefined;
 first_remote([{_, _, Raw, N, V0} | Rest], Host) ->
-    V = trim(V0, " \t"),
+    V = lyn_bytes:trim(V0, " \t"),
     %% (no header has a name with a space: a server that made one of a folded line and the header after it)
     Remote = V =/= <<>> andalso (has_space(Raw) orelse check(N, V, Host)),
     case Remote of
@@ -96,7 +96,7 @@ has_space(Raw) -> re:run(Raw, <<"\\s">>) =/= nomatch.
 %% Addresses, maybe with a port; anything else ("unknown", "_hidden", more than an address) counts as remote
 has_remote(Hops) ->
     lists:any(fun(Hop0) ->
-        Hop = trim(Hop0, " \t\""),
+        Hop = lyn_bytes:trim(Hop0, " \t\""),
         Address = case re:run(Hop, <<"^(?|\\[([^\\[\\]]+)\\]|([^:\\[\\]]+))(?::\\d+)?\\z">>, [{capture, all_but_first, binary}]) of
             {match, [A]} -> A;
             %% (a bare IPv6 address, or no address)
@@ -107,7 +107,7 @@ has_remote(Hops) ->
 
 has_other_host(Names, Host) ->
     lists:any(fun(Name0) ->
-        Name = trim(Name0, " \t\""),
+        Name = lyn_bytes:trim(Name0, " \t\""),
         Name =/= <<>> andalso not local_host(Name) andalso host_name(Name) =/= Host
     end, Names).
 
@@ -156,23 +156,9 @@ local_host(Host) ->
 %% allowed (LYN_ADMIN_HOSTS) doesn't count: it may be a tunnel's.
 -spec asks_for_this_computer(#lyn_req{}) -> boolean().
 asks_for_this_computer(Req) ->
-    case trim(host_header(Req), " \t") of
+    case lyn_bytes:trim(host_header(Req), " \t") of
         <<>> -> true;
         Host -> local_host(Host)
-    end.
-
-%% Byte by byte: a header's value needn't be UTF-8
-trim(<<C, Rest/binary>> = B, Chars) ->
-    case lists:member(C, Chars) of
-        true -> trim(Rest, Chars);
-        false -> trim_end(B, Chars)
-    end;
-trim(<<>>, _) -> <<>>.
-
-trim_end(B, Chars) ->
-    case lists:member(binary:last(B), Chars) of
-        true -> trim_end(binary:part(B, 0, byte_size(B) - 1), Chars);
-        false -> B
     end.
 
 %% ---------------------------------------------------------------------------------------------
@@ -181,7 +167,7 @@ trim_end(B, Chars) ->
 %% The name in a Host header, lowercased, without its port or IPv6 brackets: "[::1]:8080" is "::1"
 -spec host_name(binary()) -> binary() | undefined.
 host_name(Raw) ->
-    Host = lowercase(trim(Raw, " \t")),
+    Host = lyn_bytes:lowercase(lyn_bytes:trim(Raw, " \t")),
     case Host of
         <<>> -> undefined;
         <<"[", Rest/binary>> ->
@@ -224,7 +210,7 @@ host_problem(Req, Allowed, Open) ->
     case {Open, Allowed} of
         {false, []} -> ok;
         _ ->
-            case string:trim(Raw) of
+            case lyn_bytes:trim(Raw) of
                 %% Every browser sends Host, so a request without one isn't a rebinding page
                 <<>> -> ok;
                 _ ->
@@ -233,14 +219,24 @@ host_problem(Req, Allowed, Open) ->
                         (Name =:= <<"localhost">> orelse suffix(Name, <<".localhost">>) orelse is_ip(Name)),
                     case (Name =/= undefined andalso lists:member(Name, Allowed)) orelse (Open andalso Local) of
                         true -> ok;
-                        false -> {refused, case Name of undefined -> string:trim(Raw); _ -> Name end}
+                        false -> {refused, case Name of undefined -> lyn_bytes:trim(Raw); _ -> Name end}
                     end
             end
     end.
 
-%% A browser says another site sent this
+%% A browser says another site sent this (also in one of several such headers)
 cross_site(Req) ->
-    lowercase(string:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))) =:= <<"cross-site">>.
+    lists:member(<<"cross-site">>, [lyn_bytes:trim(S, " \t") || S <- binary:split(fetch_site(Req), <<",">>, [global])]).
+
+%% Sec-Fetch-Site in lowercase, `<<>>` without one
+-spec fetch_site(#lyn_req{}) -> binary().
+fetch_site(Req) ->
+    lyn_bytes:lowercase(lyn_bytes:trim(lyn_request:header(Req, <<"sec-fetch-site">>, <<>>))).
+
+%% For a call of the tools' own pages: nothing says that another site (or another port of this host) sent it
+-spec own_page(#lyn_req{}) -> boolean().
+own_page(#lyn_req{headers = Headers} = Req) ->
+    not maps:is_key(<<"sec-fetch-site">>, Headers) orelse lists:member(fetch_site(Req), [<<"same-origin">>, <<"none">>]).
 
 %% An Origin (other than `null`) whose host:port isn't the Host's (80 or 443 by the Origin's scheme when Host has none)
 -spec origin_problem(#lyn_req{}) -> boolean().
@@ -249,7 +245,7 @@ origin_problem(Req) ->
         <<>> -> false;
         <<"null">> -> false;
         Origin ->
-            Host = lowercase(host_header(Req)),
+            Host = lyn_bytes:lowercase(host_header(Req)),
             case origin_host(Origin) of
                 undefined -> true;
                 _ when Host =:= <<>> -> true;
@@ -260,9 +256,9 @@ origin_problem(Req) ->
 origin_host(Origin) ->
     case uri_string:parse(Origin) of
         #{host := H} = U when H =/= <<>> ->
-            Scheme = lowercase(maps:get(scheme, U, <<"http">>)),
+            Scheme = lyn_bytes:lowercase(maps:get(scheme, U, <<"http">>)),
             Port = maps:get(port, U, case Scheme of <<"https">> -> 443; _ -> 80 end),
-            Host = lowercase(H),
+            Host = lyn_bytes:lowercase(H),
             Shown = case binary:match(Host, <<":">>) of nomatch -> Host; _ -> <<"[", Host/binary, "]">> end,
             <<Shown/binary, ":", (integer_to_binary(Port))/binary>>;
         _ -> undefined
@@ -276,7 +272,7 @@ normalize_host(Host, Origin) ->
     case HasPort of
         true -> Host;
         false ->
-            Scheme = case uri_string:parse(Origin) of #{scheme := S} -> lowercase(S); _ -> <<"http">> end,
+            Scheme = case uri_string:parse(Origin) of #{scheme := S} -> lyn_bytes:lowercase(S); _ -> <<"http">> end,
             <<Host/binary, ":", (case Scheme of <<"https">> -> <<"443">>; _ -> <<"80">> end)/binary>>
     end.
 
@@ -284,7 +280,7 @@ normalize_host(Host, Origin) ->
 %% whole address counts: not 127.1, 2130706433 or [::1].
 -spec loopback(binary() | string() | atom()) -> boolean().
 loopback(Ip0) ->
-    Ip = lowercase(trim(to_bin(Ip0), " \t")),
+    Ip = lyn_bytes:lowercase(lyn_bytes:trim(to_bin(Ip0), " \t")),
     case inet:parse_strict_address(binary_to_list(Ip)) of
         {ok, {127, _, _, _}} -> true;
         {ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true;
@@ -297,10 +293,6 @@ is_ip(Name) ->
         {ok, _} -> true;
         _ -> false
     end.
-
-%% (a value that isn't UTF-8 has its ASCII letters lowercased)
-lowercase(B) ->
-    try string:lowercase(B) catch error:_ -> << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= B >> end.
 
 suffix(Bin, Suffix) ->
     S = byte_size(Suffix),

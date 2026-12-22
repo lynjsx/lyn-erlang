@@ -242,6 +242,10 @@ cmd_build(Opts) ->
     Dir = maps:get(dir, Opts, caller_cwd()),
     OutDir = filename:absname(maps:get(out, Opts, "dist"), Dir),
     Cfg = lyn_config:load_file(Dir),
+    case Cfg#lyn_config.problems of
+        [] -> ok;
+        Problems -> stop("not built: ~ts", [lists:join("; ", Problems)])
+    end,
     Project = lyn_project:load(Cfg),
     ok = filelib:ensure_dir(filename:join([OutDir, "assets", "x"])),
     ok = filelib:ensure_dir(filename:join([OutDir, "ebin", "x"])),

@@ -57,10 +57,13 @@ select_test() ->
     try
         ok = lyn_db:exec_raw(<<"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)">>),
         _ = lyn_db:execute(<<"INSERT INTO t (name) VALUES ('a')">>, []),
-        ?assertEqual([#{<<"id">> => 1, <<"name">> => <<"a">>}], lyn_sql_guard:select(<<"SELECT * FROM t">>)),
-        ?assertError(_, lyn_sql_guard:select(<<"INSERT INTO t (name) VALUES ('b') RETURNING id">>)),
+        ?assertEqual(#{rows => [#{<<"id">> => 1, <<"name">> => <<"a">>}], count => 1}, lyn_sql_guard:read(<<"SELECT * FROM t">>)),
+        [?assertError(_, lyn_sql_guard:read(Sql)) || Sql <- [
+            <<"INSERT INTO t (name) VALUES ('b') RETURNING id">>, <<"DELETE FROM t">>, <<"DROP TABLE t">>, <<"CREATE TABLE u (a)">>,
+            <<"PRAGMA user_version = 7">>, <<"SELECT 1; DELETE FROM t">>, <<"SELECT 1; SELECT 2">>, <<"SELECT ?">>, <<>>, <<"SELEC 1">>]],
         ?assertMatch(#{changes := 1}, lyn_db:execute(<<"INSERT INTO t (name) VALUES ('c')">>, [])),
-        ?assertEqual(2, length(lyn_db:query(<<"SELECT * FROM t">>, [])))
+        ?assertEqual(2, length(lyn_db:query(<<"SELECT * FROM t">>, []))),
+        ?assertEqual(0, maps:get(<<"user_version">>, lyn_db:query_one(<<"PRAGMA user_version">>, [])))
     after
         lyn_db:close(),
         file:del_dir_r(Dir)

@@ -128,11 +128,24 @@ bodies_test() ->
              ?assertMatch(#{<<"error">> := <<_/binary>>}, json(R))
          end || {Action, Raw, Want} <- [
              {<<"db/query">>, <<"{">>, 400}, {<<"db/query">>, <<>>, 400}, {<<"db/query">>, <<"null">>, 400},
-             {<<"db/query">>, <<"[1,2]">>, 400}, {<<"db/query">>, <<"{\"sql\": 5}">>, 400}, {<<"db/query">>, <<"{\"sql\": \"  \"}">>, 400},
-             {<<"cache/forget">>, <<"{\"key\": null}">>, 422}, {<<"cache/forget">>, <<"{\"key\": 7}">>, 422},
-             {<<"env/reveal">>, <<"{\"key\": []}">>, 404}, {<<"env/reveal">>, <<"{}">>, 404},
-             {<<"impersonation/start">>, <<"{\"id\": null}">>, 400}, {<<"impersonation/start">>, <<"{\"email\": 5}">>, 400},
-             {<<"queue/retry">>, <<"{\"id\": \"abc\"}">>, 400}, {<<"queue/forget">>, <<"{\"id\": -1}">>, 400},
+             {<<"db/query">>, <<"[1,2]">>, 400}, {<<"db/query">>, <<"{\"sql\": [\"SELECT 1\"]}">>, 422}, {<<"db/query">>, <<"{\"sql\": \"  \"}">>, 400},
+             {<<"db/query">>, <<"{\"sql\": \"DELETE FROM lyn_x\", \"allowWrite\": \"false\"}">>, 422},
+             {<<"db/query">>, <<"{\"sql\": \"DELETE FROM lyn_x\", \"allowWrite\": \"true\"}">>, 422},
+             {<<"db/query">>, <<"{\"sql\": \"DELETE FROM lyn_x\", \"allowWrite\": [1]}">>, 422},
+             {<<"db/query">>, <<"{\"sql\": \"DELETE FROM lyn_x\", \"allowWrite\": 0}">>, 403},
+             {<<"cache/forget">>, <<"{\"key\": null}">>, 422}, {<<"cache/forget">>, <<"{\"key\": {}}">>, 422}, {<<"cache/forget">>, <<"\"key\"">>, 400},
+             {<<"env/reveal">>, <<"{\"key\": []}">>, 422}, {<<"env/reveal">>, <<"{}">>, 404}, {<<"env/reveal">>, <<"{\"key\": \"PATH\"}">>, 404},
+             {<<"impersonation/start">>, <<"{\"id\": null}">>, 400}, {<<"impersonation/start">>, <<"{\"email\": [\"a\"]}">>, 422},
+             {<<"impersonation/start">>, <<"{\"id\": {\"a\": 1}}">>, 422}, {<<"impersonation/start">>, <<"{\"id\": 1.5}">>, 422},
+             {<<"queue/retry">>, <<"{\"id\": \"abc\"}">>, 422}, {<<"queue/forget">>, <<"{\"id\": -1}">>, 422}, {<<"queue/forget">>, <<"{}">>, 400},
+             {<<"queue/forget">>, <<"{\"id\": [1]}">>, 422}, {<<"queue/retry">>, <<"{\"all\": \"yes\"}">>, 422},
+             {<<"queue/retry">>, <<"{\"id\": 99999999999999999999}">>, 422}, {<<"queue/work">>, <<"{\"maxJobs\": \"many\"}">>, 422},
+             {<<"queue/work">>, <<"{\"queue\": [\"a\"]}">>, 422}, {<<"queue/work">>, <<"[]">>, 400},
+             {<<"ui/add">>, <<"{\"name\": \"Pagination\", \"force\": \"no\"}">>, 422}, {<<"ui/crud">>, <<"{\"model\": [\"x\"]}">>, 422},
+             {<<"ui/crud">>, <<"{\"model\": \"x\", \"virtual\": {}}">>, 422}, {<<"ui/export">>, <<"{\"file\": 1, \"name\": {}}">>, 422},
+             {<<"ui/install">>, <<"{\"bundle\": {\"schema\": \"lyn-ui/v1\"}}">>, 422}, {<<"ui/remote/install">>, <<"{\"file\": [\"a.lyne\"]}">>, 422},
+             {<<"ui/remote/install">>, <<"{\"file\": \"a.lyne\", \"commit\": \"main\"}">>, 422}, {<<"ui/remote/install">>, <<"[">>, 400},
+             {<<"env/reveal">>, <<"{\"key\": \"\\ud800\"}">>, 400}, {<<"env/reveal">>, <<255, 254>>, 400},
              {<<"ui/add">>, <<"{\"name\": \"\"}">>, 400}, {<<"ui/add">>, <<"{\"name\": \"NoSuchThing\"}">>, 400},
              {<<"ui/crud">>, <<"{}">>, 400}, {<<"ui/crud">>, <<"{\"model\": \"../etc\"}">>, 400},
              {<<"ui/export">>, <<"{}">>, 400}, {<<"ui/install">>, <<"{\"bundle\": \"\"}">>, 400},
@@ -186,12 +199,12 @@ odd_tables_test() ->
         ?assertMatch([#{<<"rows">> := 0}], [E || #{<<"name">> := <<"empty_one">>} = E <- Tables]),
         Rows = sget(C, <<"db/rows?table=", (uri_string:quote(Odd))/binary>>),
         ?assertEqual(200, status(Rows)),
-        %% The number keeps every digit in the JSON text (a browser reads it as a number, as the API says)
-        ?assertNotEqual(nomatch, binary:match(maps:get(body, Rows), <<"9007199254740993">>)),
+        %% A number that JavaScript would round is a text, with every digit
+        ?assertNotEqual(nomatch, binary:match(maps:get(body, Rows), <<"\"n\":\"9007199254740993\"">>)),
         #{<<"items">> := [R1, R2], <<"total">> := 2} = json(Rows),
         ?assertEqual(<<"\"quoted\" & <b>bold</b> ✓"/utf8>>, maps:get(Odd, R1)),
         ?assertEqual(null, maps:get(Odd, R2)),
-        ?assert(is_binary(maps:get(<<"b">>, R2))),
+        ?assertEqual(<<"binary, 3 bytes: 0x00ff10">>, maps:get(<<"b">>, R2)),
         ?assertMatch(#{<<"items">> := [], <<"total">> := 0, <<"hasMore">> := false}, json(sget(C, <<"db/rows?table=empty_one">>))),
         %% Paging: page and perPage as text that isn't a number, past the end, too big
         ?assertMatch(#{<<"page">> := 1, <<"perPage">> := 25}, json(sget(C, <<"db/rows?table=empty_one&page=x&perPage=y">>))),
@@ -300,7 +313,8 @@ queue_test() ->
         ?assertMatch(#{<<"processed">> := 1}, json(spost(C, <<"queue/work">>, #{}))),
         #{<<"failed">> := [#{<<"id">> := F2}]} = json(sget(C, <<"queue">>)),
         ?assertMatch(#{<<"ok">> := true, <<"removed">> := 1}, json(spost(C, <<"queue/forget">>, #{<<"id">> => F2}))),
-        ?assertMatch(#{<<"ok">> := false, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"id">> => F2}))),
+        Gone = spost(C, <<"queue/forget">>, #{<<"id">> => F2}),
+        ?assertEqual({404, <<"There is no failed job ", (integer_to_binary(F2))/binary, ": it was retried or removed already">>}, {status(Gone), err(Gone)}),
         ?assertMatch(#{<<"ok">> := true, <<"removed">> := 0}, json(spost(C, <<"queue/forget">>, #{<<"all">> => true}))),
         %% At most maxJobs; a payload that someone wrote into the table by hand is shown as it is
         [lyn_queue:enqueue(<<"edge_works">>, #{<<"n">> => N}) || N <- [1, 2, 3]],
@@ -357,8 +371,8 @@ routes_and_middlewares_test() ->
         R = json(sget(C, <<"routes">>)),
         [Index] = [P || #{<<"path">> := <<"/">>} = P <- maps:get(<<"pages">>, R)],
         ?assertMatch(#{<<"layouts">> := [<<"edge_layout:layout">>], <<"attributes">> := [<<"-auth(true)">>, <<"-rate_limit({30, 60})">>]}, Index),
-        ?assertMatch([#{<<"params">> := [<<"path">>]}], [E || #{<<"path">> := <<"/files/*path">>} = E <- maps:get(<<"endpoints">>, R)]),
-        ?assertMatch([#{<<"params">> := [<<"id">>], <<"attributes">> := [<<"-permission(<<\"items.read\">>)">>]}],
+        ?assertMatch([#{<<"params">> := [#{<<"name">> := <<"path">>, <<"type">> := _, <<"optional">> := false}]}], [E || #{<<"path">> := <<"/files/*path">>} = E <- maps:get(<<"endpoints">>, R)]),
+        ?assertMatch([#{<<"params">> := [#{<<"name">> := <<"id">>, <<"type">> := <<"int">>, <<"optional">> := false}], <<"attributes">> := [<<"-permission(<<\"items.read\">>)">>]}],
                      [E || #{<<"path">> := <<"/items/:id::int">>} = E <- maps:get(<<"endpoints">>, R)]),
         [Hello] = [F || #{<<"function">> := <<"edge_index:hello">>} = F <- maps:get(<<"serverFunctions">>, R)],
         ?assertMatch(#{<<"signature">> := <<"edge_index:hello(Name :: string)">>, <<"callers">> := [<<"ui/pages/index.lyne">>],
@@ -393,12 +407,20 @@ impersonation_test() ->
         %% By email, whatever its case; by id as text; an id not in the table
         ?assertMatch(#{<<"ok">> := true, <<"isImpersonating">> := true, <<"currentUser">> := #{<<"id">> := 1}},
                      json(spost(C, <<"impersonation/start">>, #{<<"email">> => <<"zoe@example.com">>}))),
-        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := 9007199254740993}},
+        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := <<"9007199254740993">>}},
                      json(spost(C, <<"impersonation/start">>, #{<<"id">> => <<"9007199254740993">>}))),
-        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := 77}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 77}))),
+        %% Nobody has this id or address: said, and the session stays as it was
+        [begin
+             Nobody = spost(C, <<"impersonation/start">>, Who),
+             ?assertEqual({404, <<"No account with ", Said/binary>>}, {status(Nobody), err(Nobody)}),
+             ?assertMatch(#{<<"isImpersonating">> := false, <<"currentUser">> := null}, json(sget(maps:get(client, Nobody), <<"impersonation">>)))
+         end || {Who, Said} <- [{#{<<"id">> => 77}, <<"the id '77'">>}, {#{<<"id">> => <<"1x">>}, <<"the id '1x'">>}, {#{<<"id">> => 0}, <<"the id '0'">>},
+                                {#{<<"id">> => <<"1 OR 1=1">>}, <<"the id '1 OR 1=1'">>}, {#{<<"email">> => <<"%@example.com">>}, <<"the email '%@example.com'">>},
+                                {#{<<"id">> => 77, <<"email">> => <<"zoe@example.com">>}, <<"the id '77'">>}]],
         lyn_auth:set_user_loader(fun(#{<<"id">> := 78}) -> #{<<"id">> => 78, <<"name">> => <<"Loaded">>}; (_) -> undefined end),
         try
-            ?assertMatch(#{<<"currentUser">> := #{<<"name">> := <<"Loaded">>}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 78})))
+            ?assertMatch(#{<<"currentUser">> := #{<<"name">> := <<"Loaded">>}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 78}))),
+            ?assertEqual(404, status(spost(C, <<"impersonation/start">>, #{<<"id">> => 79})))
         after lyn_auth:set_user_loader(undefined) end,
         ?assertMatch(#{<<"ok">> := true, <<"isImpersonating">> := false}, json(spost(C, <<"impersonation/stop">>, #{}))),
         %% Signed in as someone: Studio says who started it, and stopping gives that account back
@@ -505,9 +527,11 @@ remote_failures_test() ->
              || Q <- [<<"repo=../x">>, <<"repo=a/b/c">>, <<"repo=a&branch=..%2F..">>, <<"repo=a/b&branch=x%00y">>]],
             ?assertEqual(400, status(sget(C, <<"ui/remote/preview?file=">>, ?STUDIO))),
             ?assertEqual(400, status(sget(C, <<"ui/remote/demo?file=a.lyne">>, #{<<"sec-fetch-site">> => <<"same-origin">>}))),
-            %% A commit that isn't 40 or 64 hex digits is ignored, not used in a URL
-            ?assert(lists:member(status(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>,
-                                                                        <<"commit">> => <<"../../etc">>})), [400, 404, 502]))
+            %% A commit that isn't 40 or 64 hex digits is refused, not used in a URL and not taken for "wherever main is"
+            [begin
+                 R = spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => <<"someone/repo">>, <<"commit">> => Commit}),
+                 ?assertEqual({Commit, 422, <<"\"commit\" must be a full commit id (40 or 64 hexadecimal digits)">>}, {Commit, status(R), err(R)})
+             end || Commit <- [<<"../../etc">>, <<"main">>, binary:copy(<<"a">>, 39), <<(binary:copy(<<"a">>, 40))/binary, "\n">>, binary:copy(<<"A">>, 40)]]
         after lyn_ui_kit:set_fetcher(undefined) end
     end).
 
@@ -535,10 +559,12 @@ odds_and_ends_test() ->
                      [Sv || #{<<"name">> := <<"ledger">>} = Sv <- maps:get(<<"services">>, json(sget(C, <<"services">>)))]),
         %% A permission named by an atom
         ?assertMatch([#{<<"attributes">> := [<<"-permission(<<\"staff_area\">>)">>]}], [P || #{<<"path">> := <<"/staff">>} = P <- Pages]),
-        %% Export: details of the wrong type are left out or written as text
+        %% Export: a number is text, details of another type are refused by name
         Exported = json(spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"name">> => <<"Opened">>, <<"version">> => 1.5,
-                                                       <<"author">> => true, <<"description">> => #{<<"x">> => 1}})),
-        ?assertMatch(#{<<"bundle">> := #{<<"name">> := <<"opened">>, <<"version">> := <<"1.5">>, <<"author">> := <<"true">>,
+                                                       <<"author">> => 7, <<"description">> => null})),
+        WrongAuthor = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"author">> => true}),
+        ?assertEqual({422, <<"\"author\" must be text">>}, {status(WrongAuthor), err(WrongAuthor)}),
+        ?assertMatch(#{<<"bundle">> := #{<<"name">> := <<"opened">>, <<"version">> := <<"1.5">>, <<"author">> := <<"7">>,
                                          <<"description">> := <<"Shareable Lyn UI component (opened)">>}}, Exported),
         %% Components kept outside the project: their folder from the project's, or as it is when it is absolute
         ?assertEqual(<<"../shared components">>, maps:get(<<"componentsDir">>, json(sget(C, <<"ui/catalog">>)))),
@@ -546,13 +572,13 @@ odds_and_ends_test() ->
         ok = file:write_file(filename:join(Dir, "lyn.json"), lyn_json:encode(#{<<"name">> => <<"Edge">>, <<"components">> => list_to_binary(Shared)})),
         ?assertEqual(list_to_binary(Shared), maps:get(<<"componentsDir">>, json(sget(lyn_test:new(Dir), <<"ui/catalog">>)))),
         %% Ids that aren't whole numbers
-        ?assertMatch(#{<<"ok">> := false}, json(spost(C, <<"queue/forget">>, #{<<"id">> => 2.5}))),
-        ?assertEqual(400, status(spost(C, <<"queue/forget">>, #{<<"id">> => true}))),
-        %% Someone the app doesn't know (no users table, no loader): impersonated by id all the same
-        ?assertMatch(#{<<"currentUser">> := #{<<"id">> := 4242}}, json(spost(C, <<"impersonation/start">>, #{<<"id">> => 4242}))),
+        ?assertEqual(422, status(spost(C, <<"queue/forget">>, #{<<"id">> => 2.5}))),
+        ?assertEqual(422, status(spost(C, <<"queue/forget">>, #{<<"id">> => true}))),
+        %% Someone the app doesn't know (no users table, no loader): nobody is made up from the id
+        ?assertEqual(404, status(spost(C, <<"impersonation/start">>, #{<<"id">> => 4242}))),
         ?assertMatch(#{<<"isImpersonating">> := false}, json(spost(C, <<"impersonation/stop">>, #{}))),
         %% Fields of the wrong type
-        ?assertEqual(400, status(spost(C, <<"ui/remote/install">>, #{<<"file">> => [<<"a.lyne">>], <<"repo">> => 5, <<"branch">> => true}))),
+        ?assertEqual(422, status(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => 5, <<"branch">> => true}))),
         ?assertEqual(400, status(spost(C, <<"ui/export">>, #{<<"file">> => null, <<"name">> => 1.5}))),
         %% A file that stopped compiling since the app loaded: its error, not a crash
         ok = file:write_file(filename:join(Dir, "ui/pages/open.lyne"), <<"-page(\"/open\").\nopen() -> <p>.\n">>),
