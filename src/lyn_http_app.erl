@@ -39,7 +39,8 @@
 handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
     Req0 = lyn_request:apply_proxies(ReqIn, Cfg),
     lyn_state:clear_req(),
-    lyn_profiler:start_request(Req0),
+    %% (Studio shows it: nothing is kept where there is no Studio)
+    lyn_config:is_prod(Cfg) orelse lyn_profiler:start_request(Req0),
     {Req1, OrigSid} = lyn_auth:hydrate_request(Req0, Cfg),
     lyn_page:set_request(Req1),
     Res0 = guarded(Req1, Cfg, fun() ->
@@ -68,6 +69,7 @@ guarded(Req, Cfg, Fun) ->
         throw:{lyn_compile_error, Err} ->
             lyn_error_page:render_compile_error(Err, Cfg);
         Class:Reason:Stack ->
+            lyn_profiler:record_error(Class, Reason, Stack),
             logger:error("~s ~s failed: ~p:~p~n~p", [Req#lyn_req.method, Req#lyn_req.path, Class, Reason, Stack]),
             case lyn_request:wants_json(Req) of
                 true ->

@@ -2,18 +2,17 @@
 
 %% Request, SQL, and RPC profiler for Lyn Studio (`GET /_lyn/studio/api/profiler`, the shape of docs/studio-api.md).
 %%
-%% Kept in memory, newest first, at most 80 requests. Secrets stay out: the Cookie, Authorization and CSRF headers,
-%% request fields named like a password or a token, a server function's arguments of such names (or every text
-%% argument of a function that isn't known), and SQL bindings that repeat one of those values or look like a
-%% password hash.
+%% Kept in memory, newest first, at most 80 requests, each with at most 50 queries; only in development. Secrets stay
+%% out (lyn_redact): by the names of headers, fields and columns, and by a server function's parameters, whose
+%% arguments are sent by position.
 
 -include("lyn.hrl").
 
 -export([
     start_request/1,
     set_route/4,
-    record_sql/3, record_sql/4,
-    record_rpc/3,
+    record_sql/3, record_sql/4, record_sql/5,
+    record_error/3,
     finish_request/2,
     record_compile/3,
     last_compile/0,
@@ -23,17 +22,17 @@
 ]).
 
 -define(MAX_ENTRIES, 80).
+-define(MAX_QUERIES, 50).
 -define(MAX_BODY, 4096).
--define(MASK, <<"••••••••"/utf8>>).
--define(REDACT_HEADERS, [<<"cookie">>, <<"set-cookie">>, <<"authorization">>, <<"x-csrf-token">>, <<"x-api-key">>, <<"proxy-authorization">>]).
--define(REDACT_KEYS, [<<"password">>, <<"passwd">>, <<"pwd">>, <<"passphrase">>, <<"secret">>, <<"token">>, <<"api_key">>,
-                      <<"apikey">>, <<"private_key">>, <<"credit_card">>, <<"cvv">>, <<"ssn">>]).
+-define(MAX_PREVIEW, 512).
 
 start_request(#lyn_req{}) ->
     lyn_state:put_req(profiler, #{
         start_us => erlang:monotonic_time(microsecond),
         sql => [],
-        rpcs => [],
+        sql_count => 0,
+        sql_us => 0,
+        error => undefined,
         route => undefined
     }),
     ok.
@@ -47,20 +46,23 @@ record_sql(Sql, Bindings, DurUs) ->
     record_sql(Sql, Bindings, DurUs, undefined).
 
 record_sql(Sql, Bindings, DurUs, Rows) ->
-    update(fun(#{sql := Sqls} = P) ->
-        Entry = #{
-            <<"sql">> => Sql,
-            <<"bindings">> => [plain(B) || B <- Bindings],
-            <<"rows">> => case Rows of N when is_integer(N) -> N; _ -> 0 end,
-            <<"durationMs">> => ms(DurUs)
-        },
-        P#{sql => [Entry | Sqls]}
+    record_sql(default, Sql, Bindings, DurUs, Rows).
+
+record_sql(Connection, Sql, Bindings, DurUs, Rows) ->
+    update(fun(#{sql := Sqls, sql_count := Count, sql_us := Total} = P) ->
+        Kept = case Count < ?MAX_QUERIES of
+            true ->
+                [#{<<"connection">> => Connection, <<"sql">> => Sql, <<"bindings">> => Bindings,
+                   <<"rows">> => case Rows of N when is_integer(N) -> N; _ -> 0 end,
+                   <<"durationMs">> => ms(DurUs), <<"time">> => (erlang:system_time(microsecond) - DurUs) / 1000000} | Sqls];
+            false -> Sqls
+        end,
+        P#{sql := Kept, sql_count := Count + 1, sql_us := Total + DurUs}
     end).
 
-record_rpc(Fqn, DurUs, Status) ->
-    update(fun(#{rpcs := Rpcs} = P) ->
-        P#{rpcs => [#{<<"fn">> => Fqn, <<"status">> => atom_to_binary(Status, utf8), <<"durationMs">> => ms(DurUs)} | Rpcs]}
-    end).
+%% The exception that a request ended with
+record_error(Class, Reason, Stack) ->
+    update(fun(P) -> P#{error := {Class, Reason, Stack}} end).
 
 update(Fun) ->
     case lyn_state:get_req(profiler) of
@@ -71,11 +73,11 @@ update(Fun) ->
 finish_request(#lyn_req{path = Path} = Req, #lyn_res{} = Res) ->
     case lyn_state:get_req(profiler) of
         undefined -> ok;
-        #{start_us := S, sql := Sqls, rpcs := Rpcs, route := Route} ->
+        #{start_us := S} = Kept ->
             case tool_path(Path) of
                 true -> ok;
                 false ->
-                    try record(Req, Res, erlang:monotonic_time(microsecond) - S, lists:reverse(Sqls), lists:reverse(Rpcs), Route)
+                    try record(Req, Res, erlang:monotonic_time(microsecond) - S, Kept)
                     catch _:_ -> ok
                     end
             end
@@ -86,69 +88,81 @@ tool_path(<<"/_lyn/admin", _/binary>>) -> true;
 tool_path(<<"/_lyn/hmr", _/binary>>) -> true;
 tool_path(<<"/_lyn/runtime.js">>) -> true;
 tool_path(<<"/_lyn/nav.js">>) -> true;
-tool_path(_) -> false.
+%% (also at another prefix: a sign-in there has a password in it)
+tool_path(Path) -> lyn_admin:handles(Path).
 
 record(#lyn_req{method = M, path = P, query_string = Qs, query = Q, remote_ip = Ip, headers = H} = Req,
-       #lyn_res{status = Status, headers = RH, body = RB}, DurUs, Sqls, Rpcs, Route) ->
-    erlang:put(lyn_profiler_secrets, []),
-    Body = request_body(Req),
-    Rpc = case Body of
-        #{<<"fn">> := Fn} = B when is_binary(Fn) -> redact_rpc(B);
-        _ -> null
+       #lyn_res{status = Status, headers = RH, body = RB}, DurUs, #{sql := Sqls, sql_count := Count, sql_us := SqlUs, error := Error, route := Route}) ->
+    RouteParams = case Route of #{<<"params">> := RP} -> RP; _ -> #{} end,
+    {Kind, Sent} = request_body(Req),
+    {Body, ArgSecrets} = case Sent of
+        #{} when is_map_key(<<"fn">>, Sent); is_map_key(<<"batch">>, Sent) -> redact_rpc(Sent);
+        _ -> {Sent, []}
     end,
-    Body1 = case Rpc of null -> Body; _ -> Rpc end,
+    Secrets = lists:usort(ArgSecrets ++ lyn_redact:secrets(Q) ++ lyn_redact:secrets(RouteParams)
+                          ++ case Kind of text -> []; _ -> lyn_redact:secrets(Body) end),
+    ShownBody = case Kind of
+        text -> body_text(Body, Secrets);
+        _ -> lyn_redact:value(Body, Secrets)
+    end,
     RespBody = iolist_to_binary(RB),
-    Queries = [redact_query(Qy) || Qy <- lists:sublist(Sqls, 50)],
-    TotalSql = lists:sum([maps:get(<<"durationMs">>, Qy) || Qy <- Sqls]),
-    Error = case Status >= 500 of
-        true -> error_of(RespBody);
-        false -> null
-    end,
     Now = erlang:system_time(microsecond),
     Entry = #{
         <<"id">> => binary:encode_hex(crypto:strong_rand_bytes(4), lowercase),
         <<"time">> => clock(Now),
         <<"timestamp">> => Now / 1000000,
         <<"method">> => M,
-        <<"uri">> => case Qs of <<>> -> P; _ -> <<P/binary, "?", Qs/binary>> end,
-        <<"path">> => P,
+        <<"uri">> => lyn_redact:text(case Qs of <<>> -> P; _ -> <<P/binary, "?", Qs/binary>> end, Secrets),
+        <<"path">> => lyn_redact:forget(P, Secrets),
         <<"ip">> => Ip,
         <<"status">> => Status,
         <<"durationMs">> => ms(DurUs),
         <<"memoryMb">> => round(erlang:memory(total) / 10485.76) / 100,
-        <<"route">> => case Route of undefined -> null; _ -> Route end,
+        <<"route">> => case Route of undefined -> null; _ -> lyn_redact:value(Route, Secrets) end,
         <<"params">> => #{
-            <<"query">> => sanitize(Q, 0),
-            <<"route">> => case Route of #{<<"params">> := RP} -> sanitize(RP, 0); _ -> #{} end,
-            <<"body">> => Body1,
-            <<"rpc">> => Rpc
+            <<"query">> => lyn_redact:value(Q, Secrets),
+            <<"route">> => lyn_redact:value(RouteParams, Secrets),
+            <<"body">> => ShownBody,
+            <<"rpc">> => case Body of #{<<"fn">> := _} -> ShownBody; #{<<"batch">> := _} -> ShownBody; _ -> null end
         },
-        <<"headers">> => redact_headers(H),
+        <<"headers">> => lyn_redact:headers(H, Secrets),
         <<"context">> => #{
-            <<"user">> => user_summary(),
+            <<"user">> => user_summary(Secrets),
             <<"isImpersonating">> => safe(fun lyn_auth:is_impersonating/0, false) =:= true,
-            <<"values">> => context_values()
+            <<"values">> => case safe(fun lyn_context:all/0, #{}) of C when is_map(C) -> lyn_redact:value(C, Secrets); _ -> #{} end
         },
         <<"response">> => #{
             <<"status">> => Status,
             <<"size">> => byte_size(RespBody),
-            <<"headers">> => redact_headers(RH),
-            <<"preview">> => preview(RespBody, maps:get(<<"content-type">>, RH, <<>>))
+            <<"headers">> => lyn_redact:headers(RH, Secrets),
+            <<"preview">> => preview(RespBody, Secrets)
         },
-        <<"queryCount">> => length(Sqls),
-        <<"totalSqlMs">> => round(TotalSql * 100) / 100,
-        <<"queries">> => Queries,
-        <<"rpcs">> => Rpcs,
-        <<"error">> => Error
+        <<"queryCount">> => Count,
+        <<"totalSqlMs">> => ms(SqlUs),
+        <<"queries">> => [shown_query(Query, Secrets) || Query <- lists:reverse(Sqls)],
+        <<"error">> => case Error of
+            {Class, Reason, Stack} -> lyn_redact:text(error_text(Class, Reason, Stack), Secrets);
+            undefined when Status >= 500 -> lyn_redact:text(error_of(RespBody), Secrets);
+            undefined -> null
+        end
     },
-    erlang:erase(lyn_profiler_secrets),
-    Prev = lyn_state:get_global(profiler, entries, []),
-    lyn_state:put_global(profiler, entries, lists:sublist([Entry | Prev], ?MAX_ENTRIES)),
+    %% (one at a time: two requests that end together must both be kept)
+    global:trans({?MODULE, self()}, fun() ->
+        Prev = lyn_state:get_global(profiler, entries, []),
+        lyn_state:put_global(profiler, entries, lists:sublist([Entry | Prev], ?MAX_ENTRIES))
+    end, [node()]),
     ok.
 
 clock(Us) ->
     {_, {Hh, Mi, Ss}} = calendar:system_time_to_local_time(Us div 1000000, second),
     iolist_to_binary(io_lib:format("~2..0B:~2..0B:~2..0B", [Hh, Mi, Ss])).
+
+error_text(Class, Reason, Stack) ->
+    At = case [{F, L} || {_, _, _, Info} <- Stack, F <- [proplists:get_value(file, Info)], F =/= undefined, L <- [proplists:get_value(line, Info, 0)]] of
+        [{File, Line} | _] -> io_lib:format(" (~ts:~p)", [File, Line]);
+        [] -> []
+    end,
+    unicode:characters_to_binary([io_lib:format("~0tp:~0tp", [Class, Reason]), At]).
 
 error_of(Body) ->
     case lyn_json:decode_safe(Body) of
@@ -156,132 +170,87 @@ error_of(Body) ->
         _ -> <<"Server error">>
     end.
 
-request_body(#lyn_req{body = <<>>}) -> null;
-request_body(#lyn_req{json = Json}) when is_map(Json); is_list(Json) -> collect_and_sanitize(Json);
-request_body(#lyn_req{form = Form}) when map_size(Form) > 0 -> collect_and_sanitize(Form);
-request_body(#lyn_req{body = Body}) when byte_size(Body) > ?MAX_BODY ->
-    <<(plain(binary:part(Body, 0, ?MAX_BODY)))/binary, "… (truncated)"/utf8>>;
-request_body(#lyn_req{body = Body}) -> plain(Body).
+%% The request's fields, or its text when it has none that can be read
+request_body(#lyn_req{body = <<>>}) -> {none, null};
+request_body(#lyn_req{json = Json}) when is_map(Json); is_list(Json) -> {json, Json};
+request_body(#lyn_req{form = Form}) when map_size(Form) > 0 -> {form, Form};
+request_body(#lyn_req{body = Body}) ->
+    %% JSON sent as text, too
+    case lyn_bytes:trim(Body) of
+        <<C, _/binary>> when C =:= ${; C =:= $[ ->
+            case lyn_json:decode_safe(Body) of
+                {ok, V} when is_map(V); is_list(V) -> {json, V};
+                _ -> {text, Body}
+            end;
+        _ -> {text, Body}
+    end.
 
-collect_and_sanitize(V) ->
-    collect_secrets(V),
-    sanitize(V, 0).
+body_text(Body, Secrets) ->
+    Part = lyn_redact:cut(Body, ?MAX_BODY),
+    case {is_text(Part), byte_size(Body) > ?MAX_BODY} of
+        {false, _} -> <<"(", (integer_to_binary(byte_size(Body)))/binary, " bytes)">>;
+        {true, true} -> <<(lyn_redact:text(Part, Secrets))/binary, "… (truncated)"/utf8>>;
+        {true, false} -> lyn_redact:text(Part, Secrets)
+    end.
 
-collect_secrets(M) when is_map(M) ->
-    maps:foreach(fun(K, V) ->
-        case is_binary(K) andalso sensitive(K) of
-            true -> remember(V);
-            false -> collect_secrets(V)
-        end
-    end, M);
-collect_secrets(L) when is_list(L) -> lists:foreach(fun collect_secrets/1, L);
-collect_secrets(_) -> ok.
-
-remember(V) when is_binary(V), V =/= <<>> ->
-    erlang:put(lyn_profiler_secrets, [V | case erlang:get(lyn_profiler_secrets) of L when is_list(L) -> L; _ -> [] end]);
-remember(_) -> ok.
-
-%% Server functions take their arguments by position: matched to the function's parameter names first. A function
-%% that isn't known keeps none of its text arguments.
-redact_rpc(#{<<"fn">> := Fn} = Payload) ->
-    Args = maps:get(<<"args">>, Payload, []),
-    Names = case lyn_server_registry:get_fn(Fn) of
+%% Server functions take their arguments by position: the names are the function's parameters. A function that isn't
+%% known keeps none of its text arguments. Gives the masked payload, and what was masked.
+redact_rpc(#{<<"batch">> := Calls} = Payload) when is_list(Calls) ->
+    {Shown, Secrets} = lists:unzip([case C of #{} -> redact_rpc(C); _ -> {C, []} end || C <- Calls]),
+    {Payload#{<<"batch">> := Shown}, lists:append(Secrets)};
+redact_rpc(#{<<"fn">> := Fn, <<"args">> := Args} = Payload) when is_list(Args) ->
+    Names = case is_binary(Fn) andalso lyn_server_registry:get_fn(Fn) of
         #{params := Ps} when Ps =/= [] -> Ps;
         _ -> undefined
     end,
-    Redacted = case Args of
-        L when is_list(L) ->
-            lists:map(fun({I, V}) ->
-                Secret = case Names of
-                    undefined -> is_binary(V);
-                    _ -> sensitive(snake(lists:nth(min(I, length(Names)), Names)))
-                end,
-                case Secret of
-                    true -> remember(V), ?MASK;
-                    false -> sanitize(V, 1)
-                end
-            end, lists:zip(lists:seq(1, length(L)), L));
-        M when is_map(M) -> collect_and_sanitize(M);
-        Other -> sanitize(Other, 1)
-    end,
-    Payload#{<<"args">> => Redacted}.
+    {Shown, Secrets} = lists:unzip([
+        begin
+            Name = case Names of undefined when is_binary(V) -> <<"secret">>; undefined -> <<>>; _ -> lists:nth(min(I, length(Names)), Names) end,
+            case lyn_redact:sensitive(Name) of
+                true -> {lyn_redact:mask(), lyn_redact:secrets(Name, V)};
+                false -> {V, []}
+            end
+        end || {I, V} <- lists:enumerate(Args)]),
+    {Payload#{<<"args">> := Shown}, lists:append(Secrets)};
+redact_rpc(Payload) -> {Payload, []}.
 
-redact_query(#{<<"bindings">> := Bs} = Q) ->
-    Secrets = case erlang:get(lyn_profiler_secrets) of L when is_list(L) -> L; _ -> [] end,
-    Q#{<<"bindings">> => [case is_binary(B) andalso (lists:member(B, Secrets) orelse password_hash(B)) of
-                               true -> ?MASK;
-                               false -> B
-                           end || B <- Bs]}.
-
-password_hash(B) ->
-    re:run(B, <<"^(pbkdf2_sha256\\$|\\$(2[abxy]|argon2i|argon2id)\\$)">>) =/= nomatch.
-
-redact_headers(H) ->
-    maps:from_list([{key(K), case lists:member(string:lowercase(key(K)), ?REDACT_HEADERS) of
-                                 true -> ?MASK;
-                                 false -> plain(V)
-                             end} || {K, V} <- maps:to_list(H)]).
+shown_query(#{<<"connection">> := Connection, <<"sql">> := Sql, <<"bindings">> := Bindings} = Query, Secrets) ->
+    Query#{<<"connection">> := lyn_redact:value(Connection, []), <<"sql">> := lyn_redact:statement(Sql, Secrets),
+           <<"bindings">> := lyn_redact:bindings(Sql, Bindings, Secrets)}.
 
 preview(<<>>, _) -> null;
-preview(Body, Type) ->
-    Json = binary:match(string:lowercase(key(Type)), <<"json">>) =/= nomatch,
-    case Json andalso lyn_json:decode_safe(Body) of
-        {ok, V} when is_map(V); is_list(V) -> sanitize(V, 0);
-        _ when byte_size(Body) > 512 -> <<(plain(binary:part(Body, 0, 512)))/binary, "…"/utf8>>;
-        _ -> plain(Body)
+preview(Body, Secrets) ->
+    case lyn_bytes:trim(binary:part(Body, 0, min(64, byte_size(Body)))) of
+        <<C, _/binary>> when C =:= ${; C =:= $[ ->
+            case lyn_json:decode_safe(Body) of
+                {ok, V} when is_map(V); is_list(V) -> lyn_redact:value(V, Secrets);
+                _ -> preview_text(Body, Secrets)
+            end;
+        _ -> preview_text(Body, Secrets)
     end.
 
-user_summary() ->
+%% (the secrets go before the cut, which could leave half of one)
+preview_text(Body, Secrets) ->
+    Part = lyn_redact:cut(Body, 16 * ?MAX_PREVIEW),
+    case is_text(Part) of
+        false -> <<"(", (integer_to_binary(byte_size(Body)))/binary, " bytes)">>;
+        true ->
+            Text = lyn_redact:forget(Part, Secrets),
+            case byte_size(Text) > ?MAX_PREVIEW of
+                true -> <<(lyn_redact:text(lyn_redact:cut(Text, ?MAX_PREVIEW), Secrets))/binary, "…"/utf8>>;
+                false -> lyn_redact:text(Text, Secrets)
+            end
+    end.
+
+is_text(B) -> is_binary(unicode:characters_to_binary(B)).
+
+user_summary(Secrets) ->
     case safe(fun lyn_auth:user/0, undefined) of
         U when is_map(U) ->
             S = maps:with([<<"id">>, <<"name">>, <<"fullName">>, <<"email">>, <<"role">>, <<"status">>], U),
-            case map_size(S) of 0 -> null; _ -> sanitize(S, 1) end;
+            case map_size(S) of 0 -> null; _ -> lyn_redact:value(S, Secrets) end;
         _ -> null
     end.
-
-context_values() ->
-    case safe(fun lyn_context:all/0, #{}) of
-        M when is_map(M) -> sanitize(M, 0);
-        _ -> #{}
-    end.
-
-sanitize(_, D) when D > 6 -> <<"…"/utf8>>;
-sanitize(M, D) when is_map(M) ->
-    maps:from_list(lists:sublist([{key(K), case sensitive(key(K)) of
-                                              true -> ?MASK;
-                                              false -> sanitize(V, D + 1)
-                                          end} || {K, V} <- maps:to_list(M)], 100));
-sanitize(L, D) when is_list(L) ->
-    case L =/= [] andalso io_lib:printable_unicode_list(L) of
-        true -> unicode:characters_to_binary(L);
-        false -> [sanitize(V, D + 1) || V <- lists:sublist(L, 100)]
-    end;
-sanitize(V, _) -> plain(V).
-
-%% A value JSON can carry
-plain(V) when is_binary(V) ->
-    case unicode:characters_to_binary(V) of
-        B when is_binary(B) -> B;
-        _ -> <<"(", (integer_to_binary(byte_size(V)))/binary, " bytes)">>
-    end;
-plain(V) when is_number(V); is_boolean(V); V =:= null -> V;
-plain(undefined) -> null;
-plain(V) when is_atom(V) -> atom_to_binary(V, utf8);
-plain(V) when is_map(V); is_list(V) -> sanitize(V, 1);
-plain(V) -> iolist_to_binary(io_lib:format("~0tp", [V])).
-
-key(K) when is_binary(K) -> K;
-key(K) when is_atom(K) -> atom_to_binary(K, utf8);
-key(K) when is_list(K) -> case safe(fun() -> unicode:characters_to_binary(K) end, error) of B when is_binary(B) -> B; _ -> <<"?">> end;
-key(K) -> iolist_to_binary(io_lib:format("~0tp", [K])).
-
-sensitive(Key) ->
-    Lower = string:lowercase(Key),
-    lists:any(fun(P) -> binary:match(Lower, P) =/= nomatch end, ?REDACT_KEYS).
-
-%% `UserId` -> `user_id`
-snake(Name) ->
-    string:lowercase(re:replace(key(Name), <<"([a-z0-9])([A-Z])">>, <<"\\1_\\2">>, [global, {return, binary}])).
 
 %% The last compile of the project's files, for Studio's overview
 record_compile(DurUs, Compiled, Total) ->

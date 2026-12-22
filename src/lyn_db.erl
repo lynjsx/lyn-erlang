@@ -110,7 +110,7 @@ query(ConnName, Sql0, Bindings) ->
     Start = erlang:monotonic_time(microsecond),
     Res = lyn_sqlite_port:query(Pid, Sql, Bindings),
     Dur = erlang:monotonic_time(microsecond) - Start,
-    lyn_profiler:record_sql(Sql, Bindings, Dur, case Res of {ok, #{rows := Rs}} -> length(Rs); _ -> 0 end),
+    lyn_profiler:record_sql(ConnName, Sql, Bindings, Dur, case Res of {ok, #{rows := Rs}} -> length(Rs); _ -> 0 end),
     case Res of
         {ok, #{rows := Rows}} -> Rows;
         {error, {Code, Msg}} -> error({sql_error, Code, Msg, Sql})
@@ -141,7 +141,7 @@ execute(ConnName, Sql0, Bindings) ->
     Start = erlang:monotonic_time(microsecond),
     Res = lyn_sqlite_port:query(Pid, Sql, Bindings),
     Dur = erlang:monotonic_time(microsecond) - Start,
-    lyn_profiler:record_sql(Sql, Bindings, Dur, case Res of {ok, #{changes := Ch}} -> Ch; _ -> 0 end),
+    lyn_profiler:record_sql(ConnName, Sql, Bindings, Dur, case Res of {ok, #{changes := Ch}} -> Ch; _ -> 0 end),
     case Res of
         {ok, #{changes := Changes, last_insert_rowid := LastId}} ->
             notify_write_tables(Sql),

@@ -172,12 +172,12 @@ dispatch_endpoint(Entry, Params, #lyn_req{} = Req) ->
     Arity = maps:get(arity, Entry, 0),
     invoke_entry(Entry, build_endpoint_args(Arity, Params, Req), Req).
 
-invoke_entry(#{arity := Arity, fqn := Fqn} = Entry, Args, Req) when is_list(Args), length(Args) =:= Arity ->
+invoke_entry(#{arity := Arity} = Entry, Args, Req) when is_list(Args), length(Args) =:= Arity ->
     case lyn_guard:check(Entry, Req) of
         ok ->
             case maybe_forward_service(Entry, Args, Req) of
                 {forwarded, Result} -> Result;
-                local -> call(Entry, Fqn, Args)
+                local -> call(Entry, Args)
             end;
         Refusal ->
             Refusal
@@ -185,19 +185,12 @@ invoke_entry(#{arity := Arity, fqn := Fqn} = Entry, Args, Req) when is_list(Args
 invoke_entry(#{arity := Arity}, _Args, _Req) ->
     {error, 400, iolist_to_binary(io_lib:format("This function takes ~p argument(s)", [Arity])), #{}}.
 
-call(#{module := Mod, fun_atom := FnAtom}, Fqn, Args) ->
-    Start = erlang:monotonic_time(microsecond),
-    Took = fun() -> erlang:monotonic_time(microsecond) - Start end,
-    try apply(Mod, FnAtom, Args) of
-        Res ->
-            lyn_profiler:record_rpc(Fqn, Took(), ok),
-            {ok, Res}
+call(#{module := Mod, fun_atom := FnAtom}, Args) ->
+    try {ok, apply(Mod, FnAtom, Args)}
     catch
-        throw:{lyn_rpc_error, Status, Msg, Errors} ->
-            lyn_profiler:record_rpc(Fqn, Took(), error),
-            {error, Status, Msg, Errors};
+        throw:{lyn_rpc_error, Status, Msg, Errors} -> {error, Status, Msg, Errors};
         Class:Reason:Stack ->
-            lyn_profiler:record_rpc(Fqn, Took(), error),
+            lyn_profiler:record_error(Class, Reason, Stack),
             {exception, Class, Reason, Stack}
     end.
 

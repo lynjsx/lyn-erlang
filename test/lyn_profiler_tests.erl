@@ -70,15 +70,13 @@ values_test() ->
     E = profile(#{path => <<"/v">>, query_string => <<"q=1">>, headers => #{<<"cookie">> => <<"s=1">>, <<"x-api-key">> => <<"k">>, <<"accept">> => <<"*/*">>}},
                 (json_res(#{<<"deep">> => Deep, <<"list">> => "text", <<"secret">> => <<"x">>}, 200))#lyn_res{headers = #{<<"content-type">> => <<"application/json">>, x_atom => [1, 2]}},
                 fun() ->
-                    lyn_profiler:set_route(<<"page">>, <<"/v/:id">>, <<"m:f">>, #{id => {tuple, 1}, "list key" => ok, [16#110000] => x, 1.5 => <<"f">>}),
-                    lyn_profiler:record_rpc(<<"m:f">>, 2500, ok)
+                    lyn_profiler:set_route(<<"page">>, <<"/v/:id">>, <<"m:f">>, #{id => {tuple, 1}, "list key" => ok, [16#110000] => x, 1.5 => <<"f">>})
                 end),
-    ?assertMatch(#{<<"uri">> := <<"/v?q=1">>, <<"route">> := #{<<"kind">> := <<"page">>, <<"pattern">> := <<"/v/:id">>},
-                   <<"rpcs">> := [#{<<"fn">> := <<"m:f">>, <<"status">> := <<"ok">>, <<"durationMs">> := 2.5}]}, E),
+    ?assertMatch(#{<<"uri">> := <<"/v?q=1">>, <<"route">> := #{<<"kind">> := <<"page">>, <<"pattern">> := <<"/v/:id">>}}, E),
     #{<<"params">> := #{<<"route">> := RouteParams}, <<"headers">> := H, <<"response">> := #{<<"preview">> := Preview, <<"headers">> := RH}} = E,
-    ?assertEqual(#{<<"id">> => <<"{tuple,1}">>, <<"list key">> => <<"ok">>, <<"?">> => <<"x">>, <<"1.5">> => <<"f">>}, RouteParams),
+    ?assertEqual(#{<<"id">> => <<"{tuple,1}">>, <<"list key">> => <<"ok">>, <<"{list,[1114112]}">> => <<"x">>, <<"1.5">> => <<"f">>}, RouteParams),
     ?assertMatch(#{<<"cookie">> := ?MASK, <<"x-api-key">> := ?MASK, <<"accept">> := <<"*/*">>}, H),
-    ?assertMatch(#{<<"x_atom">> := [1, 2]}, RH),
+    ?assertMatch(#{<<"x_atom">> := <<1, 2>>}, RH),
     ?assertMatch(#{<<"list">> := <<"text">>, <<"secret">> := ?MASK}, Preview),
     %% Deeper than six levels: cut
     ?assertNotEqual(nomatch, binary:match(lyn_json:encode(Preview), <<"…"/utf8>>)),
@@ -105,3 +103,166 @@ compile_and_list_test() ->
     ?assertEqual(80, length(lyn_profiler:entries())),
     ?assertMatch([#{<<"path">> := <<"85">>} | _], lyn_profiler:entries()),
     lyn_profiler:clear().
+
+%% ---------------------------------------------------------------------------------------------
+%% Secrets, wherever they are
+
+-define(SECRET, <<"Tr0ub4dor & \"3\"<é>"/utf8>>).
+
+form(Path, Body) -> #{method => <<"POST">>, path => Path, body => Body, headers => #{<<"content-type">> => <<"application/x-www-form-urlencoded">>}}.
+json_req(Path, Body) -> #{method => <<"POST">>, path => Path, body => Body, headers => #{<<"content-type">> => <<"application/json">>}}.
+
+no_secret(Entry, Secret) ->
+    Text = lyn_json:encode(Entry),
+    Escaped = lyn_json:encode(Secret),
+    [?assertEqual({F, nomatch, Text}, {F, binary:match(Text, F), Text})
+     || F <- [Secret, binary:part(Escaped, 1, byte_size(Escaped) - 2), uri_string:quote(Secret)]].
+
+%% One password in a form, and everything the request makes of it
+one_secret_everywhere_test() ->
+    Body = uri_string:compose_query([{<<"email">>, <<"a@b.c">>}, {<<"new_password">>, ?SECRET}, {<<"note">>, <<"it is ", ?SECRET/binary>>}]),
+    Req = (form(<<"/reset/", (uri_string:quote(?SECRET))/binary>>, Body))#{
+        query_string => <<"again=", (uri_string:quote(?SECRET))/binary>>,
+        query => #{<<"again">> => ?SECRET}},
+    Req2 = Req#{headers => maps:merge(maps:get(headers, Req), #{<<"referer">> => <<"http://localhost/reset?token=abcdef&x=", (uri_string:quote(?SECRET))/binary>>})},
+    E = profile(Req2, (lyn_response:html(<<"<p>", (lyn_html:escape(?SECRET))/binary, "</p>">>, 500))#lyn_res{
+                    headers = #{<<"content-type">> => <<"text/html">>, <<"location">> => <<"/next?access_token=zyx987&p=", (uri_string:quote(?SECRET))/binary>>}},
+                fun() ->
+                    lyn_profiler:set_route(<<"endpoint">>, <<"/reset/:pw">>, <<"m:reset">>, #{<<"pw">> => ?SECRET}),
+                    lyn_profiler:record_sql(<<"UPDATE users SET seen = '", ?SECRET/binary, "' WHERE id = ?">>, [?SECRET], 10),
+                    lyn_profiler:record_error(error, {badmatch, ?SECRET}, [{m, f, 1, [{file, "app/m.erl"}, {line, 12}]}])
+                end),
+    no_secret(E, ?SECRET),
+    no_secret(E, <<"abcdef">>),
+    no_secret(E, <<"zyx987">>),
+    ?assertMatch(#{<<"params">> := #{<<"body">> := #{<<"email">> := <<"a@b.c">>, <<"new_password">> := ?MASK, <<"note">> := <<"it is ••••••••"/utf8>>}},
+                   <<"error">> := <<"error:{badmatch,", _/binary>>, <<"queryCount">> := 1,
+                   <<"queries">> := [#{<<"connection">> := <<"default">>, <<"time">> := T, <<"bindings">> := [?MASK]}]} when is_float(T), E),
+    ?assertMatch({_, _}, binary:match(maps:get(<<"error">>, E), <<"(app/m.erl:12)">>)).
+
+%% A server function's arguments go by position: matched to its parameters
+positional_arguments_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    _ = lyn_file_compiler:compile_and_load(<<"-module(prof_fns).\n-rpc.\nsign_in(Email, Password, Pin) -> {Email, Password, Pin}.\n"
+                                             "-rpc.\nrename(Id, Name) -> {Id, Name}.\n">>, #{file => <<"/x/prof_fns.lyne">>}),
+    Shown = fun(Body) -> #{<<"params">> := #{<<"rpc">> := R, <<"body">> := B}} = E = profile(json_req(<<"/_lyn/rpc">>, lyn_json:encode(Body)), lyn_response:text(<<>>)),
+                         ?assertEqual(R, B), {R, E} end,
+    {R1, E1} = Shown(#{<<"fn">> => <<"prof_fns:sign_in">>, <<"args">> => [<<"a@b.c">>, <<"letmein-1">>, <<"1234 letmein-1">>]}),
+    ?assertMatch(#{<<"args">> := [<<"a@b.c">>, ?MASK, <<"1234 ••••••••"/utf8>>]}, R1),
+    no_secret(E1, <<"letmein-1">>),
+    {R2, _} = Shown(#{<<"fn">> => <<"prof_fns:rename">>, <<"args">> => [5, <<"plain">>, #{<<"api-key">> => <<"k-123">>, <<"n">> => 9007199254740993}]}),
+    ?assertMatch(#{<<"args">> := [5, <<"plain">>, #{<<"api-key">> := ?MASK, <<"n">> := <<"9007199254740993">>}]}, R2),
+    %% Several calls in one body, and a body whose `fn` isn't a name
+    {R3, _} = Shown(#{<<"batch">> => [#{<<"fn">> => <<"prof_fns:sign_in">>, <<"args">> => [<<"a">>, 123456]}, 7]}),
+    ?assertMatch(#{<<"batch">> := [#{<<"args">> := [<<"a">>, ?MASK]}, 7]}, R3),
+    {R4, _} = Shown(#{<<"fn">> => 5, <<"args">> => [<<"who knows">>, 6]}),
+    ?assertMatch(#{<<"args">> := [?MASK, 6]}, R4),
+    {R5, _} = Shown(#{<<"fn">> => <<"x:y">>}),
+    ?assertEqual(#{<<"fn">> => <<"x:y">>}, R5).
+
+%% Bodies that can't be parsed: JSON cut off or broken, multipart, text
+text_bodies_test() ->
+    Body = fun(Req) -> #{<<"params">> := #{<<"body">> := B}} = E = profile(Req, lyn_response:text(<<>>)), no_secret(E, <<"s3cr3t-value">>), B end,
+    [?assertMatch({_, {_, _}}, {T, binary:match(Body(json_req(<<"/a">>, T)), ?MASK)})
+     || T <- [<<"{\"email\": \"a\", \"password\": \"s3cr3t-value">>, <<"{\"password\": \"s3cr3t-value\", oops}">>, <<"{\"pin_token\": s3cr3t-value, }">>,
+              <<"{\"fn\": \"m:f\", \"args\": [\"s3cr3t-value\", ">>, <<"[{\"apiKey\" : \"s3cr3t-value\"}, ">>, <<"{\"tokens\": [\"s3cr3t-value\"">>,
+              <<"password=s3cr3t-value&a=1">>, <<"x token=s3cr3t-value y">>, <<"a=1&api%5Fkey=s3cr3t-value">>]],
+    Multipart = <<"--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\ns3cr3t-value\r\n--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--b--">>,
+    M = Body(#{method => <<"POST">>, path => <<"/a">>, body => Multipart, headers => #{<<"content-type">> => <<"text/plain">>}}),
+    ?assertMatch({_, _}, binary:match(M, <<"hello">>)),
+    %% Tokens and password hashes, whatever they are called
+    [?assertEqual({T, nomatch}, {T, binary:match(lyn_redact:text(<<"see ", T/binary, " there">>, []), T)})
+     || T <- [<<"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln">>, <<"$2y$12$abcdefghijklmnopqrstuv">>, <<"$argon2id$v=19$m=65536$x">>, <<"pbkdf2_sha256$600000$c2FsdA$aGFzaA">>]],
+    %% A page that shows the password it was sent, in a field
+    ?assertEqual(<<"<input name=\"password\" value=\"", ?MASK/binary, "\"><input name=\"q\" value=\"x\">">>,
+                 lyn_redact:text(<<"<input name=\"password\" value=\"hunter2\"><input name=\"q\" value=\"x\">">>, [])),
+    %% Text that isn't UTF-8 where it is cut
+    Cut = Body(#{method => <<"POST">>, path => <<"/a">>, body => <<(binary:copy(<<"a">>, 4095))/binary, (binary:copy(<<"é"/utf8>>, 9))/binary>>,
+                 headers => #{<<"content-type">> => <<"text/plain">>}}),
+    ?assertEqual(<<(binary:copy(<<"a">>, 4095))/binary, "… (truncated)"/utf8>>, Cut),
+    %% A pattern that gives up says nothing about the text
+    Hard = <<"name=\"", (binary:copy(<<"a\r\n">>, 3000))/binary>>,
+    ?assert(is_binary(lyn_redact:text(Hard, []))).
+
+names_test() ->
+    [?assertEqual({N, true}, {N, lyn_redact:sensitive(N)})
+     || N <- [<<"password">>, <<"PassWord2">>, <<"user_pwd">>, <<"api-key">>, <<"apiKey">>, <<"X-Private-Key">>, <<"resetToken">>, <<"client.secret">>,
+              <<"credentials">>, <<"card_number">>, <<"creditCard">>, <<"cvv2">>, <<"ssn">>, <<"user_ssn">>, <<"SSN">>, password, "secret_text", <<"Authorization">>]],
+    [?assertEqual({N, false}, {N, lyn_redact:sensitive(N)})
+     || N <- [<<"name">>, <<"email">>, <<"className">>, <<"passage">>, <<"card">>, <<>>, <<255>>, 5, {a, b}]].
+
+%% The column that a placeholder belongs to
+sql_columns_test() ->
+    B = fun(Sql, Values) -> lyn_redact:bindings(Sql, Values, [<<"known">>]) end,
+    M = ?MASK,
+    ?assertEqual([M, 1], B(<<"UPDATE users SET password_hash = ? WHERE id = ?">>, [<<"x">>, 1])),
+    ?assertEqual([1, M], B(<<"SELECT * FROM t WHERE id = ? AND \"api_key\" <> ?">>, [1, <<"x">>])),
+    ?assertEqual([M, M, <<"c">>], B(<<"SELECT * FROM t WHERE token IN (?, ?) AND name LIKE ?">>, [<<"a">>, <<"b">>, <<"c">>])),
+    ?assertEqual([<<"n">>, M, <<"n2">>, M], B(<<"INSERT INTO users (name, password) VALUES (?, ?), (?, ?)">>, [<<"n">>, <<"p">>, <<"n2">>, <<"p2">>])),
+    %% Values that aren't placeholders, and functions, count too
+    ?assertEqual([<<"n">>, M, <<"r">>], B(<<"INSERT OR REPLACE INTO users (id, name, password, role) VALUES (1, lower(?), trim(?, ' '), ?)">>, [<<"n">>, <<"p">>, <<"r">>])),
+    ?assertEqual([<<"n">>, M, <<"n">>, M], B(<<"INSERT INTO users (name, secret) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET name = ?, secret = ?">>,
+                                               [<<"n">>, <<"p">>, <<"n">>, <<"p">>])),
+    %% A ? in a text or a comment isn't one, and numbered ones
+    ?assertEqual([<<"a">>, M], B(<<"SELECT '?' /* token = ? */ FROM t -- secret = ?\n WHERE a = ? AND token = ?">>, [<<"a">>, <<"b">>])),
+    ?assertEqual([<<"a">>, M], B(<<"SELECT * FROM t WHERE token = ?2 AND name = ?1">>, [<<"a">>, <<"b">>])),
+    ?assertEqual([M, 5, M, null, M], B(<<"SELECT ?, ?, ?, ?, ?">>, [<<"known">>, 5, <<"$2b$10$abc">>, undefined, <<"pbkdf2_sha256$1$a$b">>])),
+    ?assertEqual([<<"x">>], B(<<"PRAGMA table_info(t)">>, [<<"x">>])),
+    ?assertEqual([], B(<<"not sql (((">>, [])).
+
+limits_test() ->
+    Many = maps:from_list([{integer_to_binary(N), N} || N <- lists:seq(1, 130)]),
+    ?assertMatch(#{<<"…"/utf8>> := <<"(30 more)">>}, lyn_redact:value(Many, [])),
+    ?assertEqual(<<"(20 more)">>, lists:last(lyn_redact:value([<<"v">> || _ <- lists:seq(1, 120)], []))),
+    ?assertEqual([1, 2], lyn_redact:value([1, 2 | tail], [])),
+    ?assertEqual(<<(binary:copy(<<"a">>, 1024))/binary, "…"/utf8>>, lyn_redact:value(binary:copy(<<"a">>, 5000), [])),
+    ?assertEqual(<<"(2 bytes)">>, lyn_redact:value(<<255, 1>>, [])),
+    ?assertEqual([?MASK, 1.5, true, null, <<"ok">>], lyn_redact:value([12345, 1.5, true, null, ok], [<<"12345">>])),
+    ?assertEqual([<<"12345">>, <<"secret-1">>], lyn_redact:secrets(#{<<"token">> => [12345, <<"secret-1">>, true, 7, <<>>], <<"name">> => <<"x">>})),
+    %% At most 50 queries kept, all of them counted
+    E = profile(#{path => <<"/many">>}, lyn_response:text(<<"x">>),
+                fun() -> [lyn_profiler:record_sql(reports, <<"SELECT ", (integer_to_binary(N))/binary>>, [], 1000, 1) || N <- lists:seq(1, 60)] end),
+    ?assertMatch(#{<<"queryCount">> := 60, <<"totalSqlMs">> := 60.0, <<"queries">> := [#{<<"sql">> := <<"SELECT 1">>, <<"connection">> := <<"reports">>} | _]}, E),
+    ?assertEqual(50, length(maps:get(<<"queries">>, E))).
+
+%% Requests that end at the same moment are all kept
+at_once_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    lyn_profiler:clear(),
+    Self = self(),
+    [spawn(fun() ->
+         Req = lyn_request:new(#{path => <<"/p", (integer_to_binary(N))/binary>>}),
+         lyn_profiler:start_request(Req),
+         receive go -> ok after 200 -> ok end,
+         lyn_profiler:finish_request(Req, lyn_response:text(<<>>)),
+         Self ! done
+     end) || N <- lists:seq(1, 40)],
+    [receive done -> ok after 10000 -> error(late) end || _ <- lists:seq(1, 40)],
+    ?assertEqual(40, length(lists:usort([maps:get(<<"path">>, E) || E <- lyn_profiler:entries()]))),
+    lyn_profiler:clear().
+
+%% The console at another path is still Lyn's own: its sign-in isn't recorded. In production nothing is.
+own_pages_and_production_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Dir = lyn_test:tmp_dir("profiler"),
+    Write = fun(F, T) -> P = filename:join(Dir, F), ok = filelib:ensure_dir(P), ok = file:write_file(P, T) end,
+    Write("ui/pages/index.lyne", <<"-module(pr_index).\n-page(\"/\").\nindex() -> <h1>Hi</h1>.\n">>),
+    Write("ui/pages/bad.lyne", <<"-module(pr_bad).\n-page(\"/bad\").\nbad() -> error(on_purpose).\n">>),
+    Write("lyn.json", <<"{\"name\": \"Prof\"}">>),
+    try
+        lyn_admin:configure(#{prefix => <<"/ops">>}),
+        C = lyn_test:new(Dir),
+        lyn_profiler:clear(),
+        _ = lyn_test:post_json(C, <<"/ops/api/login">>, #{<<"email">> => <<"a">>, <<"password">> => <<"b">>}, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
+        ?assertEqual([], lyn_profiler:entries()),
+        _ = lyn_test:get(C, <<"/bad">>),
+        ?assertMatch([#{<<"path">> := <<"/bad">>, <<"status">> := 500, <<"error">> := <<"error:on_purpose", _/binary>>}], lyn_profiler:entries()),
+        lyn_profiler:clear(),
+        Write("lyn.json", <<"{\"name\": \"Prof\", \"env\": \"production\", \"secret\": \"0123456789abcdef0123456789abcdef\"}">>),
+        P = lyn_test:new(Dir),
+        ?assertMatch(#{status := 200}, lyn_test:get(P, <<"/">>)),
+        ?assertEqual([], lyn_profiler:entries())
+    after
+        lyn_admin:configure(#{}),
+        file:del_dir_r(Dir)
+    end.
