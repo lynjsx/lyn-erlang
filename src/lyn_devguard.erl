@@ -210,7 +210,8 @@ host_problem(Req, Allowed, Open) ->
     case {Open, Allowed} of
         {false, []} -> ok;
         _ ->
-            case lyn_bytes:trim(Raw) of
+            %% (blanks only: a NUL is part of the name, and no name has one)
+            case lyn_bytes:trim(Raw, " \t") of
                 %% Every browser sends Host, so a request without one isn't a rebinding page
                 <<>> -> ok;
                 _ ->
@@ -224,9 +225,10 @@ host_problem(Req, Allowed, Open) ->
             end
     end.
 
-%% A browser says another site sent this (also in one of several such headers)
+%% A browser says another site sent this, or Sec-Fetch-Site (or one of several) has a value that no browser sends
 cross_site(Req) ->
-    lists:member(<<"cross-site">>, [lyn_bytes:trim(S, " \t") || S <- binary:split(fetch_site(Req), <<",">>, [global])]).
+    not lists:all(fun(S) -> lists:member(lyn_bytes:trim(S, " \t"), [<<>>, <<"same-origin">>, <<"same-site">>, <<"none">>]) end,
+                  binary:split(fetch_site(Req), <<",">>, [global])).
 
 %% Sec-Fetch-Site in lowercase, `<<>>` without one
 -spec fetch_site(#lyn_req{}) -> binary().

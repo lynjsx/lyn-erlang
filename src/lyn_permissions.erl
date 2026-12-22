@@ -45,7 +45,7 @@ clear() ->
 grants_for(undefined) -> [];
 grants_for(User) when is_map(User) ->
     Direct = case maps:get(<<"permissions">>, User, maps:get(permissions, User, [])) of
-        L when is_list(L) -> [string:lowercase(to_bin(P)) || P <- L];
+        L when is_list(L) -> [lyn_bytes:lowercase(to_bin(P)) || P <- L];
         _ -> []
     end,
     Roles0 = case maps:get(<<"roles">>, User, maps:get(roles, User, undefined)) of
@@ -58,7 +58,7 @@ grants_for(User) when is_map(User) ->
     end,
     RoleGrants = lists:flatmap(
         fun(Role) ->
-            RB = string:lowercase(to_bin(Role)),
+            RB = lyn_bytes:lowercase(to_bin(Role)),
             Default = case RB of
                 <<"admin">> -> [<<"*">>];
                 <<"superadmin">> -> [<<"*">>];
@@ -82,11 +82,11 @@ allowed(undefined, _Perm, _Resource) ->
     false;
 allowed(User, Perm0, Resource) ->
     PermStr = to_bin(Perm0),
-    Parts = [string:trim(P) || P <- re:split(PermStr, <<"[|,]+">>), string:trim(P) =/= <<>>],
+    Parts = [T || P <- re:split(PermStr, <<"[|,]+">>), T <- [lyn_bytes:trim(P)], T =/= <<>>],
     Grants = grants_for(User),
     lists:any(
         fun(Needed0) ->
-            Needed = string:lowercase(Needed0),
+            Needed = lyn_bytes:lowercase(Needed0),
             case lyn_state:get_global(?NS_POLICY, Needed) of
                 Fun when is_function(Fun, 2) ->
                     Fun(User, Resource) =:= true;
@@ -139,7 +139,12 @@ wildcard_match(Grant, Needed, Suffix) ->
             false
     end.
 
+%% (a role or a permission may come from a table's row: a number, NULL, bytes that aren't UTF-8)
 to_bin(undefined) -> <<>>;
+to_bin(null) -> <<>>;
 to_bin(B) when is_binary(B) -> B;
+to_bin(N) when is_integer(N) -> integer_to_binary(N);
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
-to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).
+to_bin(L) when is_list(L) ->
+    case unicode:characters_to_binary(L) of B when is_binary(B) -> B; _ -> <<>> end;
+to_bin(_) -> <<>>.

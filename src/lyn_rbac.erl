@@ -79,7 +79,7 @@ role_ids(User) ->
     end,
     FromRole = case maps:get(<<"role">>, User, maps:get(role, User, undefined)) of
         Role when is_binary(Role), Role =/= <<>> ->
-            [I || #{<<"id">> := I} <- lyn_db:query(<<"SELECT id FROM lyn_roles WHERE slug = ?">>, [string:lowercase(string:trim(Role))])];
+            [I || #{<<"id">> := I} <- lyn_db:query(<<"SELECT id FROM lyn_roles WHERE slug = ?">>, [norm(Role)])];
         _ -> []
     end,
     lists:usort([I || I <- FromUser ++ FromRole, is_integer(I)]).
@@ -104,7 +104,7 @@ discover(#{config := Cfg} = Project) ->
         [{P, #{<<"kind">> => <<"component_attr">>, <<"tag">> => <<"-permission(...)">>, <<"component">> => maps:get(name, C, <<>>),
                <<"file">> => Rel(File), <<"line">> => maps:get(line, C, 0)}, #{}}
          || C <- maps:get(components, Meta, []), P <- maps:get(permission, C, [])]
-        ++ [{P, #{<<"kind">> => <<"function_attr">>, <<"tag">> => <<"-permission(...)">>, <<"component">> => maps:get(name, F, <<>>),
+        ++ [{P, #{<<"kind">> => <<"component_attr">>, <<"tag">> => <<"-permission(...)">>, <<"component">> => maps:get(name, F, <<>>),
                   <<"file">> => Rel(File), <<"line">> => maps:get(line, F, 0)}, #{}}
             || F <- maps:get(server_functions, Meta, []), P <- maps:get(permission, F, [])]
     end, maps:get(compiled, Project, [])),
@@ -132,11 +132,11 @@ add(Key, Source, Info, Acc) ->
     Description = maps:get(description, Info, <<>>),
     Custom = maps:get(custom, Info, false),
     E0 = maps:get(Key, Acc, #{<<"key">> => Key, <<"label">> => humanize_key(Key), <<"category">> => category_of(Key),
-                              <<"description">> => <<>>, <<"isCustom">> => false, <<"custom">> => false, <<"sources">> => []}),
+                              <<"description">> => <<>>, <<"isCustom">> => false, <<"sources">> => []}),
     E1 = case Label =/= <<>> andalso maps:get(<<"label">>, E0) =:= humanize_key(Key) of true -> E0#{<<"label">> => Label}; false -> E0 end,
     E2 = case Category =/= <<>> andalso maps:get(<<"category">>, E1) =:= category_of(Key) of true -> E1#{<<"category">> => Category}; false -> E1 end,
     E3 = case Description =/= <<>> andalso maps:get(<<"description">>, E2) =:= <<>> of true -> E2#{<<"description">> => Description}; false -> E2 end,
-    E4 = case Custom of true -> E3#{<<"isCustom">> => true, <<"custom">> => true}; false -> E3 end,
+    E4 = case Custom of true -> E3#{<<"isCustom">> => true}; false -> E3 end,
     Sources = maps:get(<<"sources">>, E4),
     Acc#{Key => E4#{<<"sources">> => case lists:member(Source, Sources) of true -> Sources; false -> [Source | Sources] end}}.
 
@@ -249,92 +249,87 @@ delete_permission(Key0) ->
             N > 0
     end.
 
-%% A new role (Id undefined) or a change to one
+%% A new role (Id undefined) or a change to one. In one transaction, so that two at once can't take the same slug, and
+%% a role is never seen without its permissions.
 save_role(Id, Name0, Slug0, Description, Permissions) ->
     ensure_tables(),
-    Name = string:trim(text(Name0)),
-    Name =:= <<>> andalso error({rbac, <<"Role name is required.">>}),
-    Slug = slug(case Slug0 of undefined -> Name; <<>> -> Name; S -> S end),
-    Clash = lyn_db:query_one(<<"SELECT id FROM lyn_roles WHERE slug = ?">>, [Slug]),
-    RoleId = case Id of
-        undefined ->
-            Clash =:= undefined orelse error({rbac, <<"Role slug '", Slug/binary, "' already exists.">>}),
-            lyn_db:insert_get_id(<<"INSERT INTO lyn_roles (slug, name, description, is_system, created_at) VALUES (?, ?, ?, 0, ?)">>,
-                                 [Slug, Name, string:trim(text(Description)), now_text()]);
-        _ ->
-            get_role(Id) =/= undefined orelse error({rbac, iolist_to_binary(io_lib:format("Role #~p not found.", [Id]))}),
-            case Clash of
-                #{<<"id">> := Other} when Other =/= Id, Slug0 =/= undefined -> error({rbac, <<"Role slug '", Slug/binary, "' is already in use.">>});
-                _ -> ok
-            end,
-            case Slug0 of
-                undefined -> lyn_db:execute(<<"UPDATE lyn_roles SET name = ?, description = ?, updated_at = ? WHERE id = ?">>,
-                                            [Name, string:trim(text(Description)), now_text(), Id]);
-                _ -> lyn_db:execute(<<"UPDATE lyn_roles SET name = ?, slug = ?, description = ?, updated_at = ? WHERE id = ?">>,
-                                    [Name, Slug, string:trim(text(Description)), now_text(), Id])
-            end,
-            Id
-    end,
-    lyn_db:transaction(fun() ->
-        lyn_db:execute(<<"DELETE FROM lyn_role_permissions WHERE role_id = ?">>, [RoleId]),
-        [lyn_db:execute(<<"INSERT INTO lyn_role_permissions (role_id, permission_key) VALUES (?, ?)">>, [RoleId, K]) || K <- norm_list(Permissions)]
+    RoleId = lyn_db:transaction(fun() ->
+        R = save_named(<<"lyn_roles">>, <<"Role">>, Id, Name0, Slug0, Description),
+        lyn_db:execute(<<"DELETE FROM lyn_role_permissions WHERE role_id = ?">>, [R]),
+        [lyn_db:execute(<<"INSERT INTO lyn_role_permissions (role_id, permission_key) VALUES (?, ?)">>, [R, K]) || K <- norm_list(Permissions)],
+        R
     end),
     get_role(RoleId).
 
 delete_role(Id) ->
     ensure_tables(),
-    lyn_db:execute(<<"DELETE FROM lyn_role_permissions WHERE role_id = ?">>, [Id]),
-    lyn_db:execute(<<"DELETE FROM lyn_group_roles WHERE role_id = ?">>, [Id]),
-    lyn_db:execute(<<"DELETE FROM lyn_user_roles WHERE role_id = ?">>, [Id]),
-    #{changes := N} = lyn_db:execute(<<"DELETE FROM lyn_roles WHERE id = ?">>, [Id]),
-    N > 0.
-
-save_group(Id, Name0, Slug0, Description, RoleIds, MemberIds) ->
-    ensure_tables(),
-    Name = string:trim(text(Name0)),
-    Name =:= <<>> andalso error({rbac, <<"User group name is required.">>}),
-    Slug = slug(case Slug0 of undefined -> Name; <<>> -> Name; S -> S end),
-    Clash = lyn_db:query_one(<<"SELECT id FROM lyn_user_groups WHERE slug = ?">>, [Slug]),
-    GroupId = case Id of
-        undefined ->
-            Clash =:= undefined orelse error({rbac, <<"User group slug '", Slug/binary, "' already exists.">>}),
-            lyn_db:insert_get_id(<<"INSERT INTO lyn_user_groups (slug, name, description, created_at) VALUES (?, ?, ?, ?)">>,
-                                 [Slug, Name, string:trim(text(Description)), now_text()]);
-        _ ->
-            get_group(Id) =/= undefined orelse error({rbac, iolist_to_binary(io_lib:format("User group #~p not found.", [Id]))}),
-            case Clash of
-                #{<<"id">> := Other} when Other =/= Id, Slug0 =/= undefined -> error({rbac, <<"User group slug '", Slug/binary, "' is already in use.">>});
-                _ -> ok
-            end,
-            case Slug0 of
-                undefined -> lyn_db:execute(<<"UPDATE lyn_user_groups SET name = ?, description = ?, updated_at = ? WHERE id = ?">>,
-                                            [Name, string:trim(text(Description)), now_text(), Id]);
-                _ -> lyn_db:execute(<<"UPDATE lyn_user_groups SET name = ?, slug = ?, description = ?, updated_at = ? WHERE id = ?">>,
-                                    [Name, Slug, string:trim(text(Description)), now_text(), Id])
-            end,
-            Id
-    end,
     lyn_db:transaction(fun() ->
-        lyn_db:execute(<<"DELETE FROM lyn_group_roles WHERE group_id = ?">>, [GroupId]),
-        [lyn_db:execute(<<"INSERT INTO lyn_group_roles (group_id, role_id) VALUES (?, ?)">>, [GroupId, R]) || R <- lists:usort([R || R <- RoleIds, is_integer(R), R > 0])],
-        lyn_db:execute(<<"DELETE FROM lyn_user_group_members WHERE group_id = ?">>, [GroupId]),
-        [lyn_db:execute(<<"INSERT INTO lyn_user_group_members (group_id, user_id) VALUES (?, ?)">>, [GroupId, U])
-         || U <- lists:usort([string:trim(text(M)) || M <- MemberIds]), U =/= <<>>]
+        lyn_db:execute(<<"DELETE FROM lyn_role_permissions WHERE role_id = ?">>, [Id]),
+        lyn_db:execute(<<"DELETE FROM lyn_group_roles WHERE role_id = ?">>, [Id]),
+        lyn_db:execute(<<"DELETE FROM lyn_user_roles WHERE role_id = ?">>, [Id]),
+        #{changes := N} = lyn_db:execute(<<"DELETE FROM lyn_roles WHERE id = ?">>, [Id]),
+        N > 0
+    end).
+
+save_group(Id, Name0, Slug0, Description, RoleIds0, MemberIds) ->
+    ensure_tables(),
+    RoleIds = lists:usort(RoleIds0),
+    GroupId = lyn_db:transaction(fun() ->
+        G = save_named(<<"lyn_user_groups">>, <<"User group">>, Id, Name0, Slug0, Description),
+        %% A role that isn't there can't be judged now, and a later role could get its id
+        Known = [R || #{<<"id">> := R} <- lyn_db:query(<<"SELECT id FROM lyn_roles">>, [])],
+        [error({rbac, <<"Role #", (text(R))/binary, " not found.">>}) || R <- RoleIds -- Known],
+        lyn_db:execute(<<"DELETE FROM lyn_group_roles WHERE group_id = ?">>, [G]),
+        [lyn_db:execute(<<"INSERT INTO lyn_group_roles (group_id, role_id) VALUES (?, ?)">>, [G, R]) || R <- RoleIds],
+        lyn_db:execute(<<"DELETE FROM lyn_user_group_members WHERE group_id = ?">>, [G]),
+        [lyn_db:execute(<<"INSERT INTO lyn_user_group_members (group_id, user_id) VALUES (?, ?)">>, [G, U])
+         || U <- lists:usort([string:trim(text(M)) || M <- MemberIds]), U =/= <<>>],
+        G
     end),
     get_group(GroupId).
 
+%% The row of a role or a user group; gives its id
+save_named(Table, What, Id, Name0, Slug0, Description0) ->
+    Name = string:trim(text(Name0)),
+    Name =:= <<>> andalso error({rbac, <<What/binary, " name is required.">>}),
+    Given = Slug0 =/= undefined andalso Slug0 =/= <<>>,
+    Slug = slug(case Given of true -> Slug0; false -> Name end),
+    Description = string:trim(text(Description0)),
+    Taken = case lyn_db:query_one(<<"SELECT id FROM ", Table/binary, " WHERE slug = ?">>, [Slug]) of #{<<"id">> := T} -> T; _ -> undefined end,
+    case Id of
+        undefined ->
+            Taken =:= undefined orelse error({rbac, <<What/binary, " slug '", Slug/binary, "' already exists.">>}),
+            System = case Table of <<"lyn_roles">> -> {<<", is_system">>, <<", 0">>}; _ -> {<<>>, <<>>} end,
+            lyn_db:insert_get_id(<<"INSERT INTO ", Table/binary, " (slug, name, description, created_at", (element(1, System))/binary, ") VALUES (?, ?, ?, ?",
+                                   (element(2, System))/binary, ")">>, [Slug, Name, Description, now_text()]);
+        _ ->
+            lyn_db:query_one(<<"SELECT id FROM ", Table/binary, " WHERE id = ?">>, [Id]) =/= undefined
+                orelse error({rbac, <<What/binary, " #", (integer_to_binary(Id))/binary, " not found.">>}),
+            lyn_db:execute(<<"UPDATE ", Table/binary, " SET name = ?, description = ?, updated_at = ? WHERE id = ?">>, [Name, Description, now_text(), Id]),
+            case Given of
+                true ->
+                    Taken =:= undefined orelse Taken =:= Id orelse error({rbac, <<What/binary, " slug '", Slug/binary, "' is already in use.">>}),
+                    lyn_db:execute(<<"UPDATE ", Table/binary, " SET slug = ? WHERE id = ?">>, [Slug, Id]);
+                false -> ok
+            end,
+            Id
+    end.
+
 delete_group(Id) ->
     ensure_tables(),
-    lyn_db:execute(<<"DELETE FROM lyn_group_roles WHERE group_id = ?">>, [Id]),
-    lyn_db:execute(<<"DELETE FROM lyn_user_group_members WHERE group_id = ?">>, [Id]),
-    #{changes := N} = lyn_db:execute(<<"DELETE FROM lyn_user_groups WHERE id = ?">>, [Id]),
-    N > 0.
+    lyn_db:transaction(fun() ->
+        lyn_db:execute(<<"DELETE FROM lyn_group_roles WHERE group_id = ?">>, [Id]),
+        lyn_db:execute(<<"DELETE FROM lyn_user_group_members WHERE group_id = ?">>, [Id]),
+        #{changes := N} = lyn_db:execute(<<"DELETE FROM lyn_user_groups WHERE id = ?">>, [Id]),
+        N > 0
+    end).
 
 %% A user's groups, roles (and why they have them) and the permissions they get, from the users table when there is one
 inspect_user(UserId) ->
     Uid = text(UserId),
     Row = case lists:member(<<"users">>, safe_tables()) of
-        true -> lyn_db:query_one(<<"SELECT * FROM users WHERE CAST(id AS TEXT) = ?">>, [Uid]);
+        %% (a users table may have no id column)
+        true -> try lyn_db:query_one(<<"SELECT * FROM users WHERE CAST(id AS TEXT) = ?">>, [Uid]) catch error:{sql_error, _, _, _} -> undefined end;
         false -> undefined
     end,
     User = case Row of
@@ -352,7 +347,7 @@ inspect_user(UserId) ->
                             Sources0, lyn_db:query(<<"SELECT role_id FROM lyn_user_roles WHERE user_id = ?">>, [Uid]));
         false -> Sources0
     end,
-    Sources = case string:lowercase(string:trim(text(maps:get(<<"role">>, User, <<>>)))) of
+    Sources = case norm(maps:get(<<"role">>, User, <<>>)) of
         <<>> -> Sources1;
         Slug -> lists:foldl(fun(#{<<"id">> := Rid, <<"slug">> := S}, A) when S =:= Slug ->
                                     maps:update_with(Rid, fun(L) -> L ++ [<<"user.role (", Slug/binary, ")">>] end, [<<"user.role (", Slug/binary, ")">>], A);
@@ -383,7 +378,8 @@ wildcard(G, N, Suffix) ->
 split_keys(Raw) ->
     lists:usort([K || P <- re:split(Raw, <<"[|,]+">>), K <- [norm(P)], K =/= <<>>]).
 
-norm(K) -> string:lowercase(string:trim(text(K))).
+%% (a key or a role may come from a table, and may hold any byte)
+norm(K) -> lyn_bytes:lowercase(lyn_bytes:trim(text(K))).
 
 norm_list(L) -> lists:usort([K || X <- L, is_binary(X) orelse is_list(X), K <- [norm(X)], K =/= <<>>]).
 
@@ -400,8 +396,10 @@ humanize_key(Key) ->
 
 humanize_word(W) ->
     Spaced = re:replace(re:replace(W, <<"([a-z])([A-Z])">>, <<"\\1 \\2">>, [global, {return, binary}]), <<"[_-]">>, <<" ">>, [global, {return, binary}]),
-    Words = [X || X <- binary:split(string:lowercase(string:trim(Spaced)), <<" ">>, [global]), X =/= <<>>],
-    iolist_to_binary(lists:join(<<" ">>, [<<(string:uppercase(binary:part(X, 0, 1)))/binary, (binary:part(X, 1, byte_size(X) - 1))/binary>> || X <- Words])).
+    Words = [X || X <- binary:split(norm(Spaced), <<" ">>, [global]), X =/= <<>>],
+    iolist_to_binary(lists:join(<<" ">>, [titlecase(X) || X <- Words])).
+
+titlecase(Word) -> try string:titlecase(Word) catch error:_ -> Word end.
 
 slug(Text) ->
     case string:trim(string:lowercase(re:replace(text(Text), <<"[^a-zA-Z0-9]+">>, <<"_">>, [global, {return, binary}])), both, "_") of

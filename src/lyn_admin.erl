@@ -11,8 +11,11 @@
 %%   - In development without any of those it is in "loopback dev mode": this computer only (lyn_devguard:local/1: a
 %%     loopback peer, and no header of a tunnel or a proxy saying that it connects for someone elsewhere; Host
 %%     localhost / *.localhost / an IP / LYN_ADMIN_HOSTS). The quick sign-in also needs a Host of this computer
-%%     (localhost, *.localhost, a loopback address), and its sessions end once that no longer holds, or a password,
-%%     ability, guard or authenticator is set.
+%%     (localhost, *.localhost, a loopback address), and its sessions end once that no longer holds, a password,
+%%     ability, guard or authenticator is set, or the account is deleted, demoted or gets another password.
+%%   - Host is checked in development also when LYN_ADMIN_PASSWORD(_HASH) is set: a page that re-points its own name
+%%     at this computer could sign in with it. In production, or with an ability, guard or authenticator, only the
+%%     allowed names are checked, when there are some.
 %%   - Signing in: the app's `authenticate` fun, LYN_ADMIN_EMAIL/USER + LYN_ADMIN_PASSWORD_HASH (or LYN_ADMIN_PASSWORD,
 %%     12 characters or more), or the users table (an administrator's role unless an ability is configured). 10 tries
 %%     a minute per address, 20 per 5 minutes per account from addresses that haven't signed in to it lately.
@@ -29,8 +32,10 @@
 -define(HOSTS_ENV, "LYN_ADMIN_HOSTS").
 -define(SESSION_KEY, <<"_lyn_admin_auth">>).
 -define(MARK_KEY, <<"_lyn_admin_auth_mark">>).
-%% The mark of a session that the quick sign-in made, which no password backs
--define(QUICK_MARK, <<"quick">>).
+%% What the mark of a session that the quick sign-in made starts with: no password backs it. The account's own follows.
+-define(QUICK_MARK, "quick:").
+%% The console's own tabs, which no group of items takes the place of
+-define(OWN_TABS, [<<"overview">>, <<"rbac">>, <<"docs">>]).
 -define(RBAC_ABILITY, <<"admin.rbac">>).
 -define(ADMIN_ROLES, [<<"admin">>, <<"super">>, <<"superadmin">>, <<"super_admin">>, <<"owner">>]).
 -define(MIN_PASSWORD, 12).
@@ -129,6 +134,10 @@ ability() ->
 guarded() ->
     guard() =/= undefined orelse ability() =/= undefined orelse authenticate_fun() =/= undefined orelse has_env_credentials().
 
+%% The app chose who gets in: a guard, an ability or an authenticator
+own_access_rule() ->
+    guard() =/= undefined orelse maps:get(ability, options(), undefined) =/= undefined orelse authenticate_fun() =/= undefined.
+
 allow_loopback_dev() -> not prod().
 
 loopback_dev_mode() -> allow_loopback_dev() andalso not guarded().
@@ -151,7 +160,7 @@ handle(_Req, _Project) ->
 route(Sub, Req, Project) ->
     IsApi = string:prefix(Sub, <<"/api/">>) =/= nomatch,
     Allowed = lyn_devguard:allowed_hosts(?HOSTS_ENV, maps:get(allowed_hosts, options(), [])),
-    case lyn_devguard:host_problem(Req, Allowed, not guarded()) of
+    case lyn_devguard:host_problem(Req, Allowed, allow_loopback_dev() andalso not own_access_rule()) of
         {refused, Name} ->
             fail(403, <<"Lyn Admin does not answer to Host '", Name/binary, "'. Add LYN_ADMIN_HOSTS=", Name/binary,
                         " or pass allowed_hosts to lyn_admin:configure/1.">>);
@@ -172,10 +181,13 @@ route2(<<"/api/", Action/binary>>, _, Req, Project) when Action =:= <<"login">>;
     case admin_call_problem(Req) of
         {refused, Res} -> Res;
         ok ->
-            case Action of
-                <<"login">> -> api_login(Req, Project);
-                <<"logout">> -> api_logout(Req);
-                <<"dev-login">> -> api_dev_login(Req)
+            try
+                case Action of
+                    <<"login">> -> api_login(Req, Project);
+                    <<"logout">> -> api_logout(Req);
+                    <<"dev-login">> -> api_dev_login(Req)
+                end
+            catch throw:{bad_request, Status, Msg} -> fail(Status, Msg)
             end
     end;
 route2(Sub, IsApi, #lyn_req{method = M} = Req, Project) ->
@@ -295,8 +307,7 @@ can(Ability) -> lyn_permissions:allowed(current_user(), Ability).
 
 %% (a users table's row, or the app's signed-in user)
 is_administrator(User) when is_map(User) ->
-    Role = string:lowercase(string:trim(text(maps:get(<<"role">>, User, maps:get(role, User, <<>>))))),
-    lists:member(Role, ?ADMIN_ROLES) orelse lyn_permissions:allowed(User, <<"*">>) orelse lyn_permissions:allowed(User, <<"admin">>).
+    has_admin_role(User) orelse lyn_permissions:allowed(User, <<"*">>) orelse lyn_permissions:allowed(User, <<"admin">>).
 
 %% ---------------------------------------------------------------------------------------------
 %% The console's session
@@ -305,8 +316,8 @@ admin_session_user() ->
     case lyn_auth:session_get(?SESSION_KEY) of
         #{} = User ->
             Valid = case lyn_auth:session_get(?MARK_KEY) of
-                %% The quick sign-in's: while it may be used, by this request
-                ?QUICK_MARK -> get({?MODULE, quick_sign_in}) =:= true;
+                %% The quick sign-in's: while it may be used, by this request, and by this account
+                <<?QUICK_MARK, _/binary>> = Mark -> get({?MODULE, quick_sign_in}) =:= true andalso quick_mark(User) =:= Mark;
                 Mark when is_binary(Mark) -> current_mark(User, Mark) =:= Mark;
                 %% Without a mark: an authenticator's, or a quick sign-in's from before those were marked
                 _ -> authenticate_fun() =/= undefined
@@ -321,6 +332,19 @@ admin_session_user() ->
                     undefined
             end;
         _ -> undefined
+    end.
+
+%% The mark of a quick sign-in's session, or `undefined` when the account isn't one of the picker's any more. A users
+%% table's account has its own mark too, so that a new password ends the session.
+quick_mark(User) ->
+    case current_mark(User, undefined) of
+        Mark when is_binary(Mark) -> <<?QUICK_MARK, Mark/binary>>;
+        undefined ->
+            Id = maps:get(<<"id">>, User, null),
+            case [A || A <- admin_accounts(), lyn_dev_json:same_id(maps:get(<<"id">>, A, null), Id)] of
+                [_ | _] -> <<?QUICK_MARK>>;
+                [] -> undefined
+            end
     end.
 
 %% What a session that signed in with this user's password holds to tell that it still is their password
@@ -388,9 +412,9 @@ api_login(#lyn_req{method = <<"POST">>} = Req, _Project) ->
     case lyn_rate_limit:check(<<"lyn_admin_login:", Address/binary>>, 10, 60) of
         {denied, Retry} -> too_many(Retry);
         {ok, _} ->
-            Body = body(Req),
-            Identity = string:trim(scalar(maps:get(<<"email">>, Body, maps:get(<<"username">>, Body, <<>>)))),
-            Password = scalar(maps:get(<<"password">>, Body, <<>>)),
+            Body = lyn_dev_json:body(Req),
+            Identity = lyn_dev_json:trimmed(case lyn_dev_json:has(<<"email">>, Body) of true -> <<"email">>; false -> <<"username">> end, Body),
+            Password = lyn_dev_json:text(<<"password">>, Body),
             case Identity =:= <<>> orelse Password =:= <<>> of
                 true -> fail(422, <<"Email/username and password are required.">>);
                 false ->
@@ -549,30 +573,37 @@ api_logout(_) ->
 %% nothing else decides who gets in, and for a request made here to a name of this computer. A name in LYN_ADMIN_HOSTS
 %% doesn't count: it may be a tunnel's.
 dev_login_allowed(Req) ->
-    loopback_dev_mode() andalso local_peer(Req) andalso lyn_devguard:asks_for_this_computer(Req).
+    is_developer(Req) andalso lyn_devguard:asks_for_this_computer(Req).
+
+is_developer(Req) -> loopback_dev_mode() andalso local_peer(Req).
 
 dev_accounts(Req) ->
     case dev_login_allowed(Req) of
         false -> [];
-        true ->
-            [maps:without([<<"password">>, <<"password_hash">>], A) || A <- (try lyn_auth:accounts(50) catch _:_ -> [] end),
-                lists:member(string:lowercase(string:trim(text(maps:get(<<"role">>, A, <<>>)))), ?ADMIN_ROLES)]
+        true -> admin_accounts()
     end.
+
+%% The app's accounts with an administrator's role (lyn_auth:accounts/1 leaves out every secret)
+admin_accounts() ->
+    [A || A <- (try lyn_auth:accounts(50) catch _:_ -> [] end), has_admin_role(A)].
+
+has_admin_role(User) ->
+    lists:member(lyn_bytes:lowercase(lyn_bytes:trim(text(maps:get(<<"role">>, User, maps:get(role, User, <<>>))))), ?ADMIN_ROLES).
 
 api_dev_login(#lyn_req{method = <<"POST">>} = Req) ->
     case dev_login_allowed(Req) of
         false -> fail(403, <<"Quick admin picker is only available on localhost in development">>);
         true ->
-            case text(maps:get(<<"id">>, body(Req), <<>>)) of
-                <<>> -> fail(422, <<"Specify an admin account id">>);
+            case lyn_dev_json:id(lyn_dev_json:body(Req)) of
+                null -> fail(422, <<"Specify an admin account id">>);
                 Id ->
-                    case [A || A <- dev_accounts(Req), text(maps:get(<<"id">>, A, <<>>)) =:= Id] of
+                    case [A || A <- admin_accounts(), lyn_dev_json:same_id(maps:get(<<"id">>, A, null), Id)] of
                         [] -> fail(403, <<"Admin account not found or does not have an admin role">>);
                         [Picked | _] ->
                             lyn_auth:login(Picked),
                             User = normalize_user(Picked),
                             ok = lyn_auth:console_login(?SESSION_KEY, User),
-                            lyn_auth:session_put(?MARK_KEY, ?QUICK_MARK),
+                            lyn_auth:session_put(?MARK_KEY, quick_mark(User)),
                             ok_json(#{<<"user">> => User})
                     end
             end
@@ -603,6 +634,7 @@ api(Action, #lyn_req{method = M} = Req, Project) ->
                 end
             catch
                 error:{rbac, Msg} -> fail(422, Msg);
+                throw:{bad_request, Status, Msg} -> fail(Status, Msg);
                 throw:{admin_error, Status, Msg} -> fail(Status, Msg);
                 throw:{lyn_rpc_error, Status, Msg, _} -> fail(Status, Msg);
                 Class:Reason:Stack ->
@@ -645,13 +677,20 @@ page_vars() ->
       <<"__ADMIN_PREFIX__">> => lyn_html:escape(prefix())}.
 
 login_html(Req, _Project) ->
-    Accounts = [#{<<"id">> => text(maps:get(<<"id">>, A, <<>>)),
+    Accounts = [#{<<"id">> => lyn_dev_json:cell(maps:get(<<"id">>, A, null)),
                   <<"name">> => null_or_text(maps:get(<<"name">>, A, null)),
                   <<"email">> => null_or_text(maps:get(<<"email">>, A, null)),
                   <<"role">> => null_or_text(maps:get(<<"role">>, A, null))} || A <- dev_accounts(Req)],
     Studio = case studio_url() of S when is_binary(S), S =/= <<>> -> S; _ -> null end,
     lyn_port_info:page("admin-login.html", (page_vars())#{
-        <<"__LOGIN_JSON__">> => lyn_port_info:script_json(#{<<"studioUrl">> => Studio, <<"devAccounts">> => Accounts})}).
+        <<"__LOGIN_JSON__">> => lyn_port_info:script_json(open_at_localhost(Req, #{<<"studioUrl">> => Studio, <<"devAccounts">> => Accounts}))}).
+
+%% The developer, at a name such as myapp.test: the quick sign-in works for them at localhost, and the page says so
+open_at_localhost(Req, Login) ->
+    case is_developer(Req) andalso not lyn_devguard:asks_for_this_computer(Req) andalso has_users_table() of
+        true -> Login#{<<"openAtLocalhost">> => true};
+        false -> Login
+    end.
 
 api_schema(_Req, Project) ->
     Filter = ability() =/= undefined orelse guard() =/= undefined,
@@ -705,7 +744,7 @@ discover(#{config := Cfg} = Project, Filter) ->
             undefined when Plain -> false;
             undefined ->
                 case IncludeAll orelse (AutoDiscover andalso convention(F)) of
-                    true -> {true, build_item(Kind, F, infer_meta(F), Source, case IncludeAll of true -> <<"all">>; false -> <<"convention">> end, Files, Cfg)};
+                    true -> {true, build_item(Kind, F, infer_meta(F), Source, <<"convention">>, Files, Cfg)};
                     false -> false
                 end
         end
@@ -716,8 +755,12 @@ discover(#{config := Cfg} = Project, Filter) ->
         {maps:get(<<"order">>, A), string:lowercase(maps:get(<<"title">>, A)), maps:get(<<"id">>, A)}
             =< {maps:get(<<"order">>, B), string:lowercase(maps:get(<<"title">>, B)), maps:get(<<"id">>, B)}
     end, Visible),
-    #{items => Items, groups => groups(Items)}.
+    Groups = groups(Items),
+    Slugs = maps:from_list([{Key, Slug} || {Key, #{<<"slug">> := Slug}} <- Groups]),
+    #{items => [I#{<<"groupSlug">> => maps:get(string:lowercase(G), Slugs)} || #{<<"group">> := G} = I <- Items],
+      groups => [G || {_, G} <- Groups]}.
 
+%% [{lowercase name, group}], in the order of the tabs
 groups(Items) ->
     Registered = persistent_term:get({?MODULE, groups}, #{}),
     Map = lists:foldl(fun(I, Acc) ->
@@ -745,8 +788,21 @@ groups(Items) ->
         Acc#{Key => G0#{<<"count">> => maps:get(<<"count">>, G0) + 1,
                         <<"types">> => maps:update_with(T, fun(N) -> N + 1 end, 1, maps:get(<<"types">>, G0))}}
     end, #{}, Items),
-    lists:sort(fun(A, B) -> {maps:get(<<"order">>, A), string:lowercase(maps:get(<<"name">>, A))} =< {maps:get(<<"order">>, B), string:lowercase(maps:get(<<"name">>, B))} end,
-               maps:values(Map)).
+    unique_slugs(lists:sort(fun({_, A}, {_, B}) ->
+        {maps:get(<<"order">>, A), string:lowercase(maps:get(<<"name">>, A))} =< {maps:get(<<"order">>, B), string:lowercase(maps:get(<<"name">>, B))}
+    end, maps:to_list(Map)), ?OWN_TABS).
+
+%% Two groups never share a tab: "R&D" and "R D", or two names without a Latin letter, come to the same slug
+unique_slugs([], _Taken) -> [];
+unique_slugs([{Key, #{<<"slug">> := Base} = G} | Rest], Taken) ->
+    Slug = free_slug(Base, Base, 2, Taken),
+    [{Key, G#{<<"slug">> := Slug}} | unique_slugs(Rest, [Slug | Taken])].
+
+free_slug(Slug, Base, N, Taken) ->
+    case lists:member(Slug, Taken) of
+        true -> free_slug(<<Base/binary, "-", (integer_to_binary(N))/binary>>, Base, N + 1, Taken);
+        false -> Slug
+    end.
 
 can_access_item(Item) ->
     case maps:get(<<"ability">>, Item, null) of
@@ -908,7 +964,7 @@ base_item(Meta, Name, Params) ->
         <<"groupOrder">> => case maps:get(group_order, Meta, undefined) of N when is_integer(N) -> N; _ -> null end,
         <<"type">> => Type,
         <<"title">> => case string:trim(text(maps:get(title, Meta, <<>>))) of <<>> -> humanize(Name); Tt -> Tt end,
-        <<"icon">> => case maps:get(icon, Meta, undefined) of undefined -> null; I -> text(I) end,
+        <<"icon">> => text(maps:get(icon, Meta, <<>>)),
         <<"order">> => case maps:get(order, Meta, 100) of O when is_integer(O) -> O; _ -> 100 end,
         <<"hasUpload">> => lists:any(fun(#{<<"input">> := In}) -> In =:= <<"file">> end, Params),
         <<"params">> => Params,
@@ -1069,10 +1125,10 @@ doc_comment(_, _) -> <<>>.
 %% Invoke
 
 api_invoke(#lyn_req{method = <<"POST">>} = Req, Project) ->
-    Body = body(Req),
-    case maps:get(<<"id">>, Body, null) of
-        Id0 when is_binary(Id0) ->
-            Id = string:trim(Id0),
+    Body = lyn_dev_json:body(Req),
+    Id = case maps:get(<<"id">>, Body, null) of Id0 when is_binary(Id0) -> lyn_bytes:trim(Id0); _ -> <<>> end,
+    case Id of
+        <<_, _/binary>> ->
             Args = case maps:get(<<"args">>, Body, #{}) of A when is_map(A) -> A; _ -> #{} end,
             #{items := Items} = discover(Project, false),
             case [I || #{<<"id">> := I0} = I <- Items, I0 =:= Id] of
@@ -1267,85 +1323,103 @@ rbac_users() ->
         false -> [];
         true ->
             [#{<<"id">> => text(maps:get(<<"id">>, R, <<>>)),
-               <<"name">> => text(maps:get(<<"name">>, R, maps:get(<<"email">>, R, <<"#", (text(maps:get(<<"id">>, R, <<>>)))/binary>>))),
+               <<"name">> => hd([T || V <- [maps:get(<<"name">>, R, null), maps:get(<<"email">>, R, null), <<"#", (text(maps:get(<<"id">>, R, <<>>)))/binary>>],
+                                      T <- [text(V)], T =/= <<>>]),
                <<"email">> => text(maps:get(<<"email">>, R, <<>>)),
-               <<"role">> => text(maps:get(<<"role">>, R, <<>>))} || R <- lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT 200">>, [])]
+               <<"role">> => text(maps:get(<<"role">>, R, <<>>))}
+             %% (a users table without an id column: nobody a group could have as its member)
+             || R <- (try lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT 200">>, []) catch _:_ -> [] end), is_map_key(<<"id">>, R)]
     end.
 
 api_rbac_permissions(#lyn_req{method = <<"POST">>} = Req) ->
-    case Req#lyn_req.json of
-        #{} = B ->
-            require_grantable([string:lowercase(text(maps:get(<<"key">>, B, <<>>)))]),
-            ok_json(#{<<"permission">> => lyn_rbac:save_permission(maps:get(<<"key">>, B, <<>>), maps:get(<<"label">>, B, <<>>),
-                                                                    maps:get(<<"category">>, B, <<>>), maps:get(<<"description">>, B, <<>>))});
-        _ -> fail(400, <<"JSON payload required">>)
-    end;
+    B = lyn_dev_json:body(Req, required),
+    Key = lyn_dev_json:text(<<"key">>, B),
+    require_grantable([Key]),
+    ok_json(#{<<"permission">> => lyn_rbac:save_permission(Key, lyn_dev_json:text(<<"label">>, B), lyn_dev_json:text(<<"category">>, B),
+                                                            lyn_dev_json:text(<<"description">>, B))});
 api_rbac_permissions(#lyn_req{method = <<"DELETE">>} = Req) ->
-    Key = case Req#lyn_req.json of #{<<"key">> := K} -> text(K); _ -> text(maps:get(<<"key">>, Req#lyn_req.query, <<>>)) end,
-    require_grantable([string:lowercase(Key)]),
-    ok_json(#{<<"deleted">> => lyn_rbac:delete_permission(Key)});
+    case lyn_dev_json:trimmed(<<"key">>, deleted(Req, <<"key">>)) of
+        <<>> -> fail(400, <<"Permission key is required">>);
+        Key ->
+            %% (it is taken away from every role that has it)
+            require_grantable([Key]),
+            ok_json(#{<<"deleted">> => lyn_rbac:delete_permission(Key)})
+    end;
 api_rbac_permissions(_) -> method_not_allowed(<<"POST, DELETE">>).
 
-body_id(Req) ->
-    case Req#lyn_req.json of
-        #{<<"id">> := I} -> int(I);
-        _ -> int(maps:get(<<"id">>, Req#lyn_req.query, 0))
+%% What to delete: the body's field or, without a body, the query's
+deleted(#lyn_req{body = Raw, query = Query} = Req, Key) ->
+    case lyn_bytes:trim(Raw) of
+        <<>> -> maps:with([Key], Query);
+        _ -> lyn_dev_json:body(Req)
     end.
 
+%% A role's or a group's own short name, when the body has one
+slug_field(B) ->
+    case lyn_dev_json:trimmed(<<"slug">>, B) of <<>> -> undefined; Slug -> Slug end.
+
+role_permissions(null) -> [];
+role_permissions(Id) -> case lyn_rbac:get_role(Id) of #{<<"permissions">> := P} -> P; _ -> [] end.
+
+group_permissions(null) -> [];
+group_permissions(Id) -> case lyn_rbac:get_group(Id) of #{<<"effectivePermissions">> := P} -> P; _ -> [] end.
+
 api_rbac_roles(#lyn_req{method = <<"POST">>} = Req) ->
-    case Req#lyn_req.json of
-        #{} = B ->
-            Id = case int(maps:get(<<"id">>, B, 0)) of N when N > 0 -> N; _ -> undefined end,
-            Perms = [text(P) || P <- list(maps:get(<<"permissions">>, B, []))],
-            Old = case Id of undefined -> []; _ -> case lyn_rbac:get_role(Id) of #{<<"permissions">> := P} -> P; _ -> [] end end,
-            require_grantable([string:lowercase(P) || P <- Perms] ++ Old),
-            Slug = case maps:get(<<"slug">>, B, null) of S when is_binary(S) -> S; _ -> undefined end,
-            ok_json(#{<<"role">> => lyn_rbac:save_role(Id, maps:get(<<"name">>, B, <<>>), Slug, maps:get(<<"description">>, B, <<>>), Perms)});
-        _ -> fail(400, <<"JSON payload required">>)
-    end;
+    B = lyn_dev_json:body(Req, required),
+    Id = lyn_dev_json:row_id(B),
+    Perms = lyn_dev_json:texts(<<"permissions">>, B),
+    Slug = slug_field(B),
+    require_grantable(Perms ++ role_permissions(Id)),
+    ok_json(#{<<"role">> => lyn_rbac:save_role(null_to_undefined(Id), lyn_dev_json:text(<<"name">>, B), Slug, lyn_dev_json:text(<<"description">>, B), Perms)});
 api_rbac_roles(#lyn_req{method = <<"DELETE">>} = Req) ->
-    case body_id(Req) of
-        Id when Id > 0 ->
-            require_grantable(case lyn_rbac:get_role(Id) of #{<<"permissions">> := P} -> P; _ -> [] end),
-            ok_json(#{<<"deleted">> => lyn_rbac:delete_role(Id)});
-        _ -> fail(400, <<"Role id is required">>)
+    case lyn_dev_json:row_id(deleted(Req, <<"id">>)) of
+        null -> fail(400, <<"Role id is required">>);
+        Id ->
+            require_grantable(role_permissions(Id)),
+            ok_json(#{<<"deleted">> => lyn_rbac:delete_role(Id)})
     end;
 api_rbac_roles(_) -> method_not_allowed(<<"POST, DELETE">>).
 
 api_rbac_groups(#lyn_req{method = <<"POST">>} = Req) ->
-    case Req#lyn_req.json of
-        #{} = B ->
-            Id = case int(maps:get(<<"id">>, B, 0)) of N when N > 0 -> N; _ -> undefined end,
-            RoleIds = [int(R) || R <- list(maps:get(<<"roleIds">>, B, []))],
-            Members = [text(M) || M <- list(maps:get(<<"memberIds">>, B, []))],
-            RolePerms = lists:append([P || R <- RoleIds, #{<<"permissions">> := P} <- [lyn_rbac:get_role(R)]]),
-            Old = case Id of undefined -> []; _ -> case lyn_rbac:get_group(Id) of #{<<"effectivePermissions">> := P} -> P; _ -> [] end end,
-            require_grantable(RolePerms ++ Old),
-            Slug = case maps:get(<<"slug">>, B, null) of S when is_binary(S) -> S; _ -> undefined end,
-            ok_json(#{<<"group">> => lyn_rbac:save_group(Id, maps:get(<<"name">>, B, <<>>), Slug, maps:get(<<"description">>, B, <<>>), RoleIds, Members)});
-        _ -> fail(400, <<"JSON payload required">>)
-    end;
+    B = lyn_dev_json:body(Req, required),
+    Id = lyn_dev_json:row_id(B),
+    RoleIds = lyn_dev_json:row_ids(<<"roleIds">>, B),
+    Members = lyn_dev_json:texts(<<"memberIds">>, B),
+    Slug = slug_field(B),
+    require_grantable(lists:append([role_permissions(R) || R <- RoleIds]) ++ group_permissions(Id)),
+    ok_json(#{<<"group">> => lyn_rbac:save_group(null_to_undefined(Id), lyn_dev_json:text(<<"name">>, B), Slug, lyn_dev_json:text(<<"description">>, B),
+                                                  RoleIds, Members)});
 api_rbac_groups(#lyn_req{method = <<"DELETE">>} = Req) ->
-    case body_id(Req) of
-        Id when Id > 0 ->
-            require_grantable(case lyn_rbac:get_group(Id) of #{<<"effectivePermissions">> := P} -> P; _ -> [] end),
-            ok_json(#{<<"deleted">> => lyn_rbac:delete_group(Id)});
-        _ -> fail(400, <<"User group id is required">>)
+    case lyn_dev_json:row_id(deleted(Req, <<"id">>)) of
+        null -> fail(400, <<"User group id is required">>);
+        Id ->
+            require_grantable(group_permissions(Id)),
+            ok_json(#{<<"deleted">> => lyn_rbac:delete_group(Id)})
     end;
 api_rbac_groups(_) -> method_not_allowed(<<"POST, DELETE">>).
 
 api_rbac_inspect(#lyn_req{method = <<"GET">>, query = Q}) ->
-    case string:trim(text(maps:get(<<"userId">>, Q, <<>>))) of
+    case lyn_bytes:trim(text(maps:get(<<"userId">>, Q, <<>>))) of
         <<>> -> fail(400, <<"Specify userId">>);
-        Uid0 ->
-            Uid = try binary_to_integer(Uid0) catch _:_ -> Uid0 end,
-            #{user := User, groups := Groups, roles := Roles, permissions := Perms} = lyn_rbac:inspect_user(Uid),
-            Check = case string:trim(text(maps:get(<<"check">>, Q, <<>>))) of
-                <<>> -> #{};
-                Key -> #{<<"check">> => #{<<"key">> => Key, <<"allowed">> => lyn_permissions:allowed(User, Key)}}
+        Asked ->
+            %% ("007" is somebody else than 7)
+            Uid = case (try binary_to_integer(Asked) catch _:_ -> undefined end) of
+                N when is_integer(N) -> case integer_to_binary(N) of Asked -> N; _ -> Asked end;
+                undefined -> Asked
             end,
-            ok_json(Check#{<<"user">> => maps:with([<<"id">>, <<"name">>, <<"email">>, <<"role">>], User), <<"groups">> => Groups,
-                           <<"roles">> => Roles, <<"permissions">> => Perms, <<"effectivePermissions">> => Perms})
+            Known = lyn_auth:find_account(Uid, <<>>) =/= undefined,
+            #{user := User, groups := Groups, roles := Roles, permissions := Perms} = lyn_rbac:inspect_user(Uid),
+            case Known orelse (not has_users_table() andalso (Groups =/= [] orelse Roles =/= [])) of
+                false -> fail(404, <<"No user has the id ", Asked/binary>>);
+                true ->
+                    Check = case lyn_bytes:trim(text(maps:get(<<"check">>, Q, <<>>))) of
+                        <<>> -> #{};
+                        Key -> #{<<"check">> => #{<<"key">> => Key, <<"allowed">> => lyn_permissions:allowed(User, Key)}}
+                    end,
+                    %% (only what the users list shows of them)
+                    ok_json(Check#{<<"user">> => lyn_dev_json:row(maps:with([<<"id">>, <<"name">>, <<"email">>, <<"role">>], User)),
+                                   <<"groups">> => Groups, <<"roles">> => Roles, <<"permissions">> => Perms})
+            end
     end;
 api_rbac_inspect(_) -> method_not_allowed(<<"GET">>).
 
@@ -1372,14 +1446,11 @@ ok_json(Map) -> lyn_response:json(Map#{<<"ok">> => true}, 200).
 
 fail(Status, Msg) -> lyn_response:json(#{<<"ok">> => false, <<"error">> => Msg}, Status).
 
-body(#lyn_req{json = J}) when is_map(J) -> J;
-body(_) -> #{}.
-
 humanize(Text) ->
     S1 = re:replace(text(Text), <<"([a-z])([A-Z])">>, <<"\\1 \\2">>, [global, {return, binary}]),
     S2 = re:replace(S1, <<"[_\\-.]+">>, <<" ">>, [global, {return, binary}]),
     Words = [W || W <- binary:split(string:lowercase(string:trim(S2)), <<" ">>, [global]), W =/= <<>>],
-    iolist_to_binary(lists:join(<<" ">>, [<<(string:uppercase(binary:part(W, 0, 1)))/binary, (binary:part(W, 1, byte_size(W) - 1))/binary>> || W <- Words])).
+    iolist_to_binary(lists:join(<<" ">>, [string:titlecase(W) || W <- Words])).
 
 slugify(Text) ->
     case string:trim(string:lowercase(re:replace(text(Text), <<"[^a-zA-Z0-9]+">>, <<"-">>, [global, {return, binary}])), both, "-") of
@@ -1392,13 +1463,8 @@ prefix_of(P, B) -> string:prefix(B, P) =/= nomatch.
 suffix(Bin, S) ->
     byte_size(Bin) >= byte_size(S) andalso binary:part(Bin, byte_size(Bin) - byte_size(S), byte_size(S)) =:= S.
 
-int(I) when is_integer(I) -> I;
-int(B) when is_binary(B) -> try binary_to_integer(string:trim(B)) catch _:_ -> 0 end;
-int(F) when is_float(F) -> trunc(F);
-int(_) -> 0.
-
-list(L) when is_list(L) -> L;
-list(_) -> [].
+null_to_undefined(null) -> undefined;
+null_to_undefined(V) -> V.
 
 null_if_undefined(undefined) -> null;
 null_if_undefined(V) -> V.
@@ -1415,7 +1481,3 @@ text(undefined) -> <<>>;
 text(A) when is_atom(A) -> atom_to_binary(A, utf8);
 text(L) when is_list(L) -> try unicode:characters_to_binary(L) catch _:_ -> <<>> end;
 text(_) -> <<>>.
-
-%% A JSON scalar as text; objects and arrays are nothing
-scalar(V) when is_map(V); is_list(V) -> <<>>;
-scalar(V) -> text(V).

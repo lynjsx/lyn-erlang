@@ -266,22 +266,31 @@ bodies_test() ->
              ?assertEqual({A, Raw, Want}, {A, Raw, status(R)}),
              ?assertMatch(#{<<"ok">> := false, <<"error">> := <<_/binary>>}, json(R))
          end || {A, Raw, Want} <- [
-             {<<"login">>, <<"{">>, 422}, {<<"login">>, <<>>, 422}, {<<"login">>, <<"null">>, 422}, {<<"login">>, <<"[]">>, 422},
+             {<<"login">>, <<"{">>, 400}, {<<"login">>, <<>>, 422}, {<<"login">>, <<"null">>, 400}, {<<"login">>, <<"[]">>, 400},
+             {<<"login">>, <<"{\"username\": true, \"password\": \"x\"}">>, 422}, {<<"dev-login">>, <<"{">>, 400}, {<<"dev-login">>, <<"{\"id\": [1]}">>, 422},
+             {<<"dev-login">>, <<"{\"id\": \"1x\"}">>, 403}, {<<"dev-login">>, <<"{\"id\": 1.0}">>, 422},
              {<<"login">>, <<"{\"email\": {\"a\": 1}, \"password\": \"x\"}">>, 422}, {<<"login">>, <<"{\"email\": \"a\", \"password\": [1]}">>, 422}, {<<"login">>, <<"{\"email\": \"  \", \"password\": \"x\"}">>, 422},
              {<<"dev-login">>, <<"{\"id\": null}">>, 422}, {<<"dev-login">>, <<"{}">>, 422},
-             {<<"invoke">>, <<"{\"id\": 5}">>, 400}, {<<"invoke">>, <<"{}">>, 400}, {<<"invoke">>, <<"[1]">>, 400},
+             {<<"invoke">>, <<"{\"id\": 5}">>, 400}, {<<"invoke">>, <<"{\"id\": \" \"}">>, 400}, {<<"invoke">>, <<"{}">>, 400}, {<<"invoke">>, <<"{\"id\"">>, 400}, {<<"invoke">>, <<"[1]">>, 400},
              {<<"invoke">>, <<"{\"id\": \"  nope  \"}">>, 404},
              {<<"rbac/permissions">>, <<"[]">>, 400}, {<<"rbac/roles">>, <<"5">>, 400}, {<<"rbac/groups">>, <<"\"x\"">>, 400},
              {<<"rbac/permissions">>, <<"{\"key\": {\"a\": 1}}">>, 422}, {<<"rbac/permissions">>, <<"{\"key\": \"Bad key!\"}">>, 422}, {<<"rbac/permissions">>, <<"{\"key\": \"a\\u0000b\"}">>, 422},
-             {<<"rbac/roles">>, <<"{\"name\": \"\"}">>, 422}, {<<"rbac/groups">>, <<"{\"name\": null}">>, 422}]],
-        [?assertEqual({A, 400}, {A, status(araw(In, <<"DELETE">>, A, Raw))})
-         || {A, Raw} <- [{<<"rbac/roles">>, <<"{}">>}, {<<"rbac/groups">>, <<"{\"id\": \"x\"}">>}]],
-        %% No key: nothing to delete, as in every port
-        ?assertMatch(#{<<"ok">> := true, <<"deleted">> := false}, json(araw(In, <<"DELETE">>, <<"rbac/permissions">>, <<"[]">>))),
+             {<<"rbac/roles">>, <<"{\"name\": \"\"}">>, 422}, {<<"rbac/groups">>, <<"{\"name\": null}">>, 422},
+             %% One field of the wrong type is refused by name, and nothing is saved
+             {<<"rbac/roles">>, <<"{\"name\": [\"x\"]}">>, 422}, {<<"rbac/roles">>, <<"{\"name\": \"x\", \"id\": 1.5}">>, 422},
+             {<<"rbac/roles">>, <<"{\"name\": \"x\", \"id\": -1}">>, 422}, {<<"rbac/roles">>, <<"{\"name\": \"x\", \"permissions\": \"a.b\"}">>, 422},
+             {<<"rbac/roles">>, <<"{\"name\": \"x\", \"permissions\": [{\"a\": 1}]}">>, 422}, {<<"rbac/roles">>, <<"{\"name\": \"x\", \"slug\": {}}">>, 422},
+             {<<"rbac/groups">>, <<"{\"name\": \"x\", \"roleIds\": 1}">>, 422}, {<<"rbac/groups">>, <<"{\"name\": \"x\", \"roleIds\": [true]}">>, 422},
+             {<<"rbac/groups">>, <<"{\"name\": \"x\", \"memberIds\": {\"a\": 1}}">>, 422}, {<<"rbac/groups">>, <<"{\"name\": \"x\", \"memberIds\": [[1]]}">>, 422}]],
+        ?assertMatch(#{<<"roles">> := [], <<"groups">> := []}, json(aget(In, <<"rbac">>))),
+        [?assertEqual({A, Raw, Want}, {A, Raw, status(araw(In, <<"DELETE">>, A, Raw))})
+         || {A, Raw, Want} <- [{<<"rbac/roles">>, <<"{}">>, 400}, {<<"rbac/roles">>, <<>>, 400}, {<<"rbac/groups">>, <<"{\"id\": \"x\"}">>, 422},
+                               {<<"rbac/groups">>, <<"{\"id\": 0}">>, 400}, {<<"rbac/permissions">>, <<"[]">>, 400}, {<<"rbac/permissions">>, <<"{}">>, 400},
+                               {<<"rbac/permissions">>, <<"{\"key\": 5.5}">>, 200}, {<<"rbac/permissions">>, <<"{\"key\": [\"a\"]}">>, 422}]],
         ?assertEqual(400, status(aget(In, <<"rbac/inspect">>))),
-        %% Someone who isn't there has nothing (as in every port), whatever is checked
-        ?assertMatch(#{<<"ok">> := true, <<"check">> := #{<<"allowed">> := false}},
-                     json(aget(In, <<"rbac/inspect?userId=999&check=reports.view">>))),
+        %% Nobody has this id: said, rather than somebody without permissions. "007" is somebody else than 7.
+        [?assertEqual({U, 404, <<"No user has the id ", U/binary>>}, {U, status(R), maps:get(<<"error">>, json(R))})
+         || U <- [<<"999">>, <<"01">>, <<"1x">>, <<"99999999999999999999999">>], R <- [aget(In, <<"rbac/inspect?check=reports.view&userId=", U/binary>>)]],
         %% Arguments that aren't a map are no arguments
         ?assertMatch(#{<<"ok">> := true}, json(apost(In, <<"invoke">>, #{<<"id">> => <<"admin_rpc:admin_ops:kpi_summary">>, <<"args">> => <<"x">>}))),
         %% A path value the route can't take
@@ -583,7 +592,7 @@ discovery_test() ->
         ?assert(lists:member(<<"admin_rpc:edge_hidden:plain_admin">>, Off)),
         lyn_admin:configure(#{include_all => true}),
         All = maps:get(<<"items">>, json(aget(C, <<"schema">>))),
-        ?assertMatch([#{<<"discovery">> := <<"all">>}], [I || #{<<"id">> := <<"admin_rpc:admin_ops:kpi_summary">>} = I <- All])
+        ?assertMatch([#{<<"discovery">> := <<"convention">>}], [I || #{<<"id">> := <<"admin_rpc:admin_ops:kpi_summary">>} = I <- All])
     end).
 
 fields_test() ->
@@ -693,11 +702,14 @@ rbac_edges_test() ->
         ?assertMatch(#{<<"role">> := #{<<"name">> := <<"Renamed">>}},
                      json(apost(A, <<"rbac/roles">>, #{<<"id">> => integer_to_binary(R1), <<"name">> => <<"Renamed">>, <<"permissions">> => []}))),
         ?assertEqual(422, status(apost(A, <<"rbac/roles">>, #{<<"id">> => 999, <<"name">> => <<"Ghost">>}))),
-        %% A group with members that don't exist and roles that don't exist
-        G = apost(A, <<"rbac/groups">>, #{<<"name">> => <<"Grp">>, <<"roleIds">> => [R1, 999], <<"memberIds">> => [2, 9007199254740993, <<"x">>]}),
+        %% A role that doesn't exist: a later one could get its id, with permissions that nobody could judge here
+        NoRole = apost(A, <<"rbac/groups">>, #{<<"name">> => <<"Grp">>, <<"roleIds">> => [R1, 999]}),
+        ?assertEqual({422, <<"Role #999 not found.">>}, {status(NoRole), maps:get(<<"error">>, json(NoRole))}),
+        ?assertMatch(#{<<"groups">> := []}, json(aget(A, <<"rbac">>))),
+        %% Members needn't exist (the app may keep its accounts elsewhere); their ids are text
+        G = apost(A, <<"rbac/groups">>, #{<<"name">> => <<"Grp">>, <<"roleIds">> => [R1, integer_to_binary(R1)], <<"memberIds">> => [2, 9007199254740993, <<"x">>, <<" ">>]}),
         ?assertEqual(200, status(G)),
-        %% Ids are kept as given (as every port does); only roles that exist are listed, members are text
-        #{<<"group">> := #{<<"id">> := G1, <<"roleIds">> := [R1, 999], <<"roles">> := [#{<<"id">> := R1}],
+        #{<<"group">> := #{<<"id">> := G1, <<"roleIds">> := [R1], <<"roles">> := [#{<<"id">> := R1}],
                            <<"memberIds">> := [<<"2">>, <<"9007199254740993">>, <<"x">>]}} = json(G),
         Rbac = json(aget(A, <<"rbac">>)),
         ?assertMatch([#{<<"id">> := G1}], maps:get(<<"groups">>, Rbac)),
@@ -752,7 +764,9 @@ more_discovery_test() ->
         ?assertEqual(404, status(invoke(C, <<"admin_rpc:edge_elsewhere:far">>))),
         %% A path with nothing but api/admin, fields that aren't a list, a group with nothing for a slug
         ?assertMatch(#{<<"group">> := <<"General">>}, item(C, <<"endpoint:GET:/api/admin">>)),
-        ?assertMatch(#{<<"params">> := [], <<"group">> := <<"🎉"/utf8>>, <<"groupSlug">> := <<"general">>}, item(C, <<"endpoint:POST:/api/admin/loose">>)),
+        %% ("General" has that slug: two groups never share a tab)
+        ?assertMatch(#{<<"params">> := [], <<"icon">> := <<>>, <<"group">> := <<"🎉"/utf8>>, <<"groupSlug">> := <<"general-2">>},
+                     item(C, <<"endpoint:POST:/api/admin/loose">>)),
         %% Field options that aren't a map, options that aren't a list, keys as text
         ?assertEqual([{<<"a">>, <<"text">>, <<"string">>}, {<<"b">>, <<"text">>, <<"string">>}, {<<"c">>, <<"textarea">>, <<"string">>}],
                      P(<<"endpoint:POST:/api/admin/odd_fields">>)),
@@ -858,14 +872,14 @@ more_dev_accounts_test() ->
         users(Dir),
         _ = lyn_db:execute(<<"INSERT INTO users (id, name, email, role) VALUES (4, NULL, NULL, 'admin')">>, []),
         Page = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>)),
-        [?assertNotEqual({F, nomatch}, {F, binary:match(Page, F)}) || F <- [<<"\"id\":\"4\"">>, <<"\"name\":null">>, <<"\"email\":null">>]],
+        [?assertNotEqual({F, nomatch}, {F, binary:match(Page, F)}) || F <- [<<"\"id\":4,">>, <<"\"name\":null">>, <<"\"email\":null">>]],
         lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"r-1">>, <<"name">> => null, <<"role">> => <<"Admin">>},
                                                   #{<<"id">> => undefined, <<"email">> => undefined, <<"role">> => <<"admin">>}] end),
         try
             Page2 = maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>)),
             [?assertNotEqual({F, nomatch}, {F, binary:match(Page2, F)}) || F <- [<<"\"id\":\"r-1\"">>, <<"\"role\":\"Admin\"">>,
-                                                                              <<"{\"email\":null,\"id\":\"\"">>]],
-            ?assertEqual(nomatch, binary:match(Page2, <<"\"id\":\"4\"">>)),
+                                                                              <<"{\"email\":null,\"id\":null">>]],
+            ?assertEqual(nomatch, binary:match(Page2, <<"\"id\":4,">>)),
             ?assertMatch(#{<<"user">> := #{<<"id">> := <<"r-1">>}}, json(apost(C, <<"dev-login">>, #{<<"id">> => <<"r-1">>})))
         after lyn_auth:set_accounts_resolver(undefined) end
     end).
@@ -876,14 +890,155 @@ more_rbac_test() ->
         %% A guard lets someone in without an account: they may change every role
         lyn_admin:configure(#{guard => fun(_) -> true end}),
         #{<<"role">> := #{<<"id">> := R1}} = json(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"Any">>, <<"permissions">> => [<<"billing.refund">>]})),
-        %% Ids as floats, booleans and text; lists that aren't lists
-        ?assertMatch(#{<<"role">> := #{<<"name">> := <<"Float id">>, <<"permissions">> := []}},
-                     json(apost(C, <<"rbac/roles">>, #{<<"id">> => R1 * 1.0, <<"name">> => <<"Float id">>, <<"permissions">> => <<"not a list">>}))),
-        #{<<"group">> := G} = json(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"G">>, <<"roleIds">> => [1.9, true, integer_to_binary(R1)],
-                                                                 <<"memberIds">> => #{<<"not">> => <<"a list">>}})),
+        %% An id as text is that id; a float isn't one (bodies_test has the rest)
+        ?assertMatch(#{<<"role">> := #{<<"id">> := R1, <<"name">> := <<"Text id">>, <<"slug">> := <<"any">>}},
+                     json(apost(C, <<"rbac/roles">>, #{<<"id">> => integer_to_binary(R1), <<"name">> => <<"Text id">>, <<"permissions">> => null}))),
+        ?assertEqual(422, status(apost(C, <<"rbac/roles">>, #{<<"id">> => R1 * 1.0, <<"name">> => <<"Float id">>}))),
+        #{<<"group">> := G} = json(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"G">>, <<"roleIds">> => [integer_to_binary(R1)]})),
         ?assertMatch(#{<<"roleIds">> := [R1], <<"memberIds">> := []}, G),
+        %% Changing one: its short name only when one is sent, and never another's
+        #{<<"role">> := #{<<"id">> := R2}} = json(apost(C, <<"rbac/roles">>, #{<<"name">> => <<"Second">>})),
+        ?assertMatch(#{<<"role">> := #{<<"slug">> := <<"second_one">>}}, json(apost(C, <<"rbac/roles">>, #{<<"id">> => R2, <<"name">> => <<"Second">>, <<"slug">> => <<"Second one">>}))),
+        InUse = apost(C, <<"rbac/roles">>, #{<<"id">> => R2, <<"name">> => <<"Changed">>, <<"slug">> => <<"any">>}),
+        ?assertEqual({422, <<"Role slug 'any' is already in use.">>}, {status(InUse), maps:get(<<"error">>, json(InUse))}),
+        ?assertMatch(#{<<"name">> := <<"Second">>, <<"slug">> := <<"second_one">>}, lyn_rbac:get_role(R2)),
+        #{<<"group">> := #{<<"id">> := G2}} = json(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"G 2">>})),
+        ?assertEqual(422, status(apost(C, <<"rbac/groups">>, #{<<"id">> => G2, <<"name">> => <<"G 2">>, <<"slug">> => <<"g">>}))),
+        ?assertEqual(422, status(apost(C, <<"rbac/groups">>, #{<<"id">> => 999, <<"name">> => <<"Ghost">>}))),
+        ?assertEqual(422, status(apost(C, <<"rbac/groups">>, #{<<"name">> => <<"g">>}))),
+        ?assertMatch(#{<<"group">> := #{<<"name">> := <<"Better">>, <<"slug">> := <<"g_2">>}}, json(apost(C, <<"rbac/groups">>, #{<<"id">> => G2, <<"name">> => <<"Better">>}))),
+        %% Without a body, the query says what to delete
+        ?assertMatch(#{<<"deleted">> := true}, json(araw(C, <<"DELETE">>, <<"rbac/roles?id=", (integer_to_binary(R2))/binary>>, <<>>))),
+        ?assertMatch(#{<<"deleted">> := false}, json(araw(C, <<"DELETE">>, <<"rbac/permissions?key=never.made">>, <<>>))),
         %% Inspect without a check
         I = json(aget(C, <<"rbac/inspect?userId=1">>)),
         ?assertNot(maps:is_key(<<"check">>, I)),
         ?assertMatch(#{<<"user">> := #{<<"id">> := 1, <<"email">> := <<"al@example.com">>}}, I)
+    end).
+
+%% The same new role twice at once: one is made, the other told that the name is taken
+same_role_twice_at_once_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        In = client(apost(C, <<"dev-login">>, #{<<"id">> => 1})),
+        Self = self(),
+        [begin
+             [spawn(fun() -> Self ! {made, status(apost(In, A, #{<<"name">> => <<"Same">>}))} end) || _ <- lists:seq(1, 6)],
+             Got = lists:sort([receive {made, X} -> X after 20000 -> timeout end || _ <- lists:seq(1, 6)]),
+             ?assertEqual({A, [200, 422, 422, 422, 422, 422]}, {A, Got})
+         end || A <- [<<"rbac/roles">>, <<"rbac/groups">>]]
+    end).
+
+%% Names and roles in the users table that aren't UTF-8 (a BLOB, a wrong import), and a name without a Latin letter:
+%% the tab still opens, and nobody gets or loses a permission by it
+odd_bytes_in_users_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        _ = lyn_db:execute(<<"UPDATE users SET name = CAST(x'41ff42' AS TEXT), role = CAST(x'ff' AS TEXT) WHERE id = 2">>, []),
+        _ = lyn_db:execute(<<"INSERT INTO users (id, name, email, role) VALUES (5, NULL, NULL, x'00ff'), (6, '', 'six@example.com', NULL)">>, []),
+        In = client(apost(C, <<"dev-login">>, #{<<"id">> => 1})),
+        R = aget(In, <<"rbac">>),
+        ?assertEqual(200, status(R)),
+        Names = maps:from_list([{maps:get(<<"id">>, U), maps:get(<<"name">>, U)} || U <- maps:get(<<"users">>, json(R))]),
+        ?assertMatch(#{<<"5">> := <<"#5">>, <<"6">> := <<"six@example.com">>, <<"2">> := <<"A", _/binary>>}, Names),
+        I = aget(In, <<"rbac/inspect?userId=2&check=reports.view">>),
+        ?assertMatch({200, #{<<"check">> := #{<<"allowed">> := false}, <<"roles">> := []}}, {status(I), json(I)}),
+        ?assertEqual(200, status(aget(In, <<"rbac/inspect?userId=5">>))),
+        %% A permission whose first letter isn't ASCII, in the app's own code
+        ok = lyn_permissions:define(<<"été.voir"/utf8>>, #{}),
+        try ?assertMatch([#{<<"category">> := <<"Été"/utf8>>, <<"label">> := <<"Été — Voir"/utf8>>}],
+                         [P || #{<<"key">> := <<"été.voir"/utf8>>} = P <- maps:get(<<"permissions">>, json(aget(In, <<"rbac">>)))])
+        after lyn_permissions:clear() end
+    end).
+
+%% A users table without an id column: nobody a group could have, and no error
+users_without_ids_test() ->
+    with_app(fun(C, Dir) ->
+        {ok, _} = lyn_db:connect(filename:join(Dir, "app.sqlite")),
+        ok = lyn_db:exec_raw(<<"CREATE TABLE users (email TEXT, password_hash TEXT, role TEXT)">>),
+        _ = lyn_db:execute(<<"INSERT INTO users VALUES ('al@example.com', ?, 'admin')">>, [lyn_auth:hash_password(<<"right-password">>)]),
+        In = client(login(C, <<"al@example.com">>, <<"right-password">>)),
+        ?assertMatch(#{<<"users">> := []}, json(aget(In, <<"rbac">>))),
+        ?assertEqual(404, status(aget(In, <<"rbac/inspect?userId=1">>)))
+    end).
+
+%% A group never takes the place of one of the console's own tabs, nor of another group with the same letters
+group_slugs_test() ->
+    with_app(fun(C, _) ->
+        Ids = [<<"a1">>, <<"a2">>, <<"a3">>, <<"a4">>, <<"a5">>, <<"a6">>],
+        try
+            [lyn_admin:register(I, fun() -> ok end, #{group => G})
+             || {I, G} <- lists:zip(Ids, [<<"R&D">>, <<"R D">>, <<"r-d">>, <<"RBAC">>, <<"Docs">>, <<"é"/utf8>>])],
+            #{<<"items">> := Items, <<"groups">> := Groups} = json(aget(C, <<"schema">>)),
+            Slugs = [S || #{<<"slug">> := S} <- Groups],
+            ?assertEqual(length(Slugs), length(lists:usort(Slugs))),
+            [?assertNot(lists:member(S, Slugs)) || S <- [<<"overview">>, <<"rbac">>, <<"docs">>]],
+            [?assert(lists:member(S, Slugs)) || S <- [<<"r-d">>, <<"r-d-2">>, <<"r-d-3">>, <<"rbac-2">>, <<"docs-2">>]],
+            [?assertMatch({_, [_]}, {I, [G || #{<<"name">> := N, <<"slug">> := S} = G <- Groups, S =:= maps:get(<<"groupSlug">>, I), N =:= maps:get(<<"group">>, I)]})
+             || #{<<"kind">> := <<"admin_rpc">>, <<"discovery">> := <<"registered">>} = I <- Items]
+        after [lyn_admin:unregister(I) || I <- Ids] end
+    end).
+
+%% A quick sign-in's session lasts as long as the account is an administrator's with the same password
+quick_session_and_its_account_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        In = fun() -> client(apost(C, <<"dev-login">>, #{<<"id">> => 1})) end,
+        Change = fun(Sql) ->
+            S = In(),
+            ?assertEqual({Sql, 200}, {Sql, status(aget(S, <<"schema">>))}),
+            _ = lyn_db:execute(Sql, []),
+            ?assertEqual({Sql, 401}, {Sql, status(aget(S, <<"schema">>))}),
+            ?assertEqual({Sql, 401}, {Sql, status(aget(S, <<"rbac">>))})
+        end,
+        Change(<<"UPDATE users SET password_hash = 'another' WHERE id = 1">>),
+        Change(<<"UPDATE users SET role = 'member' WHERE id = 1">>),
+        ?assertEqual(403, status(apost(C, <<"dev-login">>, #{<<"id">> => 1}))),
+        _ = lyn_db:execute(<<"UPDATE users SET role = 'admin' WHERE id = 1">>, []),
+        Change(<<"DELETE FROM users WHERE id = 1">>),
+        %% Accounts that the app keeps elsewhere: while it still names them as administrators
+        Resolve = fun(Role) -> lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"r-1">>, <<"name">> => <<"Ria">>, <<"role">> => Role}] end) end,
+        Resolve(<<"admin">>),
+        try
+            S = client(apost(C, <<"dev-login">>, #{<<"id">> => <<"r-1">>})),
+            ?assertEqual(200, status(aget(S, <<"schema">>))),
+            Resolve(<<"member">>),
+            ?assertEqual(401, status(aget(S, <<"schema">>)))
+        after lyn_auth:set_accounts_resolver(undefined) end
+    end).
+
+%% The developer at another name of this computer: no list, and the page says where the quick sign-in works
+open_at_localhost_test() ->
+    with_app(fun(C, Dir) ->
+        os:putenv("LYN_ADMIN_HOSTS", "myapp.test"),
+        Page = fun(H) -> maps:get(body, lyn_test:get(C, <<"/_lyn/admin/login">>, #{headers => H})) end,
+        At = fun(H) -> binary:match(Page(H), <<"\"openAtLocalhost\":true">>) =/= nomatch end,
+        Here = #{<<"host">> => <<"myapp.test:8080">>},
+        ?assertNot(At(Here)), %% (no users table: nobody to sign in as)
+        users(Dir),
+        ?assert(At(Here)),
+        ?assertEqual(nomatch, binary:match(Page(Here), <<"al@example.com">>)),
+        ?assertNot(At(#{<<"host">> => <<"localhost:8080">>})),
+        os:putenv("LYN_ADMIN_PASSWORD", "a long enough password"),
+        ?assertNot(At(Here)),
+        os:unsetenv("LYN_ADMIN_PASSWORD"),
+        ?assertEqual(403, status(lyn_test:get(C, <<"/_lyn/admin/login">>, #{headers => Here#{<<"x-forwarded-for">> => <<"203.0.113.9">>}})))
+    end).
+
+%% A password doesn't switch the Host check off in development; an ability, guard, authenticator or production does
+host_check_with_a_password_test() ->
+    with_app(fun(C, _) ->
+        At = fun(Host) -> status(login(C, <<"admin">>, <<"a long enough password">>, #{headers => #{<<"host">> => Host}})) end,
+        os:putenv("LYN_ADMIN_PASSWORD", "a long enough password"),
+        ?assertEqual(200, At(<<"localhost">>)),
+        ?assertEqual(200, At(<<"192.168.1.5:8080">>)),
+        ?assertEqual(403, At(<<"rebound.example">>)),
+        ?assertEqual(403, At(<<"localhost", 0>>)),
+        ?assertEqual(403, At(<<0>>)),
+        ?assertEqual(403, At(<<"localhost", 255>>)),
+        os:putenv("LYN_ADMIN_HOSTS", "rebound.example"),
+        ?assertEqual(200, At(<<"rebound.example">>)),
+        os:unsetenv("LYN_ADMIN_HOSTS"),
+        lyn_admin:configure(#{guard => fun(_) -> true end}),
+        ?assertEqual(200, status(aget(C, <<"schema">>, #{headers => #{<<"host">> => <<"ops.example">>}})))
     end).

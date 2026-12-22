@@ -290,12 +290,18 @@ quick_sign_in_is_off_when_something_else_decides_test() ->
                   ?assertEqual({Name, Case, false}, {Name, Case, has(<<"maya@example.com">>, login_page(fresh(C), H))}),
                   ?assertEqual({Name, Case, 403}, {Name, Case, status(quick(fresh(C), H))})
               end || {Case, H} <- locals() ++ tunnels()],
-             %% The password itself still works, through a tunnel too
-             lyn_rate_limit:reset(<<"lyn_admin_login:127.0.0.1">>),
-             In = lyn_test:post_json(fresh(C), <<"/_lyn/admin/api/login">>, #{<<"email">> => <<"admin">>, <<"password">> => <<"supersecret-long">>},
-                                     #{headers => maps:merge(Tunnel, ?ADMIN)}),
+             %% The password itself still works, through a tunnel too, once the tunnel's name is allowed
+             SignIn = fun() ->
+                 lyn_rate_limit:reset(<<"lyn_admin_login:127.0.0.1">>),
+                 lyn_test:post_json(fresh(C), <<"/_lyn/admin/api/login">>, #{<<"email">> => <<"admin">>, <<"password">> => <<"supersecret-long">>},
+                                    #{headers => maps:merge(Tunnel, ?ADMIN)})
+             end,
+             ?assertEqual({Name, 403}, {Name, status(SignIn())}),
+             os:putenv("LYN_ADMIN_HOSTS", binary_to_list(?TUNNEL_NAME)),
+             In = SignIn(),
              ?assertEqual({Name, 200}, {Name, status(In)}),
              ?assertEqual({Name, 200}, {Name, status(aget(client(In), <<"schema">>, Tunnel))}),
+             os:unsetenv("LYN_ADMIN_HOSTS"),
              os:unsetenv(Name)
          end || {Name, Value} <- [{"LYN_ADMIN_PASSWORD", "supersecret-long"}, {"LYN_ADMIN_PASSWORD_HASH", binary_to_list(lyn_auth:hash_password(<<"supersecret-long">>))}]],
         Local = element(2, hd(locals())),

@@ -55,6 +55,9 @@ with_app(Files, Fun) ->
         ok = file:write_file(Path, Text)
     end, Files),
     lyn_studio:configure(#{}),
+    %% (what an example's bootstrap of another test set)
+    lyn_auth:set_user_loader(undefined),
+    lyn_auth:set_accounts_resolver(undefined),
     try
         Fun(lyn_test:new(Dir), Dir)
     after
