@@ -34,7 +34,7 @@ may_change(Req, Token) ->
 has_session(#lyn_req{session_id = Sid}) -> Sid =/= undefined.
 
 same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
-    case uri_string:parse(Origin) of
+    case lyn_bytes:parse_uri(Origin) of
         #{scheme := OS, host := OH} = O when OH =/= <<>> ->
             Default = case OS of <<"https">> -> 443; _ -> 80 end,
             (OS =:= <<"https">> orelse (OS =:= <<"http">> andalso Scheme =/= <<"https">>))
@@ -44,7 +44,7 @@ same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
     end.
 
 host_port(#lyn_req{host = Host0}, Default) ->
-    case uri_string:parse(<<"x://", (lyn_bytes:lowercase(Host0))/binary>>) of
+    case lyn_bytes:parse_uri(<<"x://", (lyn_bytes:lowercase(Host0))/binary>>) of
         #{host := H} = U -> {H, maps:get(port, U, Default)};
         _ -> none
     end.

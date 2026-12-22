@@ -21,7 +21,8 @@ ensure_table() ->
     ).
 
 %% Migrations can be a directory path (binary/string) or a list of #{name, up, down} maps
-%% One run at a time on this node: two at once (two Studio tabs, the CLI and Studio) would both apply the same file
+%% One run at a time in this app: two at once (two Studio tabs) would both apply the same file. For a run in another
+%% process (`lyne db:migrate`), each migration is looked up again once its transaction has the database.
 migrate(DirOrList) ->
     locked(fun() -> do_migrate(DirOrList) end).
 
@@ -34,17 +35,21 @@ do_migrate(DirOrList) ->
     Ran = ran_names(),
     Pending = [M || #{name := N} = M <- Migs, not lists:member(N, Ran)],
     Batch = next_batch(),
-    Applied = lists:map(
+    Applied = lists:filter(
         fun(#{name := Name, up := UpFun}) ->
             lyn_db:transaction(fun() ->
-                UpFun(),
-                lyn_db:execute(<<"INSERT INTO lyn_migrations (name, batch) VALUES (?, ?)">>, [Name, Batch])
-            end),
-            Name
+                case lyn_db:query_one(<<"SELECT id FROM lyn_migrations WHERE name = ?">>, [Name]) of
+                    undefined ->
+                        UpFun(),
+                        lyn_db:execute(<<"INSERT INTO lyn_migrations (name, batch) VALUES (?, ?)">>, [Name, Batch]),
+                        true;
+                    _ -> false
+                end
+            end)
         end,
         Pending
     ),
-    #{batch => Batch, applied => Applied}.
+    #{batch => Batch, applied => [N || #{name := N} <- Applied]}.
 
 rollback(DirOrList) ->
     rollback(DirOrList, 1).

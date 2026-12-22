@@ -197,7 +197,10 @@ hot_reload_test() ->
     ?assertNot(lyn_origin:dev_access(req(<<"192.168.1.20">>, #{<<"host">> => <<"localhost">>}))),
     %% Values that aren't UTF-8 don't stop it
     ?assertNot(lyn_origin:dev_access(req(#{<<"host">> => <<"LOCAL", 255>>, <<"origin">> => <<"http://local", 255>>}))),
-    ?assert(lyn_origin:cross_site(req(#{<<"host">> => <<"LOCAL", 255>>, <<"sec-fetch-site">> => <<"Same-Origin", 255>>}))).
+    ?assert(lyn_origin:cross_site(req(#{<<"host">> => <<"LOCAL", 255>>, <<"sec-fetch-site">> => <<"Same-Origin", 255>>}))),
+    [?assertEqual({O, true}, {O, lyn_origin:cross_site(req(#{<<"host">> => <<"localhost">>, <<"origin">> => O}))})
+     || O <- [<<"http://localhost", 255>>, <<"http://localhost", 0>>, <<"http://localhost:x">>, <<"localhost">>, <<"http://">>, <<"http://[::1">>]],
+    ?assertNot(lyn_origin:cross_site(req(#{<<"host">> => <<"localhost">>, <<"origin">> => <<"http://localhost:">>}))).
 
 %% ---------------------------------------------------------------------------------------------
 %% Studio, the Admin Console and its quick sign-in

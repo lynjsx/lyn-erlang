@@ -101,6 +101,29 @@ page_paths_test() ->
         ?assertEqual(200, status(sget(C, <<"overview">>, #{<<"host">> => <<"localhost">>, <<"origin">> => <<"null">>})))
     end).
 
+%% Headers that no browser sends: refused in the page and in every action, not guessed at, and never a crash
+odd_guard_headers_test() ->
+    with_app(fun(C, _) ->
+        Local = #{<<"host">> => <<"localhost">>},
+        Ask = fun(H) -> {status(lyn_test:get(C, <<"/_lyn/studio">>, #{headers => H})), status(sget(C, <<"overview">>, H)),
+                         status(spost(C, <<"profiler/clear">>, #{}, maps:merge(?STUDIO, H)))} end,
+        [?assertEqual({H, {403, 403, 403}}, {H, Ask(maps:merge(Local, H))}) || H <- [
+            %% Sent twice (joined with a comma), and values that don't exist
+            #{<<"sec-fetch-site">> => <<"same-origin, cross-site">>}, #{<<"sec-fetch-site">> => <<"cross-site, same-origin">>},
+            #{<<"sec-fetch-site">> => <<"cross-site">>}, #{<<"sec-fetch-site">> => <<"CROSS-SITE">>}, #{<<"sec-fetch-site">> => <<"nowhere">>},
+            #{<<"sec-fetch-site">> => <<"same-origin", 0>>}, #{<<"sec-fetch-site">> => <<"same-origin", 255>>},
+            #{<<"origin">> => <<"http://localhost", 255>>}, #{<<"origin">> => <<"http://localhost:x">>}, #{<<"origin">> => <<"http://localhost:1:2">>},
+            #{<<"origin">> => <<"http://evil.example">>}, #{<<"origin">> => <<"http://localhost.evil.example">>},
+            #{<<"host">> => <<"localhost", 0>>}, #{<<"host">> => <<"localhost", 255>>}, #{<<"host">> => <<"evil.example">>},
+            #{<<"host">> => <<"localhost.evil.example">>}, #{<<"host">> => <<"localhost@evil.example">>}, #{<<"host">> => <<"localhost, evil.example">>}
+        ]],
+        [?assertEqual({H, {200, 200, 200}}, {H, Ask(maps:merge(Local, H))}) || H <- [
+            #{}, #{<<"sec-fetch-site">> => <<"same-origin">>}, #{<<"sec-fetch-site">> => <<" Same-Origin ">>}, #{<<"sec-fetch-site">> => <<"none">>},
+            #{<<"origin">> => <<"http://localhost">>}, #{<<"origin">> => <<"http://localhost:">>}, #{<<"host">> => <<"LOCALHOST:8080">>}, #{<<"host">> => <<"shop.localhost">>}]],
+        %% Sent, but empty: enough to look, not to change anything
+        ?assertEqual({200, 200, 403}, Ask(Local#{<<"sec-fetch-site">> => <<>>}))
+    end).
+
 production_has_no_studio_test() ->
     Files = (app_files())#{"lyn.json" => <<"{\"env\": \"production\", \"studio\": true, \"secret\": \"0123456789abcdef0123456789abcdef\"}">>},
     with_app(Files, fun(C, _) ->
@@ -249,6 +272,26 @@ more_than_200_rows_test() ->
 
 %% ---------------------------------------------------------------------------------------------
 %% The same action twice at once
+
+%% A table that can't be read (a damaged page of the file) says so, and the others are still there
+damaged_table_test() ->
+    with_app(fun(C, Dir) ->
+        connect(Dir),
+        [ok = lyn_db:exec_raw(<<"CREATE TABLE ", N/binary, " (a TEXT)">>) || N <- [<<"fine">>, <<"gone">>, <<"later">>]],
+        _ = lyn_db:execute(<<"INSERT INTO fine VALUES ('x')">>, []),
+        #{<<"rootpage">> := Page} = lyn_db:query_one(<<"SELECT rootpage FROM sqlite_master WHERE name = 'gone'">>, []),
+        #{<<"page_size">> := Size} = lyn_db:query_one(<<"PRAGMA page_size">>, []),
+        lyn_db:close(),
+        {ok, F} = file:open(filename:join(Dir, "database/app.sqlite"), [read, write, binary]),
+        ok = file:pwrite(F, (Page - 1) * Size, binary:copy(<<255>>, Size)),
+        ok = file:close(F),
+        connect(Dir),
+        #{<<"connected">> := true, <<"tables">> := Tables} = json(sget(C, <<"db/tables">>)),
+        ?assertMatch([#{<<"name">> := <<"fine">>, <<"rows">> := 1}, #{<<"name">> := <<"gone">>, <<"rows">> := null, <<"columns">> := [], <<"error">> := <<_, _/binary>>},
+                      #{<<"name">> := <<"later">>, <<"rows">> := 0}], Tables),
+        ?assertEqual(200, status(sget(C, <<"db/rows?table=fine">>)))
+    end).
+
 
 twice_at_once_test() ->
     with_app(fun(C, Dir) ->

@@ -526,7 +526,7 @@ base_name(F) ->
     end.
 
 http_url(U) when is_binary(U) ->
-    case uri_string:parse(U) of
+    case lyn_bytes:parse_uri(U) of
         #{scheme := S, host := H} when (S =:= <<"https">> orelse S =:= <<"http">>), H =/= <<>> -> U;
         _ -> null
     end;

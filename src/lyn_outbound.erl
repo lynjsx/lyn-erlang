@@ -82,7 +82,7 @@ validate_url(Url, AllowPrivate) ->
     end.
 
 resolve(Url, AllowPrivate) ->
-    case uri_string:parse(Url) of
+    case lyn_bytes:parse_uri(Url) of
         #{userinfo := _} -> {error, userinfo_in_url};
         #{scheme := Scheme0, host := Host0} = Parts when Host0 =/= <<>> ->
             Scheme = string:lowercase(Scheme0),

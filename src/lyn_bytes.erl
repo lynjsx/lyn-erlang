@@ -1,9 +1,10 @@
 -module(lyn_bytes).
 
 %% Text that may not be UTF-8, such as a header's value: `string:trim/1` and `string:lowercase/1` stop with an error
-%% on such bytes, and one byte in a request must not be a 500. Only ASCII blanks and letters count here.
+%% on such bytes, `uri_string:parse/1` too, and one byte in a request must not be a 500. Only ASCII blanks and letters
+%% count here.
 
--export([trim/1, trim/2, lowercase/1]).
+-export([trim/1, trim/2, lowercase/1, parse_uri/1]).
 
 -spec trim(binary()) -> binary().
 trim(B) -> trim(B, " \t\r\n").
@@ -26,4 +27,14 @@ trim_end(B, Chars) ->
 lowercase(B) ->
     try string:lowercase(B)
     catch error:_ -> << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= B >>
+    end.
+
+%% The parts of a URL, `error` for what isn't one. Without a port when it has none ("http://localhost:" too)
+-spec parse_uri(binary()) -> map() | error.
+parse_uri(Url) ->
+    try uri_string:parse(Url) of
+        #{port := undefined} = Parts -> maps:remove(port, Parts);
+        #{} = Parts -> Parts;
+        _ -> error
+    catch error:_ -> error
     end.

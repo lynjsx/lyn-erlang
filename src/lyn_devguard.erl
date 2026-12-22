@@ -256,7 +256,7 @@ origin_problem(Req) ->
     end.
 
 origin_host(Origin) ->
-    case uri_string:parse(Origin) of
+    case lyn_bytes:parse_uri(Origin) of
         #{host := H} = U when H =/= <<>> ->
             Scheme = lyn_bytes:lowercase(maps:get(scheme, U, <<"http">>)),
             Port = maps:get(port, U, case Scheme of <<"https">> -> 443; _ -> 80 end),
@@ -274,7 +274,7 @@ normalize_host(Host, Origin) ->
     case HasPort of
         true -> Host;
         false ->
-            Scheme = case uri_string:parse(Origin) of #{scheme := S} -> lyn_bytes:lowercase(S); _ -> <<"http">> end,
+            Scheme = case lyn_bytes:parse_uri(Origin) of #{scheme := S} -> lyn_bytes:lowercase(S); _ -> <<"http">> end,
             <<Host/binary, ":", (case Scheme of <<"https">> -> <<"443">>; _ -> <<"80">> end)/binary>>
     end.
 
