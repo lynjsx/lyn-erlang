@@ -8,6 +8,7 @@
 -export([
     define_role/2,
     define_policy/2,
+    define/2, defined/0,
     clear/0,
     grants_for/1,
     allowed/1, allowed/2, allowed/3,
@@ -20,6 +21,17 @@
 define_role(Role, Grants) when is_list(Grants) ->
     lyn_state:put_global(?NS_ROLE, string:lowercase(to_bin(Role)), [string:lowercase(to_bin(G)) || G <- Grants]),
     ok.
+
+%% A permission object's label, category and description for the Admin Console's Access Control tab:
+%% `lyn_permissions:define(<<"analytics.view">>, #{label => <<"View analytics">>, category => <<"Analytics">>})`
+define(Key, Info) when is_map(Info) ->
+    Text = fun(K) -> case maps:get(K, Info, <<>>) of V when is_list(V) -> unicode:characters_to_binary(V); V when is_binary(V) -> V; _ -> <<>> end end,
+    lyn_state:put_global(perm_defined, string:lowercase(to_bin(Key)),
+                         #{label => Text(label), category => Text(category), description => Text(description)}),
+    ok.
+
+defined() ->
+    lists:sort(lyn_state:list_global(perm_defined)).
 
 define_policy(Perm, Fun) when is_function(Fun, 2) ->
     lyn_state:put_global(?NS_POLICY, string:lowercase(to_bin(Perm)), Fun),
@@ -56,7 +68,7 @@ grants_for(User) when is_map(User) ->
         end,
         Roles0
     ),
-    lists:usort(Direct ++ RoleGrants);
+    lists:usort(Direct ++ RoleGrants ++ db_grants(User));
 grants_for(_) ->
     [].
 
@@ -92,6 +104,17 @@ require(User, Perm) ->
     case allowed(User, Perm) of
         true -> ok;
         false -> lyn_rpc_error:forbidden(<<"Missing permission: ", (to_bin(Perm))/binary>>)
+    end.
+
+%% What the roles made in the Admin Console grant (lyn_rbac), asked once per request and user
+db_grants(User) ->
+    Key = {rbac_grants, maps:get(<<"id">>, User, maps:get(id, User, undefined)), maps:get(<<"role">>, User, maps:get(role, User, undefined))},
+    case lyn_state:get_req(Key, undefined) of
+        undefined ->
+            G = try lyn_rbac:db_grants(User) catch _:_ -> [] end,
+            lyn_state:put_req(Key, G),
+            G;
+        G -> G
     end.
 
 matches_grants(Grants, Needed) ->

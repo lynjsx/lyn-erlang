@@ -107,9 +107,6 @@ dispatch(#lyn_req{method = Method, path = Path} = Req, #{config := Cfg, router :
         <<"/_lyn/rpc">> ->
             lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Method not allowed">>}, 405);
 
-        <<"/_lyn/admin", _/binary>> ->
-            lyn_admin:handle(Req, Project);
-
         <<"/_lyn/oauth/", Rest/binary>> ->
             lyn_oauth:handle(Rest, Req, Cfg);
 
@@ -117,7 +114,10 @@ dispatch(#lyn_req{method = Method, path = Path} = Req, #{config := Cfg, router :
             lyn_storage:handle_signed_download(Key, Req, Cfg);
 
         _ ->
-            dispatch_app(Req, Project, Cfg, Router)
+            case lyn_admin:handles(Path) of
+                true -> lyn_admin:handle(Req, Project);
+                false -> dispatch_app(Req, Project, Cfg, Router)
+            end
     end.
 
 dispatch_app(#lyn_req{method = Method, path = Path} = Req, Project, Cfg, Router) ->
