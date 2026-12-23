@@ -2,7 +2,7 @@
 
 -include("lyn.hrl").
 
--export([encode/1, encode_pretty/1, encode_safe_script/1, decode/1, decode_safe/1, within_depth/2, normalize/1]).
+-export([encode/1, encode_pretty/1, encode_safe_script/1, exact/1, decode/1, decode_safe/1, within_depth/2, normalize/1]).
 
 %% Encode Erlang term to UTF-8 JSON binary.
 %% Uses OTP 27+ built-in `json` module with safe normalization for undefined/nil/atoms/records/tuples.
@@ -25,6 +25,16 @@ encode_safe_script(Term) ->
     B4 = binary:replace(B3, <<"'">>, <<"\\u0027">>, [global]),
     B5 = binary:replace(B4, <<16#E2, 16#80, 16#A8>>, <<"\\u2028">>, [global]),
     binary:replace(B5, <<16#E2, 16#80, 16#A9>>, <<"\\u2029">>, [global]).
+
+-define(MAX_NUMBER, 9007199254740991).
+
+%% The same with the whole numbers that JavaScript would round (past 9007199254740991, either way) as texts: rows with
+%% large ids, for example. SQLite finds a row by such a text too.
+-spec exact(term()) -> term().
+exact(N) when is_integer(N), N > ?MAX_NUMBER orelse N < -?MAX_NUMBER -> integer_to_binary(N);
+exact(L) when is_list(L) -> [exact(V) || V <- L];
+exact(M) when is_map(M) -> maps:map(fun(_, V) -> exact(V) end, M);
+exact(V) -> V.
 
 -spec decode(binary() | string()) -> term().
 decode(Bin) when is_binary(Bin) ->
