@@ -167,21 +167,9 @@ handle_call({leave_open, _}, _From, State) ->
     {reply, {ok, false}, State};
 handle_call({holds, Pid}, _From, #{owner := Owner} = State) ->
     {reply, {ok, case Owner of {Pid, _, sql} -> true; _ -> false end}, State};
-handle_call({Request, CallerPid}, From, #{owner := undefined} = State0) ->
-    case same_file(State0) of
-        {ok, State} ->
-            {Reply, State1} = run_op(Request, CallerPid, State),
-            gen_server:reply(From, Reply),
-            next(State1);
-        {error, _} = Failed ->
-            {stop, normal, Failed, State0}
-    end;
 handle_call({Request, CallerPid}, From, #{owner := Owner} = State) ->
-    case may_run(Owner, CallerPid) of
-        true ->
-            {Reply, State1} = run_op(Request, CallerPid, State),
-            gen_server:reply(From, Reply),
-            next(State1);
+    case Owner =:= undefined orelse element(1, Owner) =:= CallerPid of
+        true -> answer(Request, CallerPid, From, State);
         false ->
             Ref = make_ref(),
             Timer = erlang:send_after(?MAX_WAIT, self(), {waited_too_long, Ref}),
@@ -215,32 +203,33 @@ terminate(_Reason, #{port := Port}) ->
     safe_close_port(Port),
     ok.
 
-may_run(undefined, _Pid) -> true;
-may_run({OwnerPid, _Mon, _}, Pid) -> OwnerPid =:= Pid.
-
 tell(Frame, #{port := Port} = State) ->
     _ = send_and_recv(Port, Frame),
     State.
 
 %% What waits gets its turn. Without the program there is nothing to wait for: everybody is told, by the exit.
-next(#{port := Port} = State) ->
-    case erlang:port_info(Port) of
-        undefined -> {stop, normal, State};
-        _ -> {noreply, drain_waiting(State)}
+%% A request whose turn it is: outside a transaction, on the file that has the database's name now
+answer(Request, CallerPid, From, #{owner := Owner} = State0) ->
+    case Owner =/= undefined orelse same_file(State0) of
+        {error, _} = Failed ->
+            gen_server:reply(From, Failed),
+            {stop, normal, State0};
+        Same ->
+            State = case Same of {ok, Now} -> Now; true -> State0 end,
+            {Reply, State1} = run_op(Request, CallerPid, State),
+            gen_server:reply(From, Reply),
+            next(State1)
     end.
 
-drain_waiting(#{owner := undefined, waiting := Q} = State) ->
-    case queue:out(Q) of
-        {empty, _} ->
-            State;
-        {{value, {_Ref, Timer, Request, CallerPid, From}}, Q1} ->
+%% The one that has waited longest, when no transaction is open
+next(#{port := Port, owner := Owner, waiting := Q} = State) ->
+    case {erlang:port_info(Port), Owner =:= undefined andalso queue:out(Q)} of
+        {undefined, _} -> {stop, normal, State};
+        {_, {{value, {_Ref, Timer, Request, CallerPid, From}}, Q1}} ->
             _ = erlang:cancel_timer(Timer),
-            {Reply, State1} = run_op(Request, CallerPid, State#{waiting => Q1}),
-            gen_server:reply(From, Reply),
-            drain_waiting(State1)
-    end;
-drain_waiting(State) ->
-    State.
+            answer(Request, CallerPid, From, State#{waiting => Q1});
+        _ -> {noreply, State}
+    end.
 
 run_op({exec_raw, Sql}, Pid, #{port := Port} = State) ->
     {send_and_recv(Port, raw_frame(Sql)), owned(Sql, Pid, State)};

@@ -187,6 +187,18 @@ replaced_file_test() ->
         Other(200),
         lyn_db:transaction(fun() -> add(102), Move(), add(103), ?assertEqual([100, 101, 102, 103], all()) end),
         ?assertEqual([200], all()),
+        %% ...but a write that waited for its end is in the new one
+        Other(250),
+        Me = self(),
+        lyn_db:transaction(fun() ->
+            add(201), Move(),
+            _ = spawn_link(fun() -> add(251), Me ! waited end),
+            ok = until_waiting(lyn_db:connection(), 200)
+        end),
+        receive waited -> ok after 5000 -> error(still_waiting) end,
+        ?assertEqual([250, 251], all()),
+        Other(200), Move(),
+        ?assertEqual([200], all()),
         %% A deleted file without another one: the open one goes on
         ok = file:delete(Path),
         add(201),
@@ -196,8 +208,21 @@ replaced_file_test() ->
         ?assertError({sql_error, 26, _, _}, all()),
         ?assertError({sql_error, 26, _, _}, all()),
         Other(300), Move(),
-        ?assertEqual([300], all())
+        ?assertEqual([300], all()),
+        %% What can't be opened, such as a folder, is an error too, and no write goes to the old file
+        ok = file:delete(Path), ok = file:make_dir(Path),
+        ?assertError({sql_error, 14, _, _}, add(301)),
+        ?assertError(_, add(302)),
+        ok = file:del_dir(Path), Other(400), Move(),
+        add(401),
+        ?assertEqual([400, 401], all())
     end).
+
+until_waiting(Pid, Tries) when Tries > 0 ->
+    case queue:is_empty(maps:get(waiting, sys:get_state(Pid))) of
+        true -> timer:sleep(10), until_waiting(Pid, Tries - 1);
+        false -> ok
+    end.
 
 %% A task, a job, a statement of Studio's SQL Runner and a request that leave one open: the work of others stays
 left_open_test() ->
