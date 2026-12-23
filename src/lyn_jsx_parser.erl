@@ -47,7 +47,8 @@ extract(Source, File0) when is_binary(Source) ->
         len => byte_size(Source),
         file => File,
         next_id => 0,
-        nodes => #{}
+        nodes => #{},
+        braces => none
     },
     {OutIo, St1} = scan_erlang(0, 1, 1, [], true, St0),
     {iolist_to_binary(lists:reverse(OutIo)), maps:get(nodes, St1)}.
@@ -55,11 +56,23 @@ extract(Source, File0) when is_binary(Source) ->
 %% Scan Erlang source code, detecting JSX in expression positions while safely
 %% skipping comments (`%...`), strings (`"..."`), quoted atoms (`'...'`),
 %% character literals (`$x`), and Erlang bit-syntax (`<<...>>`).
+%% With `braces => {N, Line, Col}` in the state, it is what stands in the `{...}` that opened there, N braces deep in it:
+%% the scan ends at its `}`, and `ended` tells where.
+scan_erlang(Pos, _Line, _Col, _Acc, _CanJsx, #{len := Len, file := File, braces := {_, Line, Col}}) when Pos >= Len ->
+    lyn_compile_error:raise(<<"Unterminated '{' expression in JSX">>, File, Line, Col, Pos);
 scan_erlang(Pos, _Line, _Col, Acc, _CanJsx, #{len := Len} = St) when Pos >= Len ->
     {Acc, St};
 scan_erlang(Pos, Line, Col, Acc, CanJsx, #{src := Src, len := Len} = St) ->
     Ch = binary:at(Src, Pos),
     case Ch of
+        $} when map_get(braces, St) =/= none, element(1, map_get(braces, St)) =:= 0 ->
+            {Acc, St#{ended => {Pos + 1, Line, Col + 1}}};
+        $} when map_get(braces, St) =/= none ->
+            {N, L0, C0} = maps:get(braces, St),
+            scan_erlang(Pos + 1, Line, Col + 1, [<<"}">> | Acc], false, St#{braces => {N - 1, L0, C0}});
+        ${ when map_get(braces, St) =/= none ->
+            {N, L0, C0} = maps:get(braces, St),
+            scan_erlang(Pos + 1, Line, Col + 1, [<<"{">> | Acc], true, St#{braces => {N + 1, L0, C0}});
         $% ->
             {NewPos, Chunk} = scan_line_comment(Src, Len, Pos),
             scan_erlang(NewPos, Line, Col + byte_size(Chunk), [Chunk | Acc], CanJsx, St);
@@ -295,6 +308,7 @@ parse_jsx_attrs(Pos, Line, Col, Acc, #{src := Src, len := Len, file := File} = S
                                                     parse_jsx_attrs(P5, L5, C5, [Attr | Acc], St);
                                                 VCh =:= ${ ->
                                                     {ExprCode, P5, L5, C5, St1} = parse_jsx_brace_expr(P4, L4, C4, St),
+                                                    is_empty(ExprCode) andalso lyn_compile_error:raise(<<"The value of ", AttrName/binary, "={...} is empty">>, File, L4, C4, P4),
                                                     Attr = #{name => AttrName, kind => expr, value => #{code => ExprCode, line => L4, column => C4}, line => L1, column => C1},
                                                     parse_jsx_attrs(P5, L5, C5, [Attr | Acc], St1);
                                                 true ->
@@ -350,10 +364,9 @@ parse_jsx_children(Pos, Line, Col, OpenTag, IsFrag, Acc, #{src := Src, len := Le
                             parse_jsx_children(P2, L2, C2, OpenTag, IsFrag, Acc, St);
                         false ->
                             {ExprCode, P2, L2, C2, St1} = parse_jsx_brace_expr(Pos, Line, Col, St),
-                            Trimmed = string:trim(ExprCode),
-                            Acc1 = case Trimmed of
-                                <<>> -> Acc;
-                                _ -> [#{type => expr, code => ExprCode, line => Line, column => Col} | Acc]
+                            Acc1 = case is_empty(ExprCode) of
+                                true -> Acc;
+                                false -> [#{type => expr, code => ExprCode, line => Line, column => Col} | Acc]
                             end,
                             parse_jsx_children(P2, L2, C2, OpenTag, IsFrag, Acc1, St1)
                     end;
@@ -364,49 +377,15 @@ parse_jsx_children(Pos, Line, Col, OpenTag, IsFrag, Acc, #{src := Src, len := Le
             end
     end.
 
+%% Braces without code: nothing in them, or lines that are all comments
+is_empty(Code) -> re:run(Code, <<"^\\s*[^%\\s]">>, [multiline, {capture, none}]) =:= nomatch.
+
 %% Parse `{ ... }` inside JSX attribute or child.
 %% Recursively extracts any nested JSX inside the expression!
-parse_jsx_brace_expr(Pos, Line, Col, #{src := Src, len := Len, file := File} = St) ->
-    %% Pos points at `{`
-    {RawInner, EndPos, EndLine, EndCol} = scan_balanced_braces(Src, Len, Pos + 1, Line, Col + 1, 1, [], File),
-    %% Recursively extract nested JSX inside this expression while sharing next_id/nodes!
-    SubSt0 = St#{src => RawInner, len => byte_size(RawInner)},
-    {SubIo, SubSt1} = scan_erlang(0, Line, Col + 1, [], true, SubSt0),
-    OutCode = iolist_to_binary(lists:reverse(SubIo)),
-    St1 = St#{
-        next_id => maps:get(next_id, SubSt1),
-        nodes => maps:get(nodes, SubSt1)
-    },
-    {OutCode, EndPos, EndLine, EndCol, St1}.
-
-scan_balanced_braces(_Src, Len, Pos, Line, Col, _Depth, _Acc, File) when Pos >= Len ->
-    lyn_compile_error:raise(<<"Unterminated '{' expression in JSX">>, File, Line, Col, Pos);
-scan_balanced_braces(Src, Len, Pos, Line, Col, Depth, Acc, File) ->
-    Ch = binary:at(Src, Pos),
-    case Ch of
-        $} when Depth =:= 1 ->
-            {iolist_to_binary(lists:reverse(Acc)), Pos + 1, Line, Col + 1};
-        $} ->
-            scan_balanced_braces(Src, Len, Pos + 1, Line, Col + 1, Depth - 1, [<<"}">> | Acc], File);
-        ${ ->
-            scan_balanced_braces(Src, Len, Pos + 1, Line, Col + 1, Depth + 1, [<<"{">> | Acc], File);
-        $% ->
-            {P2, Chunk} = scan_line_comment(Src, Len, Pos),
-            scan_balanced_braces(Src, Len, P2, Line, Col + byte_size(Chunk), Depth, [Chunk | Acc], File);
-        $" ->
-            {P2, L2, C2, Chunk} = scan_quoted(Src, Len, Pos, Line, Col, $"),
-            scan_balanced_braces(Src, Len, P2, L2, C2, Depth, [Chunk | Acc], File);
-        $' ->
-            {P2, L2, C2, Chunk} = scan_quoted(Src, Len, Pos, Line, Col, $'),
-            scan_balanced_braces(Src, Len, P2, L2, C2, Depth, [Chunk | Acc], File);
-        $$ ->
-            {P2, L2, C2, Chunk} = scan_char_lit(Src, Len, Pos, Line, Col),
-            scan_balanced_braces(Src, Len, P2, L2, C2, Depth, [Chunk | Acc], File);
-        $\n ->
-            scan_balanced_braces(Src, Len, Pos + 1, Line + 1, 1, Depth, [<<"\n">> | Acc], File);
-        _ ->
-            scan_balanced_braces(Src, Len, Pos + 1, Line, Col + 1, Depth, [<<Ch>> | Acc], File)
-    end.
+parse_jsx_brace_expr(Pos, Line, Col, #{braces := Outer} = St) ->
+    %% Pos points at `{`. In one pass: only the scanner knows that the ' in `<p>don't</p>` is text
+    {Io, #{ended := {EndPos, EndLine, EndCol}} = St1} = scan_erlang(Pos + 1, Line, Col + 1, [], true, St#{braces => {0, Line, Col}}),
+    {iolist_to_binary(lists:reverse(Io)), EndPos, EndLine, EndCol, St1#{braces => Outer}}.
 
 is_jsx_comment(Src, Len, Pos) ->
     P1 = skip_ws_only(Src, Len, Pos + 1),
@@ -496,18 +475,13 @@ parse_jsx_attr_string(_Src, Len, Pos, Line, Col, _Quote, _Acc, File) when Pos >=
     lyn_compile_error:raise(<<"Unterminated JSX attribute string">>, File, Line, Col, Pos);
 parse_jsx_attr_string(Src, Len, Pos, Line, Col, Quote, Acc, File) ->
     Ch = binary:at(Src, Pos),
+    %% A text as in HTML: a backslash is one (`pattern="\d+"`), except in front of the quote
+    IsQuote = Ch =:= $\\ andalso Pos + 1 < Len andalso binary:at(Src, Pos + 1) =:= Quote,
     if
         Ch =:= Quote ->
             {iolist_to_binary(lists:reverse(Acc)), Pos + 1, Line, Col + 1};
-        Ch =:= $\\ andalso Pos + 1 < Len ->
-            Next = binary:at(Src, Pos + 1),
-            Esc = case Next of
-                $n -> <<"\n">>;
-                $r -> <<"\r">>;
-                $t -> <<"\t">>;
-                _ -> <<Next>>
-            end,
-            parse_jsx_attr_string(Src, Len, Pos + 2, Line, Col + 2, Quote, [Esc | Acc], File);
+        IsQuote ->
+            parse_jsx_attr_string(Src, Len, Pos + 2, Line, Col + 2, Quote, [<<Quote>> | Acc], File);
         Ch =:= $\n ->
             parse_jsx_attr_string(Src, Len, Pos + 1, Line + 1, 1, Quote, [<<"\n">> | Acc], File);
         true ->

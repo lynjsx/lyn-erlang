@@ -198,6 +198,39 @@ assignments_in_try_test() ->
     ">>),
     ?assertEqual([<<"got 7">>, <<"failed">>], Said).
 
+%% An attribute's text keeps its backslashes, on the server and in the browser; comments in markup are nothing, whatever
+%% they hold, and a line of text may start like an attribute of the module
+texts_and_comments_test() ->
+    application:ensure_all_started(lyn),
+    Field = <<"<input pattern=\"\\d+\" title=\"a\\nb, \\\"c\\\"\" />">>,
+    Src = <<"%% it's a comment above the module\n"
+            "-module(test_plain_texts). %% it's one behind it\n"
+            "%% and \"one\" below\n"
+            "-page(\"/plain-texts\").\n"
+            "plain_texts(\n"
+            "    Props %% it's (what the caller gives)\n"
+            ") ->\n"
+            "    Open = state(maps:get(<<\"open\">>, Props, false)),\n"
+            "    <main>{/* it's a \"comment */}{%% it's one\n%% as well\n}\n"
+            "-import(tea).\n"
+            "        ", Field/binary, "<button onClick={fun() -> Open := true end}>open</button>\n"
+            "        {case Open of true -> <i>{/* don't */}", Field/binary, "</i>; false -> <<>> end}</main>.\n">>,
+    _ = lyn_file_compiler:compile_and_load(Src, #{file => <<"plain_texts.lyne">>}),
+    lyn_component_registry:reset_page_usage(),
+    Rendered = iolist_to_binary(lyn_html:render_children(test_plain_texts:plain_texts(#{}))),
+    ?assertMatch({_, _}, binary:match(Rendered, <<"-import(tea).">>)),
+    ?assertEqual(nomatch, binary:match(Rendered, <<"it's">>)),
+    Doc = <<"<!DOCTYPE html><html><body>", Rendered/binary, "<script data-lyn-components>", (lyn_component_registry:page_js(#{}))/binary, "</script></body></html>">>,
+    {ok, #{<<"result">> := Seen}} = lyn_test:browser_eval(Doc, <<"
+        document.querySelector('button').click();
+        await flush();
+        return [...document.querySelectorAll('input')].map((i) => [i.getAttribute('pattern'), i.getAttribute('title')]);
+    ">>),
+    Texts = [<<"\\d+">>, <<"a\\nb, \"c\"">>],
+    ?assertEqual([Texts, Texts], Seen),
+    ?assertThrow({lyn_compile_error, #{message := <<"The value of title={...} is empty">>}},
+                 lyn_jsx_parser:extract(<<"a() -> <p title={%% none\n}>x</p>.">>, <<"empty.lyne">>)).
+
 %% Text outside ASCII needs no /utf8, alone, beside other segments and in patterns, and both sides show the same
 text_is_utf8_test() ->
     application:ensure_all_started(lyn),

@@ -25,6 +25,8 @@ A component is a tag in CamelCase: `size_check` is `<SizeCheck />`, in this file
 
 `{Count, SetCount} = state(0)` gives a setter too: `SetCount(Count + 1)`, the same as `Count := Count + 1` and `set(Count, Count + 1)`.
 
+A text in quotes is plain text, as in HTML: `pattern="\d+"` has its backslash. `\"` is a quote in it, and `title={<<"two\nlines">>}` an Erlang text. A comment is `{/* … */}`, or braces with only Erlang comments (`%% …`) in them.
+
 ## Conditions
 
 `case` and `if` work between tags, in attributes and as the whole answer of a component, with patterns and guards. What the server draws first and what the browser draws later is the same.
