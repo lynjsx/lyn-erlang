@@ -100,7 +100,9 @@
     name = undefined :: binary() | undefined,
     components = <<"ui/components">> :: binary(),
     %% What is wrong in lyn.json, one text per key whose default is used instead
-    problems = [] :: [binary()]
+    problems = [] :: [binary()],
+    %% What the generators name source files: <<"lyne">> or <<"lerl">> (lyn_source_file)
+    extension = <<"lyne">> :: binary()
 }).
 
 -endif.

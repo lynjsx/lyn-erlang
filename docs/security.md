@@ -38,11 +38,15 @@ They may stand in `.env` beside `lyn.json`. Keep that file out of git.
 - The data of a page is in a `<script>` as JSON from which no text can break out.
 - A mistake in production shows "500 Internal Server Error". The details go to the log.
 
+## Error pages
+
+In development, a mistake shows a page with the message, the `.lyne` file and line, the code around it and the stack, but only to a browser on this computer, by the rule that [Studio](studio.md) has too. Everybody else, in the same network, through a tunnel or behind a proxy, gets "500 Internal Server Error" and nothing about the app, as in production. Passwords in a message (of an address, `password=`, a secret setting of yours) are masked for everybody.
+
 ## Files and addresses
 
 - `public/`: no `..`, dotfiles (except `.well-known`) or backslashes, and no symlink that leads out of the folder.
 - Uploads come back as a download, unless their bytes are a picture, and no script in them runs. See [uploads](uploads-and-storage.md).
-- `lyn_page:redirect/1` and `lyn_response:redirect/1` stay on this site; `redirect_external/1` leaves it on purpose.
+- `lyn_page:redirect/1` and `lyn_response:redirect/1` stay on this site; `redirect_external/1` leaves it on purpose. The address goes out in ASCII (`/č` as `/%C4%8D`).
 - `lyn_outbound` fetches addresses that a visitor gave, and refuses those inside your network:
 
 ```erlang

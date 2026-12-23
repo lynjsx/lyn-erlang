@@ -1215,7 +1215,8 @@ derive_module_name(Root, File) ->
         nomatch -> File;
         R -> string:trim(R, leading, "/")
     end,
-    NoExt = re:replace(Rel0, <<"\\.lyne$">>, <<>>, [{return, binary}]),
+    %% (card.lyne and card.lerl have one name: functions keep theirs when a file is renamed, and both together are an error)
+    NoExt = lyn_source_file:path(Rel0),
     Clean = re:replace(string:lowercase(NoExt), <<"[^a-z0-9]+">>, <<"_">>, [global, {return, binary}]),
     Trimmed = string:trim(Clean, both, "_"),
     Safe = case Trimmed of <<>> -> <<"page">>; _ -> Trimmed end,

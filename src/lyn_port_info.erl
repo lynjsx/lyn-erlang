@@ -8,7 +8,7 @@
 
 -include("lyn.hrl").
 
--export([framework/0, studio_features/1, admin_features/0, studio_text/0, admin_text/0, admin_docs/0,
+-export([framework/1, studio_features/1, admin_features/0, studio_text/0, admin_text/0, admin_docs/0,
          components_repo/0, ui_file/1, page/2, fill/2, script_json/1]).
 
 -define(COMPONENTS_REPO, <<"lynjsx/erlang-components">>).
@@ -31,13 +31,13 @@ admin_features() ->
 
 components_repo() -> ?COMPONENTS_REPO.
 
-framework() ->
+framework(#lyn_config{extension = Ext}) ->
     #{
         <<"name">> => <<"Lyn Erlang">>,
         <<"id">> => <<"lyn-erlang">>,
         <<"lang">> => <<"erlang">>,
         <<"version">> => ?LYN_VERSION,
-        <<"fileExt">> => <<".lyne">>,
+        <<"fileExt">> => <<$., Ext/binary>>,
         <<"runtime">> => <<"Erlang/OTP">>,
         <<"runtimeVersion">> => list_to_binary(erlang:system_info(otp_release)),
         <<"componentsRepo">> => ?COMPONENTS_REPO,

@@ -240,7 +240,7 @@ overview(_Req, #{config := Cfg} = Project) ->
         <<"lastCompile">> => lyn_profiler:last_compile(),
         <<"refreshMs">> => round(RefreshMs * 100) / 100,
         <<"env">> => lyn_config:env_masked(),
-        <<"framework">> => lyn_port_info:framework(),
+        <<"framework">> => lyn_port_info:framework(Cfg),
         <<"features">> => lyn_port_info:studio_features(Cfg),
         <<"text">> => lyn_port_info:studio_text()
     }).
@@ -800,7 +800,7 @@ ui_remote_demo(#lyn_req{query = Q}, _Project) ->
         #{<<"source">> := Component, <<"commit">> := Commit} = lyn_ui_kit:remote_preview(File, Repo, Branch),
         %% (the demo as it is at the component's commit, wherever the branch points by now)
         #{<<"source">> := DemoSource} = lyn_ui_kit:remote_preview(Demo, Repo, Commit),
-        Title = <<(filename:basename(File, <<".lyne">>))/binary, " Demo">>,
+        Title = <<(lyn_source_file:name(File))/binary, " Demo">>,
         Answer(lyn_remote_demo:render(Component, DemoSource, Title), 200, <<"text/html">>)
     catch
         throw:{bad_request, Status, Message} -> Answer(Message, Status, <<"text/plain">>);
@@ -853,21 +853,21 @@ ui_crud(Req, #{config := Cfg}) ->
                    <<"table">> => maps:get(table, Res), <<"route">> => maps:get(route, Res), <<"mode">> => maps:get(mode, Res)})
     end.
 
-%% Only the project's own .lyne files
+%% Only the project's own source files
 ui_export(Req, #{config := Cfg} = Project) ->
     Body = lyn_dev_json:body(Req),
     Meta = maps:from_list([{K, V} || {K, Key} <- [{name, <<"name">>}, {version, <<"version">>}, {author, <<"author">>}, {description, <<"description">>}],
                                      V <- [lyn_dev_json:trimmed(Key, Body)], V =/= <<>>]),
     RelFile = string:trim(lyn_dev_json:trimmed(<<"file">>, Body), leading, "/\\"),
     (RelFile =:= <<>> orelse binary:match(RelFile, [<<"..">>, <<0>>]) =/= nomatch)
-        andalso lyn_dev_json:refuse(400, <<"Valid project .lyne file is required">>),
+        andalso lyn_dev_json:refuse(400, <<"Valid project .lyne or .lerl file is required">>),
     Root = filename:absname(unicode:characters_to_list(Cfg#lyn_config.root)),
     Abs = filename:absname(filename:join(Root, unicode:characters_to_list(RelFile))),
     Known = [filename:absname(unicode:characters_to_list(to_bin(F))) || F <- project_files(Project)],
     %% (the name as the project has it, when the system takes small and capital letters, or both ways to write an accent,
     %% for the same)
-    case [F || F <- Known, lists:suffix(".lyne", F), F =:= Abs orelse string:equal(F, Abs, true, nfc), {ok, This} <- [plain_file(F)], F =:= Abs orelse {ok, This} =:= plain_file(Abs)] of
-        [] -> error_json(<<"Only .lyne files inside configured project sources can be exported">>, 404);
+    case [F || F <- Known, F =:= Abs orelse string:equal(F, Abs, true, nfc), {ok, This} <- [plain_file(F)], F =:= Abs orelse {ok, This} =:= plain_file(Abs)] of
+        [] -> error_json(<<"Only .lyne and .lerl files inside configured project sources can be exported">>, 404);
         [Found | _] -> json(#{<<"ok">> => true, <<"bundle">> => lyn_ui_kit:export(Found, Meta)})
     end.
 

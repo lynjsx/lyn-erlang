@@ -75,7 +75,7 @@ commands_test() ->
     with_dir(#{"lyn.json" => <<"{}">>, "ui/pages/index.lyne" => <<"-page(\"/\").\nindex() -> <p>x</p>.\n">>}, fun(Dir) ->
         [has(<<"Usage: lyne <command>">>, run(A)) || A <- [[], ["help"], ["--help"], ["-h"]]],
         [has(<<"Lyn Erlang v">>, run(A)) || A <- [["version"], ["--version"]]],
-        has(<<"Checked 1 .lyne files: 0 problems.">>, run(["check", Dir])),
+        has(<<"Checked 1 .lyne and .lerl files: 0 problems.">>, run(["check", Dir])),
         Out = filename:join(Dir, "out"),
         [begin has(<<"Built 1 modules">>, run(["build", Dir | O])), ?assertMatch({ok, _}, file:read_file(filename:join(Out, "server"))), ok = file:del_dir_r(Out) end || O <- [["--out", Out], ["--out=out"]]],
         %% In the folder that it was started from
@@ -83,7 +83,7 @@ commands_test() ->
         Saved = lyn_schedule:tasks(),
         lyn_schedule:clear(),
         try
-            has(<<"Checked 1 .lyne files">>, run(["check"])),
+            has(<<"Checked 1 .lyne and .lerl files">>, run(["check"])),
             has(<<"Executed 0 scheduled tasks">>, run(["schedule:run"])),
             ok = lyn_schedule:register(<<"tools">>, <<"* * * * *">>, fun() -> ok end),
             has(<<"Executed 1 scheduled tasks">>, run(["schedule:run"]))

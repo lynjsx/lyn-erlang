@@ -32,7 +32,7 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     Auth = maps:get(auth, Opts, false) =:= true,
     Force = maps:get(force, Opts, false) =:= true,
     PagesDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
-    Path = filename:join(PagesDir, unicode:characters_to_list(Table) ++ ".lyne"),
+    Path = lyn_source_file:target(PagesDir, Table, Cfg#lyn_config.extension),
     write(Path, source(Table, Fields, Virtual, Auth), Force, Cfg),
     Migration = case Exists of
         true -> undefined;

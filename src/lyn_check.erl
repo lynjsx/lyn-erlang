@@ -310,7 +310,11 @@ twice(Metas) ->
         fun(#{module := Mod, file := File} = M, {Ps, Seen}) ->
             case Seen of
                 #{Mod := Other} ->
-                    {Ps ++ [problem([<<"-module(">>, to_bin(Mod), <<") is also the name of ">>, Other, <<": one would replace the other">>], M, 1)], Seen};
+                    Why = case lyn_source_file:path(File) =:= lyn_source_file:path(Other) of
+                        true -> [<<"This file is also there as ">>, Other, <<": keep one of them">>];
+                        false -> [<<"-module(">>, to_bin(Mod), <<") is also the name of ">>, Other, <<": one would replace the other">>]
+                    end,
+                    {Ps ++ [problem(Why, M, 1)], Seen};
                 _ -> {Ps, Seen#{Mod => File}}
             end
         end, {[], #{}}, Metas),

@@ -26,7 +26,7 @@ my-app/
 ```
 
 Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every
-`.lyne` file under a source folder belongs to the project, and every `.erl` file under `app/` is compiled and
+`.lyne` or `.lerl` file under a source folder belongs to the project, and every `.erl` file under `app/` is compiled and
 loaded at the start (the bootstrap runs on its own, first).
 
 ## lyn.json
@@ -37,6 +37,7 @@ loaded at the start (the bootstrap runs on its own, first).
     "sources": ["ui"],
     "pages": "ui/pages",
     "components": "ui/components",
+    "extension": "lyne",
     "public": "public",
     "cache": ".lyn-cache",
     "navigation": "spa",
@@ -63,6 +64,7 @@ know are ignored; one that is nearly a key of Lyn's (`"evn"`) is named once, wit
 | `sources` | The source folders. Erlang has no namespaces, so a list (`["ui"]`); an object (`{"ui": "..."}`, as other ports write it) is read as its keys | `["ui"]` |
 | `pages` | The pages folder: also where `lyne make:page` and the CRUD generator write | `ui/pages` |
 | `components` | The components folder: where Studio's UI kit, `lyne make:component` and the CRUD generator put components | `ui/components` |
+| `extension` | What the generators name source files: `"lyne"` or `"lerl"`, which mean the same ([File extensions](#file-extensions)) | `lyne` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | Compiled files and the cache's data | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
@@ -75,6 +77,20 @@ lyn-erlang reads more keys that only it has (`env`, `studio`, `admin`, `hotReloa
 `limits`, `services`, `mail`, `storage`, `storageDir`, ...); see the guides. `.env`'s `LYN_DB_PATH` points the
 default database at another file. `APP_ENV=production` there makes the app a production one, whatever `env` says;
 `APP_ENV=dev` doesn't undo an `env` that says production.
+
+## File extensions
+
+A source file ends in `.lyne` or in `.lerl`: `card.lyne` and `card.lerl` are the same kind of file. Use the one you
+like, or both in one project; components, pages, layouts and hot reloading work across them. To switch, rename the
+files: nothing in them changes, and addresses and the names of functions stay the same (`ui/pages/about.lerl` is still
+`/about`).
+
+`"extension"` in lyn.json says which one the generators write (`lyne make:page`, `make:component`, `make:crud`, Studio's
+UI kit). `lyne new my-app --ext=lerl` starts an app with it. `card.lyne` and `card.lerl` in one folder are an error that
+names both files, and so are two layouts or two 404 pages in one folder. The generators refuse or replace the file that
+is there, whichever extension it has.
+
+Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the language's (`.lpy`, `.lrs`, `.lgo`).
 
 ## Folder names and case
 
@@ -101,7 +117,7 @@ Projects made before this layout keep working unchanged:
 
 `lyn.json` with every key above, `.env` with a random `APP_KEY` (64 hex digits), `.gitignore`,
 `app/bootstrap.erl`, `ui/pages/layout.lyne`, `ui/pages/index.lyne`, `ui/components/counter.lyne`,
-`public/style.css` and `database/migrations/` (with a `.gitkeep`). lyn-erlang has one preset.
+(or their `.lerl` with `--ext=lerl`), `public/style.css` and `database/migrations/` (with a `.gitkeep`). lyn-erlang has one preset.
 
 The app's name comes from its folder: `lyne new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 `lyne new` makes a new folder, or fills an empty one; it never writes into a folder that has files in it.
@@ -119,6 +135,25 @@ Nothing has to change. To use the standard layout:
 
 What behaves differently from version 0.2:
 
+- **Production needs a secret**: without `LYN_SECRET` or `APP_KEY` of 32 characters or more a production server doesn't start.
+- **Settings that can't be read stop the start**: a lyn.json that isn't a JSON object, and a `.env` that is there but
+  can't be read. A key with a wrong value is named and its default used.
+- **Error pages** name the `.lyne` file and line. In development they show code, paths and the stack to you, at this
+  computer, and to nobody else ([Error pages](security.md#error-pages)).
+- **The bootstrap uses lyn.json's database**: a query in `init/1` before any `lyn_db:connect` went to an empty database in
+  memory.
+- **Transactions**: when the database's program ends in a transaction, nothing of it is kept and the error says so; what came
+  after it was written on its own. A `BEGIN` that is never ended is taken back at the end of the request, job or task.
+- **Mail**: `cc`, `bcc`, `reply_to` and `headers` are sent, and a message with both `html` and `text` has both. `attachments`
+  are refused with an error (they were left out without a word). A queued mail that can't be sent is tried again, and is
+  a failed job in the end.
+- **Jobs**: the event on `job:<id>` of a job that is given up says that it failed, not why: the reason may have a password
+  in it. Studio and `lyn_queue:failed/1` have it.
+- **`lyne schedule:run`** exits with 1 when a task failed. A cron step of 0 (`*/0`) is refused.
+- **Text typed before the page's script starts** stays, and the component gets it. A `<textarea>` that starts with an empty
+  line keeps that line.
+- **Two layouts or two 404 pages in one folder** are an error; one of them was used, and it wasn't said which.
+- **Redirects** are written in ASCII: `/č` goes out as `/%C4%8D`.
 - **Schedules**: weekday `7` is Sunday, as `0` is (it never matched). A task that fails, or an expression that can't be read,
   no longer stops the other tasks. A lock against overlapping is only given back by the run that took it.
 - **Redis**: the user and password in the address are sent to the server. (They weren't: a server that asks for them refused
@@ -126,10 +161,14 @@ What behaves differently from version 0.2:
 - **Named connections**: `lyn_db:query(reports, ...)` before `lyn_db:connect(reports, ...)`, or after closing it, is an error.
   It used the default database's file.
 - **Access Control**: a role or group that was deleted from the tables by hand gives nobody a permission any more.
-- **The Admin Console**: items of the type `form`, `action`, `import` and `custom` don't load by themselves, whatever
+- **The Admin Console** opens without a sign-in only in development, for you at this computer, and only while the app has no
+  accounts; other host names go in `LYN_ADMIN_HOSTS`. While the accounts can't be read it is closed for everybody
+  ([who may open it](admin.md)). Items of the type `form`, `action`, `import` and `custom` don't load by themselves, whatever
   `auto_load` says. A `prefix` that isn't a path, or a `studio_url` that isn't a path or `http(s)`, is left out.
 - **Studio** has its scheduled tasks, live events and sent mail under Activity. For the mail it keeps the last 50 in
   `.lyn-cache/studio`, in development only ([what is kept](studio.md#what-is-kept-for-these-pages)).
 - **Demos of components from GitHub** run only where the system has a sandbox: macOS, and Linux 5.13 or newer
   ([the list](studio.md#live-demos-of-components-from-github)).
 - **Elli with HTTPS**: requests count as `https`, so the session's cookie is `Secure`.
+- **Functions that are gone**: `lyn_admin:export_csv/2` and `import_csv/2` (the console does both itself),
+  `lyn_cli:generate_crud_for_table/2` (`lyn_crud:generate/3`) and `lyn_profiler:record_rpc/3`.

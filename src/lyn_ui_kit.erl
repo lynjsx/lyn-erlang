@@ -18,7 +18,6 @@
          remote_list/4, remote_preview/3, remote_install/5, set_fetcher/1, default_repo/0]).
 
 -define(SCHEMA, <<"lyn-ui/v1">>).
--define(EXT, <<".lyne">>).
 -define(BUNDLE_EXT, <<".lyn-ui.json">>).
 -define(MAX_BYTES, 5242880).
 %% The largest component that is installed: compiling takes a few hundred times the memory
@@ -52,7 +51,7 @@ components_module(#lyn_config{components = C}) ->
     <<"lyne_", (string:trim(Clean, both, "_"))/binary, "_*">>.
 
 installed(Cfg, Name) ->
-    filelib:is_regular(filename:join(components_dir(Cfg), unicode:characters_to_list(file_name(Name)) ++ ".lyne")).
+    filelib:is_regular(lyn_source_file:target(components_dir(Cfg), file_name(Name), Cfg#lyn_config.extension)).
 
 %% Copies a kit component into the app; the file's path
 add(Name, Cfg, Overwrite) ->
@@ -73,7 +72,7 @@ export(File, Meta) ->
     Compiled = lyn_file_compiler:compile_source(Source, #{file => unicode:characters_to_binary(File)}),
     Names = [maps:get(name, C) || C <- maps:get(components, maps:get(meta, Compiled))],
     Names =:= [] andalso error({ui_kit, <<"No Lyn components found in ", (unicode:characters_to_binary(filename:basename(File)))/binary>>}),
-    Name = file_name(maps:get(name, Meta, unicode:characters_to_binary(filename:basename(File, ".lyne")))),
+    Name = file_name(maps:get(name, Meta, lyn_source_file:name(File))),
     Needs = needs(Compiled),
     (case Needs of [] -> #{}; _ -> #{<<"requires">> => Needs} end)#{
         <<"schema">> => ?SCHEMA,
@@ -113,7 +112,7 @@ write_component(Name0, Source0, Cfg, Overwrite) ->
     Name = file_name(Name0),
     Source = without_module_line(Source0),
     Dir = components_dir(Cfg),
-    Path = filename:join(Dir, unicode:characters_to_list(Name) ++ ".lyne"),
+    Path = lyn_source_file:target(Dir, Name, Cfg#lyn_config.extension),
     byte_size(Source) > ?MAX_SOURCE andalso
         error({ui_kit, <<Name/binary, " is larger than 200,000 bytes, the most a component to install may have">>}),
     %% It has to compile before it goes into the app
@@ -377,7 +376,7 @@ file_at(Url, Repo, Commit, File) ->
 %% Installs the file as it is at `Commit` (or where the branch points now); checks it against lyn-ui.lock.json
 remote_install(File0, Repo, Branch, Commit, {Cfg, Overwrite}) ->
     File = string:trim(File0, leading, "/"),
-    component_file(File) orelse error({ui_kit, <<"Only .lyne or .lyn-ui.json component files can be installed: '", File/binary, "'">>}),
+    component_file(File) orelse error({ui_kit, <<"Only .lyne, .lerl or .lyn-ui.json component files can be installed: '", File/binary, "'">>}),
     Ref = case Commit of undefined -> Branch; _ -> Commit end,
     Preview = (remote_preview(File, Repo, Ref))#{<<"branch">> => valid_branch(Branch)},
     #{<<"repo">> := R, <<"commit">> := C, <<"sha256">> := Sha} = Preview,
@@ -505,7 +504,7 @@ safe_path(F) ->
     F =/= <<>> andalso binary:match(F, [<<"..">>, <<"\\">>, <<0>>, <<"?">>, <<"#">>]) =:= nomatch
         andalso binary:first(F) =/= $/.
 
-component_file(F) -> safe_path(F) andalso (suffix(F, ?EXT) orelse suffix(F, ?BUNDLE_EXT)).
+component_file(F) -> safe_path(F) andalso (lyn_source_file:is(F) orelse suffix(F, ?BUNDLE_EXT)).
 asset_file(F) -> component_file(F) orelse (safe_path(F) andalso suffix(F, <<".md">>)).
 image_file(F) -> safe_path(F) andalso lists:any(fun(E) -> suffix(string:lowercase(F), E) end, [<<".png">>, <<".jpg">>, <<".jpeg">>, <<".gif">>, <<".webp">>, <<".svg">>]).
 
@@ -522,7 +521,7 @@ base_name(F) ->
     B = filename:basename(F),
     case suffix(B, ?BUNDLE_EXT) of
         true -> binary:part(B, 0, byte_size(B) - byte_size(?BUNDLE_EXT));
-        false -> filename:basename(B, ?EXT)
+        false -> lyn_source_file:name(B)
     end.
 
 http_url(U) ->

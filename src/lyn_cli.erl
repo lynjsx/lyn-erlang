@@ -42,6 +42,8 @@ run(["version" | _]) ->
     io:format("Lyn Erlang v~s (OTP ~s)~n", [?LYN_VERSION, erlang:system_info(otp_release)]);
 run(["--version" | _]) ->
     io:format("Lyn Erlang v~s (OTP ~s)~n", [?LYN_VERSION, erlang:system_info(otp_release)]);
+run(["new", "-" ++ _ = Option, Dir | Rest]) ->
+    run(["new", Dir, Option | Rest]);
 run(["new", Dir | Rest]) ->
     cmd_new(Dir, parse_opts(Rest));
 run(["dev" | Rest]) ->
@@ -115,7 +117,9 @@ cmd_new(Dir0, Opts) ->
     [ok = filelib:ensure_path(filename:join([Dir | F])) || F <- [["ui", "pages"], ["ui", "components"], ["public"],
                                                                 ["database", "migrations"], ["app"]]],
     AppName = app_name(filename:basename(Dir)),
-    ok = write_new(filename:join(Dir, "lyn.json"), project_json(AppName)),
+    Ext = maps:get(ext, Opts, hd(lyn_source_file:extensions())),
+    Source = fun(Folder, Name) -> filename:join([Dir, "ui", Folder, Name ++ "." ++ binary_to_list(Ext)]) end,
+    ok = write_new(filename:join(Dir, "lyn.json"), project_json(AppName, Ext)),
     _ = file:write_file(filename:join(Dir, ".env"), iolist_to_binary([
         <<"APP_ENV=dev\n">>,
         <<"APP_KEY=">>, binary:encode_hex(crypto:strong_rand_bytes(32), lowercase), <<"\n">>,
@@ -134,7 +138,7 @@ cmd_new(Dir0, Opts) ->
           "-export([init/1]).\n\n"
           "init(_Cfg) ->\n"
           "    ok.\n">>),
-    ok = write_new(filename:join([Dir, "ui", "components", "counter.lyne"]),
+    ok = write_new(Source("components", "counter"),
         <<"-component.\n\n"
           "counter(Props) ->\n"
           "    Count = state(maps:get(<<\"start\">>, Props, 0)),\n"
@@ -143,7 +147,7 @@ cmd_new(Dir0, Opts) ->
           "        <span>{Count}</span>\n"
           "        <button onClick={fun() -> Count := Count + 1 end}>+</button>\n"
           "    </div>.\n">>),
-    ok = write_new(filename:join([Dir, "ui", "pages", "layout.lyne"]),
+    ok = write_new(Source("pages", "layout"),
         <<"-layout.\n\n"
           "layout(#{<<\"children\">> := Children, <<\"title\">> := Title}) ->\n"
           "    <html lang=\"en\">\n"
@@ -155,7 +159,7 @@ cmd_new(Dir0, Opts) ->
           "        </head>\n"
           "        <body>{Children}</body>\n"
           "    </html>.\n">>),
-    ok = write_new(filename:join([Dir, "ui", "pages", "index.lyne"]),
+    ok = write_new(Source("pages", "index"),
         <<"-page(\"/\").\n\n"
           "index() ->\n"
           "    <main class=\"app\">\n"
@@ -169,7 +173,6 @@ cmd_new(Dir0, Opts) ->
           ".counter{display:flex;gap:14px;align-items:center;margin:20px 0}\n"
           "button{background:#7952ed;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-size:18px;cursor:pointer}\n"
           "button:disabled{opacity:.4;cursor:not-allowed}\n">>),
-    _ = Opts,
     io:format("Created Lyn Erlang app in ~ts~nNext steps:~n  cd ~ts~n  lyne dev~n", [Dir, Dir0]).
 
 %% "my-shop" is "My Shop"
@@ -181,13 +184,14 @@ app_name(Base) ->
     end.
 
 %% Every standard key, in the standard order
-project_json(Name) ->
+project_json(Name, Ext) ->
     iolist_to_binary([
         <<"{\n">>,
         <<"    \"name\": ">>, lyn_json:encode(Name), <<",\n">>,
         <<"    \"sources\": [\"ui\"],\n">>,
         <<"    \"pages\": \"ui/pages\",\n">>,
         <<"    \"components\": \"ui/components\",\n">>,
+        <<"    \"extension\": \"">>, Ext, <<"\",\n">>,
         <<"    \"public\": \"public\",\n">>,
         <<"    \"cache\": \".lyn-cache\",\n">>,
         <<"    \"navigation\": \"spa\",\n">>,
@@ -235,9 +239,9 @@ cmd_check(Args) ->
     ),
     case Errors of
         [] ->
-            io:format("Checked ~p .lyne files: 0 problems.~n", [Total]);
+            io:format("Checked ~p .lyne and .lerl files: 0 problems.~n", [Total]);
         _ ->
-            io:format(standard_error, "Checked ~p .lyne files: ~p error(s).~n", [Total, length(Errors)]),
+            io:format(standard_error, "Checked ~p .lyne and .lerl files: ~p error(s).~n", [Total, length(Errors)]),
             halt(1)
     end.
 
@@ -328,7 +332,7 @@ cmd_migrate_status(Opts) ->
 
 cmd_make_page(Name, Opts) ->
     Slug = scaffold_name(Name),
-    Path = filename:join(app_folder(#lyn_config.pages, Opts), Slug ++ ".lyne"),
+    Path = source_file(#lyn_config.pages, Slug, Opts),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, iolist_to_binary([
         <<"-page(\"/">>, Slug, <<"\").\n\n">>,
@@ -338,7 +342,7 @@ cmd_make_page(Name, Opts) ->
 
 cmd_make_component(Name, Opts) ->
     Slug = scaffold_name(Name),
-    Path = filename:join(app_folder(#lyn_config.components, Opts), Slug ++ ".lyne"),
+    Path = source_file(#lyn_config.components, Slug, Opts),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, iolist_to_binary([
         <<"-component.\n\n">>,
@@ -454,6 +458,8 @@ parse_opts(["--fields", F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => unico
 parse_opts(["--fields=" ++ F | Rest], Acc) -> parse_opts(Rest, Acc#{fields => unicode:characters_to_binary(F)});
 parse_opts(["--virtual" | Rest], Acc) -> parse_opts(Rest, Acc#{virtual => true});
 parse_opts(["--auth" | Rest], Acc) -> parse_opts(Rest, Acc#{auth => true});
+parse_opts(["--ext", E | Rest], Acc) -> parse_opts(Rest, Acc#{ext => extension(E)});
+parse_opts(["--ext=" ++ E | Rest], Acc) -> parse_opts(Rest, Acc#{ext => extension(E)});
 parse_opts(["--force" | Rest], Acc) -> parse_opts(Rest, Acc#{force => true});
 parse_opts([Dir | Rest], Acc) ->
     case Dir of
@@ -464,21 +470,31 @@ parse_opts([Dir | Rest], Acc) ->
         _ -> parse_opts(Rest, Acc#{dir => filename:absname(Dir, caller_cwd())})
     end.
 
+%% (before anything is written)
+extension(Text) ->
+    Ext = unicode:characters_to_binary(string:trim(Text, leading, ".")),
+    lists:member(Ext, lyn_source_file:extensions()) orelse stop("--ext is lyne or lerl", []),
+    Ext.
+
+%% The page or component of that name: the file that is there, with either extension, or the one to write
+source_file(Folder, Slug, Opts) ->
+    lyn_source_file:target(app_folder(Folder, Opts), Slug, (lyn_config:load_file(maps:get(dir, Opts, caller_cwd())))#lyn_config.extension).
+
 print_help() ->
     io:format(
         "Lyn Erlang (~s) — Server-first reactive JSX for Erlang/OTP~n~n"
         "Usage: lyne <command> [options]~n~n"
         "Commands:~n"
-        "  new <dir>                 Create a new Lyn Erlang project~n"
+        "  new <dir> [--ext=lerl]    Create a new Lyn Erlang project (source files end in .lyne, or in .lerl)~n"
         "  dev [--port=8080]         Start dev server with HMR & Studio~n"
         "  serve [--port=8080]       Start HTTP server (--prod for production)~n"
-        "  check [dir]               Compile and check all .lyne files~n"
+        "  check [dir]               Compile and check all source files~n"
         "  build [dir] [--out=dist]  Build browser assets + runnable server script~n"
         "  migrate                   Run pending database migrations~n"
         "  migrate:rollback          Roll back the last migration batch~n"
         "  migrate:status            Show migration status~n"
-        "  make:page <name>          Scaffold a .lyne page~n"
-        "  make:component <name>     Scaffold a .lyne component~n"
+        "  make:page <name>          Scaffold a page~n"
+        "  make:component <name>     Scaffold a component~n"
         "  make:model <name>         Scaffold a model module~n"
         "  make:migration <name>     Scaffold a SQL migration~n"
         "  make:crud <model>         Generate a CRUD page (--fields=a:string,b:int --virtual --auth --force)~n"

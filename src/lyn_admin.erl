@@ -728,7 +728,7 @@ api_schema(_Req, Project) ->
     ok_json(#{
         <<"title">> => title(),
         <<"prefix">> => prefix(),
-        <<"framework">> => lyn_port_info:framework(),
+        <<"framework">> => lyn_port_info:framework(maps:get(config, Project)),
         <<"features">> => lyn_port_info:admin_features(),
         <<"text">> => lyn_port_info:admin_text(),
         <<"rpcPath">> => <<"/_lyn/rpc">>,

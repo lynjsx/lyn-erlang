@@ -4,7 +4,7 @@
 %% and custom JSON/multipart endpoints. Supports typed params (`:id::int`, `[id].lyne`, `[...slug].lyne`).
 
 -export([
-    build/2,
+    build/2, twice/2,
     match_page/2,
     match_endpoint/3,
     layouts_for/2,
@@ -25,7 +25,7 @@ build(CompiledFiles, PagesDir) ->
                 true -> file_to_route_pattern(FileBin, PagesDirBin);
                 false -> undefined
             end,
-            BaseName = filename:basename(FileBin),
+            BaseName = lyn_source_file:name(FileBin),
             DirKey = filename:dirname(FileBin),
 
             %% Pages
@@ -36,13 +36,13 @@ build(CompiledFiles, PagesDir) ->
 
             NewLayouts = case ExplicitLayouts of
                 [LC | _] -> [{DirKey, LC#{module => Mod, file => FileBin}} | LAcc];
-                [] when IsInPages andalso BaseName =:= <<"layout.lyne">> andalso CompList =/= [] ->
+                [] when IsInPages andalso BaseName =:= <<"layout">> andalso CompList =/= [] ->
                     [{DirKey, (hd(CompList))#{module => Mod, file => FileBin, layout => true}} | LAcc];
                 _ -> LAcc
             end,
             New404 = case Explicit404 of
                 [NF | _] -> [NF#{module => Mod, file => FileBin} | NFAcc];
-                [] when IsInPages andalso BaseName =:= <<"not_found.lyne">> andalso CompList =/= [] ->
+                [] when IsInPages andalso BaseName =:= <<"not_found">> andalso CompList =/= [] ->
                     [(hd(CompList))#{module => Mod, file => FileBin, not_found => true} | NFAcc];
                 _ -> NFAcc
             end,
@@ -55,7 +55,7 @@ build(CompiledFiles, PagesDir) ->
                         end
                         || #{page := PSpec} = C <- ExplicitPages
                     ] ++ PAcc;
-                [] when IsInPages andalso BaseName =/= <<"layout.lyne">> andalso BaseName =/= <<"not_found.lyne">> andalso CompList =/= [] ->
+                [] when IsInPages andalso BaseName =/= <<"layout">> andalso BaseName =/= <<"not_found">> andalso CompList =/= [] ->
                     %% Use the last (or main/page) component in a file-based page file
                     MainComp = pick_page_component(CompList),
                     [compile_route(FilePattern, MainComp#{module => Mod, file => FileBin, dir => DirKey, page_opts => #{}}) | PAcc];
@@ -86,6 +86,20 @@ build(CompiledFiles, PagesDir) ->
         endpoints => SortedEndpoints,
         pages_dir => PagesDirBin
     }.
+
+%% Two layouts or two 404 pages in one folder (layout.lyne and layout.lerl): only one of them would be used
+-spec twice([map()], file:filename_all()) -> [map()].
+twice(Compiled, PagesDir) ->
+    Pages = normalize_dir(PagesDir),
+    Found = lists:sort([{Kind, filename:dirname(File), File, L} || #{file := F, meta := #{components := [First | _] = Components}} <- Compiled, File <- [to_bin(F)],
+                                                                   {Kind, Name} <- [{layout, <<"layout">>}, {not_found, <<"not_found">>}],
+                                                                   #{line := L} <- lists:sublist([C || #{Kind := true} = C <- Components]
+                                                                                                 ++ [First || is_under(File, Pages), lyn_source_file:name(File) =:= Name], 1)]),
+    [lyn_compile_error:new(<<"This folder has a second ", (case Kind of layout -> <<"layout">>; not_found -> <<"404 page">> end)/binary, ", in ", One/binary, ": keep one of them">>, Two, L, 1)
+     || {{Kind, Dir, One, _}, {Kind, Dir, Two, L}} <- pairs(Found)].
+
+pairs([A, B | Rest]) -> [{A, B} | pairs([B | Rest])];
+pairs(_) -> [].
 
 pick_page_component(CompList) ->
     case [C || #{name := N} = C <- CompList, N =:= <<"page">> orelse N =:= <<"index">> orelse N =:= <<"render">>] of
@@ -135,7 +149,7 @@ file_to_route_pattern(FileBin, PagesDirBin) ->
         nomatch -> FileBin;
         R -> string:trim(R, leading, "/")
     end,
-    NoExt = re:replace(Rel0, <<"\\.lyne$">>, <<>>, [{return, binary}]),
+    NoExt = lyn_source_file:path(Rel0),
     Segs = binary:split(NoExt, <<"/">>, [global, trim_all]),
     Segs1 = case lists:reverse(Segs) of
         [<<"index">> | RestRev] -> lists:reverse(RestRev);

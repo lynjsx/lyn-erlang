@@ -166,6 +166,18 @@ launcher_test_() ->
             ?assertMatch({_, _}, binary:match(Model, <<"fillable => [<<\"name\">>]">>)),
             [begin Out = In(C), Has("is there already", Out), Has("exit 1", Out) end || C <- ["make:page reports", "make:model item", "make:crud items"]],
             Has("is there already and isn't empty", Run("new shop")),
+            %% The other extension: asked for before anything is written, then what each generator uses
+            Wrong = Run("new wrong --ext=erl"),
+            Has("--ext is lyne or lerl", Wrong),
+            Has("exit 1", Wrong),
+            ?assertNot(filelib:is_file(filename:join(Dir, "wrong"))),
+            Has("exit 0", Run("new --ext lerl other")),
+            Other = fun(Args) -> os:cmd("cd '" ++ filename:join(Dir, "other") ++ "' && env -u LYN_SECRET -u APP_KEY -u LYN_PACKAGE_ROOT ../lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
+            [Has("exit 0", Other(C)) || C <- ["make:page reports", "make:component badge", "make:crud items --fields=name:string"]],
+            Has("Checked 6 .lyne and .lerl files: 0 problems", Other("check")),
+            ?assertEqual([], filelib:wildcard(filename:join([Dir, "other", "ui", "**", "*.lyne"]))),
+            %% (a component that is there under the other extension isn't written a second time)
+            Has("counter.lerl is there already", Other("make:component counter")),
             %% `new` only into a new or an empty folder: never over someone's files
             ok = filelib:ensure_dir(filename:join([Dir, "empty", "x"])),
             Has("exit 0", Run("new empty")),
@@ -192,7 +204,7 @@ launcher_test_() ->
             ?assert(filelib:is_regular(filename:join([Dir, "café ☕ app", "ui", "pages", "posts.lyne"]))),
             {ok, UniJson} = file:read_file(filename:join([Dir, "café ☕ app", "lyn.json"])),
             ?assertMatch({_, _}, binary:match(UniJson, <<"\"name\": \"Café ☕ App\""/utf8>>)),
-            ?assertEqual([<<"café ☕ app"/utf8>>, <<"empty">>, <<"locked">>, <<"lyn.json">>, <<"lyne">>, <<"mine">>, <<"shop">>],
+            ?assertEqual([<<"café ☕ app"/utf8>>, <<"empty">>, <<"locked">>, <<"lyn.json">>, <<"lyne">>, <<"mine">>, <<"other">>, <<"shop">>],
                          lists:sort([unicode:characters_to_binary(F) || {ok, Fs} <- [file:list_dir(Dir)], F <- Fs])),
             %% A broken lyn.json stops every command with the file's problem
             ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{\"name\": ">>),

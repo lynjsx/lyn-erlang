@@ -103,6 +103,10 @@ stats_card() ->
     </div>.
 ```
 
+## Before the script starts
+
+A page is there before its script runs, and somebody may type at once. What they typed, ticked or chose stays when the component starts, and the component's `onInput` and `onChange` get it, so its state and the field agree.
+
 ## HTML that you trust
 
 `{Value}` is always escaped. `<div html={Html}></div>` and `lyn:raw(Html)` aren't: only for markup you wrote or cleaned.

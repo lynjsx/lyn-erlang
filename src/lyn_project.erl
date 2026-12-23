@@ -3,7 +3,7 @@
 %% Loads a Lyn Erlang project directory:
 %%   - Parses `lyn.json` & `.env`
 %%   - Initializes DB / bootstrap module if configured
-%%   - Discovers and compiles all `.lyne` files in `sources` and `pages`
+%%   - Discovers and compiles all `.lyne` and `.lerl` files in `sources` and `pages`
 %%   - Builds router & registers all components, RPC functions, routes, and admin actions
 %%   - Recompiles changed `.lyne` files incrementally in dev mode (HMR!)
 
@@ -215,8 +215,7 @@ scan_dir(DirBin) ->
     case filelib:is_dir(Dir) of
         false -> [];
         true ->
-            Files = filelib:wildcard(filename:join([Dir, "**", "*.lyne"])),
-            [unicode:characters_to_binary(filename:absname(F)) || F <- Files]
+            [unicode:characters_to_binary(filename:absname(F)) || F <- lyn_source_file:find(Dir)]
     end.
 
 compile_and_cache(FileBin, #lyn_config{root = Root} = Cfg) ->
@@ -230,8 +229,9 @@ store_and_load(Compiled, #lyn_config{cache_dir = CacheDir} = Cfg) ->
     {ok, _Mod} = lyn_file_compiler:load_compiled(Compiled),
     ok.
 
-problems(Compiled, #lyn_config{root = Root}) ->
-    lyn_check:with_erl_modules(erl_exports(unicode:characters_to_list(Root)), fun() -> lyn_check:project(Compiled) end).
+problems(Compiled, #lyn_config{root = Root, pages = Pages} = Cfg) ->
+    lyn_router:twice(Compiled, lyn_config:resolve_path(Cfg, Pages))
+        ++ lyn_check:with_erl_modules(erl_exports(unicode:characters_to_list(Root)), fun() -> lyn_check:project(Compiled) end).
 
 %% Modules in the project's own .erl files
 erl_modules(Root) ->

@@ -601,7 +601,7 @@ new_project_layout_test() ->
             "ui/pages/index.lyne", "ui/pages/layout.lyne", "ui/components/counter.lyne", "public", "database/migrations/.gitkeep"]],
         {ok, Json} = file:read_file(filename:join(Dir, "lyn.json")),
         Cfg = lyn_json:decode(Json),
-        ?assertEqual([<<"name">>, <<"sources">>, <<"pages">>, <<"components">>, <<"public">>, <<"cache">>, <<"navigation">>,
+        ?assertEqual([<<"name">>, <<"sources">>, <<"pages">>, <<"components">>, <<"extension">>, <<"public">>, <<"cache">>, <<"navigation">>,
                       <<"bootstrap">>, <<"database">>, <<"migrations">>, <<"port">>],
                      [K || {K, _} <- re_keys(Json)]),
         ?assertMatch(#{<<"pages">> := <<"ui/pages">>, <<"components">> := <<"ui/components">>, <<"bootstrap">> := <<"app/bootstrap.erl">>,

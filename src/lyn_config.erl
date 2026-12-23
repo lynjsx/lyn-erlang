@@ -80,6 +80,14 @@ load_file(Dir0) ->
     end,
     Components = text_key(<<"components">>, Raw, <<"ui/components">>),
     Pages = text_key(<<"pages">>, Raw, <<"ui/pages">>),
+    [Usual | _] = lyn_source_file:extensions(),
+    Extension = case maps:get(<<"extension">>, Raw, null) of
+        null -> Usual;
+        Ext -> case lists:member(Ext, lyn_source_file:extensions()) of
+                   true -> Ext;
+                   false -> wrong_key(<<"extension">>, <<"\"lyne\" or \"lerl\"">>, Usual)
+               end
+    end,
     PublicDir = text_key(<<"public">>, Raw, <<"public">>),
     CacheDir = text_key(<<"cache">>, Raw, <<".lyn-cache">>),
     StorageDir = text_key(<<"storageDir">>, Raw, text_key(<<"storage_dir">>, Raw, <<"storage">>)),
@@ -181,6 +189,7 @@ load_file(Dir0) ->
         extra = maps:without([K || <<"\"", Rest/binary>> <- Wrong, [K | _] <- [binary:split(Rest, <<"\"">>)]], Raw),
         name = Name,
         components = Components,
+        extension = Extension,
         problems = [<<"lyn.json: ", Problem/binary>> || Problem <- Wrong]
     }.
 
@@ -191,7 +200,7 @@ names_database(#lyn_config{extra = Raw}) -> maps:is_key(<<"database">>, Raw) ore
 %% Keys that are nearly one of Lyn's, and that one. (Any other key is the app's own; it may be near, too: only said.)
 misspelled(Keys) ->
     Known = [<<"name">>, <<"title">>, <<"env">>, <<"debug">>, <<"hotReload">>, <<"hot_reload">>, <<"studio">>, <<"admin">>, <<"sources">>,
-             <<"components">>, <<"pages">>, <<"public">>, <<"cache">>, <<"storageDir">>, <<"storage_dir">>, <<"migrations">>, <<"database">>,
+             <<"components">>, <<"extension">>, <<"pages">>, <<"public">>, <<"cache">>, <<"storageDir">>, <<"storage_dir">>, <<"migrations">>, <<"database">>,
              <<"navigation">>, <<"bootstrap">>, <<"host">>, <<"port">>, <<"secret">>, <<"serviceSecret">>, <<"sessionDriver">>,
              <<"sessionDir">>, <<"sessionCookie">>, <<"sessionTtl">>, <<"sessionSecure">>, <<"cacheDriver">>, <<"cacheFileDir">>,
              <<"redisUrl">>, <<"mercureUrl">>, <<"mercureJwt">>, <<"mail">>, <<"storage">>, <<"oauth">>, <<"services">>, <<"limits">>,
