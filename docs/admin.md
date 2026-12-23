@@ -27,7 +27,8 @@ The `%%` comment above it is its description. Its arguments become the form's fi
 
 - Functions and endpoints with `-admin.`, `-admin("Title").` or `-admin(#{...}).` Keys: `title`, `group`,
   `description`, `type` (`table stats chart log detail form import action custom`), `icon`, `order`,
-  `group_order`, `ability`, `fields`, `columns`, `confirm`, `danger`, `auto_load`, `submit_label`, `hidden`.
+  `group_order`, `ability`, `fields`, `columns`, `confirm`, `danger`, `auto_load`, `submit_label`, `hidden`. `form`, `action`,
+  `import` and `custom` never load by themselves, whatever `auto_load` says.
 - By convention, without `-admin`: endpoints under `/api/admin/` (or `/admin/`), functions named `admin_*`, the
   functions of a module named `admin`, `admin_*` or `*_admin`, and those with `-auth(#{role => <<"admin">>})`.
   `lyn_admin:configure(#{auto_discover => false})` turns that off; `include_all => true` lists every endpoint and
@@ -68,7 +69,8 @@ In development the console is on. **In production it is off** until `LYN_ADMIN=1
 | A `users` table | Accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner` (any account with the ability, when one is set) |
 
 Other options: `title`, `prefix`, `allowed_hosts`, `built_in_login` (`false` sends people to the app's `/login`),
-`require_login`, `studio_url`.
+`require_login`, `studio_url`. `prefix` is a path (`/manage`); with anything else the console stays at `/_lyn/admin`.
+`studio_url` is a path of this site or `http(s)://...`, or there is no link to Studio.
 
 Sign-in allows 10 tries a minute per address and 20 per 5 minutes per account from addresses that haven't signed in
 to it lately (then `429` with `Retry-After`). There is no default password. A new password, or a changed role,
@@ -114,7 +116,7 @@ origins.
 
 Administrators (and holders of `admin.rbac`) manage permissions, roles and groups there; others with `admin.rbac`
 may only grant what they hold. The tables (`lyn_roles`, `lyn_user_groups`, ...) are created in the app's database
-on first use. The permissions listed are those the app uses (`-permission`, `lyn_permissions:allowed/2` and
+with the first role, group or permission that is saved; looking makes none. The permissions listed are those the app uses (`-permission`, `lyn_permissions:allowed/2` and
 `require/2` calls, `permission="..."` in markup), those it declares, and custom ones:
 
 ```erlang

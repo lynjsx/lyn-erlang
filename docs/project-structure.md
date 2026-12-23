@@ -55,7 +55,7 @@ the server's log) and its default is used: the other keys still count. `lyne che
 right. Only a wrong `sources`, `bootstrap` or `env` stops the app: without its bootstrap it would run without its
 sign-in and access rules, and with a wrong `env` a server that meant production would run in development. A lyn.json
 that isn't a JSON object stops every command. A key set to `null` is the same as leaving it out, and keys Lyn doesn't
-know are ignored. lyn.json may be saved with Windows line endings and a byte order mark.
+know are ignored; one that is nearly a key of Lyn's (`"evn"`) is named once, with the key that was probably meant. lyn.json may be saved with Windows line endings and a byte order mark.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
@@ -116,3 +116,20 @@ Nothing has to change. To use the standard layout:
 3. Rename `"title"` to `"name"`, and add the keys you want: `components`, `database`, `migrations`, `port`.
 4. A database under `data/` can stay where it is (`"database": "data/app.sqlite"`), or move to
    `database/app.sqlite`.
+
+What behaves differently from version 0.2:
+
+- **Schedules**: weekday `7` is Sunday, as `0` is (it never matched). A task that fails, or an expression that can't be read,
+  no longer stops the other tasks. A lock against overlapping is only given back by the run that took it.
+- **Redis**: the user and password in the address are sent to the server. (They weren't: a server that asks for them refused
+  every command.)
+- **Named connections**: `lyn_db:query(reports, ...)` before `lyn_db:connect(reports, ...)`, or after closing it, is an error.
+  It used the default database's file.
+- **Access Control**: a role or group that was deleted from the tables by hand gives nobody a permission any more.
+- **The Admin Console**: items of the type `form`, `action`, `import` and `custom` don't load by themselves, whatever
+  `auto_load` says. A `prefix` that isn't a path, or a `studio_url` that isn't a path or `http(s)`, is left out.
+- **Studio** has its scheduled tasks, live events and sent mail under Activity. For the mail it keeps the last 50 in
+  `.lyn-cache/studio`, in development only ([what is kept](studio.md#what-is-kept-for-these-pages)).
+- **Demos of components from GitHub** run only where the system has a sandbox: macOS, and Linux 5.13 or newer
+  ([the list](studio.md#live-demos-of-components-from-github)).
+- **Elli with HTTPS**: requests count as `https`, so the session's cookie is `Secure`.

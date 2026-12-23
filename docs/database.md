@@ -18,6 +18,16 @@ end),
 - One statement at a time: a second one in the same text is an error. `lyn_db:exec_raw/1` runs a script of several, for text of your own.
 - As many values as `?` in the statement: one more or less is an error.
 
+## Several databases
+
+```erlang
+{ok, _} = lyn_db:connect(reports, <<"database/reports.sqlite">>),
+Totals = lyn_db:query(reports, <<"SELECT * FROM totals WHERE year = ?">>, [2026]),
+Totals.
+```
+
+A name that was never connected, or that is closed, is an error (`No connection is called "reports": connect it first`), not the default database. Every process of the app may use a connection, also after the one that opened it is gone. [Studio](studio.md) shows them all.
+
 ## Query builder
 
 ```erlang

@@ -30,6 +30,8 @@
 - `{error, Reason}` means it wasn't sent: check for it.
 - A line break in an address or subject is an error, so that nobody adds headers through a form.
 
+While you develop, [Studio](studio.md#activity-what-the-app-does-when-nobody-looks) shows the last mails, sent or not, also those of `lyne queue:work`. Nothing is kept in production.
+
 In tests:
 
 ```erlang

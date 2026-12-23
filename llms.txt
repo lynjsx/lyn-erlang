@@ -22,6 +22,9 @@
 - Production needs `LYN_SECRET` (32 characters or more; `APP_KEY` from `.env` when it isn't set). The admin console is off there until `LYN_ADMIN=1`, and then asks for `admin.access`, a guard, an `authenticate` fun or `LYN_ADMIN_PASSWORD` (12 or more); its API calls need `X-Lyn-Admin: 1`.
 - Run `lyne check` after each change: it names the file and line of every mistake.
 
+- Schedules are in UTC: `lyn_schedule:register(<<"cleanup">>, <<"0 3 * * *">>, fun() -> ok end, #{description => <<"Old files">>})`. Studio's Activity tab shows tasks, live events and mail in development.
+- A second database: `lyn_db:connect(reports, Path)`, then `lyn_db:query(reports, Sql, Values)`. Migrations of `.erl` files run on the default connection only.
+
 ## Commands (`bin/lyne`)
 `new <dir>`, `dev [--port=8080]`, `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
 

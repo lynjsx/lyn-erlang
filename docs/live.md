@@ -48,6 +48,10 @@ lyn_live:allow_channel(<<"orders:*">>, fun(User, <<"orders:", Team/binary>>) ->
 end).
 ```
 
+A `*` at the end stands for the rest of the name.
+
+[Studio](studio.md#activity-what-the-app-does-when-nobody-looks) lists the channels and the last events, and publishes one for a try.
+
 ## Several servers
 
 Events live in the memory of one server. `MERCURE_URL` and `MERCURE_JWT` publish them to a Mercure hub too, for clients of your own that listen there.
