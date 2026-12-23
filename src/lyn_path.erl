@@ -11,20 +11,21 @@
 %% The real path of the regular file `Rel` in the folder `Root`, if it lies inside that folder
 -spec inside(string(), string()) -> {ok, string()} | error.
 inside(Root, Rel) ->
+    File = filename:join(Root, Rel),
     %% One look for a file that isn't there, as for every page: links are only followed for one that is
-    case file:read_file_info(filename:join(Root, Rel), [raw]) of
-        {ok, #file_info{type = regular}} -> inside_for_real(Root, Rel);
-        _ -> error
-    end.
-
-inside_for_real(Root, Rel) ->
-    case {real(Root), real(filename:join(Root, Rel))} of
+    case is_file(File) andalso {real(Root), real(File)} of
         {{ok, RealRoot}, {ok, RealFile}} ->
-            case lists:prefix(RealRoot ++ "/", RealFile) andalso filelib:is_regular(RealFile) of
+            case lists:prefix(RealRoot ++ "/", RealFile) andalso is_file(RealFile) of
                 true -> {ok, RealFile};
                 false -> error
             end;
         _ -> error
+    end.
+
+is_file(Path) ->
+    case file:read_file_info(Path, [raw]) of
+        {ok, #file_info{type = regular}} -> true;
+        _ -> false
     end.
 
 %% Follows the links in every part of the path; `error` for something that isn't there or goes round in circles

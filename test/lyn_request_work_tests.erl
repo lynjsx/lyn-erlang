@@ -55,6 +55,23 @@ production() ->
         file:del_dir_r(Dir)
     end.
 
+%% Links are followed in every part of a path, and none that goes round in circles or leads to nothing
+real_path_test() ->
+    Dir = lyn_test:tmp_dir("path"),
+    ok = filelib:ensure_dir(filename:join([Dir, "a", "b", "x"])),
+    At = fun(Name) -> filename:join(Dir, Name) end,
+    try
+        ok = file:write_file(At("a/b/file"), <<"x">>),
+        [ok = file:make_symlink(To, At(Name)) || {Name, To} <- [{"rel", "a/b"}, {"abs", At("a")}, {"up", "a/../a/./b/file"}, {"loop", "loop"}, {"gone", "nowhere"}]],
+        {ok, File} = lyn_path:real(At("a/b/file")),
+        [?assertEqual({Name, {ok, File}}, {Name, lyn_path:real(At(Name))}) || Name <- ["rel/file", "abs/b/file", "up"]],
+        [?assertEqual({Name, error}, {Name, lyn_path:real(At(Name))}) || Name <- ["loop", "gone", "a/b/none", "a/b/file/none"]],
+        ?assertEqual({ok, File}, lyn_path:inside(Dir, "up")),
+        ?assertEqual(error, lyn_path:inside(At("a/b"), "../../rel/../file")),
+        ?assertEqual(error, lyn_path:inside(Dir, "rel")),
+        [?assertEqual(error, lyn_path:inside(At("a/b"), Out)) || ok <- [file:write_file(At("outside"), <<"x">>), file:make_symlink("../../outside", At("a/b/out"))], Out <- ["out"]]
+    after file:del_dir_r(Dir) end.
+
 %% {What, status, statements, looks at the disk}, by the calls of this process (and of what it starts)
 cost(What, T, Ask) ->
     Self = self(),
