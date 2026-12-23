@@ -303,7 +303,8 @@ accounts(Limit) ->
             catch _:_ -> []
             end
     end,
-    [without_secrets(with_id(R)) || R <- lists:sublist(Rows, Limit), is_map(R)].
+    %% (nobody can be told from another without an id)
+    [without_secrets(A) || R <- lists:sublist(Rows, Limit), is_map(R), A <- [with_id(R)], maps:get(<<"id">>, A, null) =/= null].
 
 %% The column that says who a row of the users table is: `id`, or its primary key by another name; and as SQL has it
 id_column() ->

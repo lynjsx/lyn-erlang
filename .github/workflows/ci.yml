@@ -10,14 +10,19 @@ permissions:
 
 jobs:
   test:
-    name: OTP ${{ matrix.otp }}
-    runs-on: ubuntu-24.04
+    name: OTP ${{ matrix.otp }}${{ matrix.on == 'ubuntu-24.04-arm' && ' on ARM' || '' }}
+    runs-on: ${{ matrix.on }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         # The oldest one Lyn supports and the newest
         otp: ['27', '29']
+        on: [ubuntu-24.04]
+        # (Linux's sandbox for Studio's demos is a list of system calls, and ARM has its own numbers for them)
+        include:
+          - otp: '29'
+            on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1

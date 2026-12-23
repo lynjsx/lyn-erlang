@@ -9,7 +9,7 @@
 
 -mode(compile).
 
--define(TOTAL_MIN, 92.6).
+-define(TOTAL_MIN, 92.7).
 -define(MODULE_MIN, [
     %% Studio, the Admin Console, their guards and what they show
     {lyn_admin, 99.5}, {lyn_studio, 99.7}, {lyn_config, 98.0}, {lyn_ui_kit, 98.5}, {lyn_crud, 99.5}, {lyn_rbac, 99.5},

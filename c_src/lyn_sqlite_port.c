@@ -675,8 +675,13 @@ static const int REFUSED[] = {
 #endif
 };
 
+/* What fcntl does to other programs: a file can be told to signal one of them. The rest of it is needed. */
+#define SET_OWNER 8
+#define SET_SIGNAL 10
+#define SET_OWNER_EX 15
+
 static int refuse_calls(void) {
-    struct sock_filter rules[sizeof(REFUSED) / sizeof(*REFUSED) + 16];
+    struct sock_filter rules[sizeof(REFUSED) / sizeof(*REFUSED) + 32];
     unsigned short n = 0;
 #if defined(__x86_64__)
     const uint32_t here = AUDIT_ARCH_X86_64;
@@ -689,6 +694,20 @@ static int refuse_calls(void) {
     RULE(BPF_JMP | BPF_JEQ | BPF_K, here, 1, 0);
     RULE(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
     RULE(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr), 0, 0);
+    RULE(BPF_JMP | BPF_JEQ | BPF_K, SYS_fcntl, 0, 6);
+    RULE(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]), 0, 0);
+    RULE(BPF_JMP | BPF_JEQ | BPF_K, SET_OWNER, 3, 0);
+    RULE(BPF_JMP | BPF_JEQ | BPF_K, SET_SIGNAL, 2, 0);
+    RULE(BPF_JMP | BPF_JEQ | BPF_K, SET_OWNER_EX, 1, 0);
+    RULE(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
+    RULE(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
+    /* A signal to a thread of its own (abort, Erlang's schedulers), and to nobody else's. (The program keeps this one's
+     * number, as nothing forks between here and it.) */
+    RULE(BPF_JMP | BPF_JEQ | BPF_K, SYS_tgkill, 0, 4);
+    RULE(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]), 0, 0);
+    RULE(BPF_JMP | BPF_JEQ | BPF_K, getpid(), 0, 1);
+    RULE(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
+    RULE(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
     /* (the same calls under other numbers: x32) */
     RULE(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, left + 1, 0);
     for (uint8_t i = 0; i < left; i++) RULE(BPF_JMP | BPF_JEQ | BPF_K, REFUSED[i], left - i, 0);

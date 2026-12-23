@@ -205,6 +205,32 @@ sandbox_test_() ->
         end
     end}.
 
+%% What Linux's filter refuses by its arguments: only C can ask for that. (1: done, 0: refused.)
+filter_test_() ->
+    {timeout, 60, fun() ->
+        case {os:type(), os:find_executable("cc")} of
+            {{unix, linux}, Cc} when Cc =/= false ->
+                Dir = lyn_test:tmp_dir("filter"),
+                [Source, Program] = [filename:join(Dir, F) || F <- ["ask.c", "ask"]],
+                ok = filelib:ensure_dir(Source),
+                ok = file:write_file(Source, <<
+                    "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n"
+                    "int main(int argc, char **argv) {\n    int p[2], other = atoi(argv[argc - 1]), me = getpid();\n    if (pipe(p) != 0) return 1;\n"
+                    "    printf(\"%d%d%d%d %d%d\\n\", kill(other, 0) == 0, syscall(SYS_tgkill, other, other, 0) == 0, fcntl(p[0], F_SETOWN, other) == 0,\n"
+                    "           fcntl(p[0], F_SETSIG, SIGIO) == 0, syscall(SYS_tgkill, me, me, 0) == 0, fcntl(p[0], F_GETFL) >= 0);\n    return 0;\n}\n">>),
+                try
+                    ?assertEqual("", os:cmd("cc -o '" ++ Program ++ "' '" ++ Source ++ "'")),
+                    {_, ["-c", _, Confined | Args]} = lyn_remote_demo:command({unix, linux}, Dir, 10000),
+                    Paths = lists:takewhile(fun(A) -> A =/= "-x" end, Args),
+                    Run = fun(P, As) -> collect(open_port({spawn_executable, P}, [{args, As ++ [os:getpid()]}, exit_status, stderr_to_stdout, in, hide]), []) end,
+                    ?assertEqual({0, "1111 11\n"}, Run(Program, [])),
+                    ?assertEqual({0, "0000 11\n"}, Run(Confined, Paths ++ ["-x", Program, "--", Program]))
+                after file:del_dir_r(Dir)
+                end;
+            _ -> ok
+        end
+    end}.
+
 %% The command of each system, on every system: both name the sandbox before Erlang, and the folders it may read
 commands_test() ->
     {_, ["-c", Script | Mac]} = lyn_remote_demo:command({unix, darwin}, "/some/wh\"ere", 10000),

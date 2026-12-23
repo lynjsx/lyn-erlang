@@ -642,7 +642,7 @@ api(Action, #lyn_req{method = M} = Req, Project) ->
                 throw:{admin_error, Status, Msg} -> fail(Status, Msg);
                 throw:{lyn_rpc_error, Status, Msg, _} -> fail(Status, Msg);
                 Class:Reason:Stack ->
-                    logger:error("Lyn Admin ~ts failed: ~p:~p~n~p", [Action, Class, Reason, Stack]),
+                    logger:error("Lyn Admin ~ts failed: ~ts~n~p", [Action, lyn_mask:reason(Class, Reason), lyn_mask:stack(Stack)]),
                     fail(500, internal_message(Class, Reason))
             end
     end.
@@ -1251,7 +1251,7 @@ timed(Fun) ->
             Base = #{<<"ok">> => false, <<"status">> => Status, <<"error">> => masked(Msg), <<"durationMs">> => Ms},
             lyn_response:json(case Data of M when is_map(M), map_size(M) > 0 -> Base#{<<"data">> => M}; _ -> Base end, Status);
         {exception, Class, Reason, Stack} ->
-            logger:error("Lyn Admin invoke failed: ~p:~p~n~p", [Class, Reason, Stack]),
+            logger:error("Lyn Admin invoke failed: ~ts~n~p", [lyn_mask:reason(Class, Reason), lyn_mask:stack(Stack)]),
             lyn_response:json(#{<<"ok">> => false, <<"status">> => 500, <<"error">> => internal_message(Class, Reason), <<"durationMs">> => Ms}, 500)
     end.
 
@@ -1324,10 +1324,15 @@ method_not_allowed(Allow) ->
     lyn_response:with_header(fail(405, <<"Method Not Allowed">>), <<"allow">>, Allow).
 
 api_rbac(#lyn_req{method = <<"GET">>}, Project) ->
-    %% (its tables may be missing: the first change makes them, reading doesn't)
-    ok_json(#{<<"dbAvailable">> => lyn_db:is_connected(), <<"permissions">> => lyn_rbac:discover(Project),
+    %% (its tables may be missing: the first change makes them, reading doesn't. A database that can't be read is an
+    %% error, or it would look as if nobody had a role.)
+    Connected = readable_db(),
+    ok_json(#{<<"dbAvailable">> => Connected, <<"permissions">> => lyn_rbac:discover(Project),
               <<"roles">> => lyn_rbac:list_roles(), <<"groups">> => lyn_rbac:list_groups(), <<"users">> => rbac_users()});
 api_rbac(_, _) -> method_not_allowed(<<"GET">>).
+
+readable_db() ->
+    lyn_db:is_connected() andalso is_list(lyn_db:tables()).
 
 rbac_users() ->
     case has_users_table() of
@@ -1415,6 +1420,7 @@ api_rbac_inspect(#lyn_req{method = <<"GET">>, query = Q}) ->
                 N when is_integer(N) -> case integer_to_binary(N) of Asked -> N; _ -> Asked end;
                 undefined -> Asked
             end,
+            _ = readable_db(),
             Known = lyn_auth:find_account(Uid, <<>>) =/= undefined,
             #{user := User, groups := Groups, roles := Roles, permissions := Perms} = lyn_rbac:inspect_user(Uid),
             case Known orelse (not has_users_table() andalso (Groups =/= [] orelse Roles =/= [])) of

@@ -19,11 +19,14 @@ addresses_test() ->
         {<<"a:one@h1 b:two@h2">>, <<?M/utf8, "@h1 ", ?M/utf8, "@h2">>},
         {<<"a:one@h1,redis://b:two@h2">>, <<?M/utf8, "@h2">>},
         {<<"postgres://u:p%40x@[::1]:5432/db">>, <<"postgres://", ?M/utf8, "@[::1]:5432/db">>},
+        {<<"{\"id\":7,\"url\":\"app:S3cr/et@1@h\"}">>, <<"{\"id\":7,\"url\":\"", ?M/utf8, "@h\"}">>},
+        {<<"\"app\":7x@h">>, <<"\"app\"", ?M/utf8, "@h">>},
         {<<"{\"url\":\"redis://a:b@h\",\"n\":1}">>, <<"{\"url\":\"redis://", ?M/utf8, "@h\",\"n\":1}">>}
     ]),
     %% Nobody's password: an address of a person, JSON, a function's name, a time
     [?assertEqual(T, lyn_mask:secrets(T)) || T <- [
-        <<"ann@x.example">>, <<"{\"to\":\"ann@x.example\"}">>, <<"{\"a\":{\"to\":[\"ann@x.example\",\"bo@x.example\"]}}">>, <<"error: ann@x.example isn't there">>,
+        <<"ann@x.example">>, <<"{\"to\":\"ann@x.example\"}">>, <<"{\"id\":7,\"to\":\"ann@x.example\"}">>, <<"[{\"n\":-1.5e3,\"ok\":true,\"no\":null},\"ann@x.example\"]">>,
+        <<"{\"a\":{\"to\":[\"ann@x.example\",\"bo@x.example\"]}}">>, <<"error: ann@x.example isn't there">>,
         <<"lyn_db:query/2 failed">>, <<"at 10:30">>, <<"https://x.example/a:b">>, <<"a::b@c">>, <<"a:">>, <<"@">>, <<>>]].
 
 settings_test() ->
@@ -42,15 +45,21 @@ own_secrets_test() ->
     Dir = lyn_test:tmp_dir("mask"),
     ok = filelib:ensure_dir(filename:join(Dir, "x")),
     ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{\"secret\": \"0123456789abcdef0123456789abcdef\", \"mail\": {\"password\": \"mail pass phrase\"}}">>),
-    ok = file:write_file(filename:join(Dir, ".env"), <<"PAY_KEY=pay-key-1234\nPLAIN=plain-value\nPIN_TOKEN=abc\n">>),
+    ok = file:write_file(filename:join(Dir, ".env"), <<"PAY_KEY=pay-key-1234\nPLAIN=plain-value\nOLDPWD=/some/folder\nPIN_TOKEN=abc\n">>),
     try
         _ = lyn_project:load(Dir),
-        ?assertEqual(<<"401 for ", ?M/utf8, " and ", ?M/utf8, ", not plain-value or abc, ", ?M/utf8>>,
-                     lyn_mask:message(<<"401 for pay-key-1234 and mail pass phrase, not plain-value or abc, 0123456789abcdef0123456789abcdef">>))
+        ?assertEqual(<<"401 for ", ?M/utf8, " and ", ?M/utf8, ", not plain-value or abc in /some/folder, ", ?M/utf8>>,
+                     lyn_mask:message(<<"401 for pay-key-1234 and mail pass phrase, not plain-value or abc in /some/folder, 0123456789abcdef0123456789abcdef">>))
     after
-        [os:unsetenv(N) || N <- ["PAY_KEY", "PLAIN", "PIN_TOKEN"]],
+        [os:unsetenv(N) || N <- ["PAY_KEY", "PLAIN", "PIN_TOKEN", "OLDPWD"]],
         file:del_dir_r(Dir)
     end.
+
+%% The arguments of the call that failed stay out of the log
+stack_test() ->
+    Stack = try _ = binary_to_integer(<<"S3cret">>), [] catch _:_:S -> S end,
+    ?assertMatch([{erlang, binary_to_integer, [<<"S3cret">>], _} | _], Stack),
+    ?assertMatch([{erlang, binary_to_integer, 1, _}, {?MODULE, stack_test, 0, _} | _], lyn_mask:stack(Stack)).
 
 %% Only addresses: for what isn't a message, where a colon and an @ say nothing
 urls_test() ->

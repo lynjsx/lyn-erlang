@@ -178,16 +178,12 @@ api(Action, Req, Project) ->
                         throw:{bad_request, Status, Msg} -> error_json(Msg, Status);
                         throw:{lyn_compile_error, Err} -> error_json(lyn_compile_error:format(Err), 500);
                         Class:Reason:Stack ->
-                            logger:error("Lyn Studio ~ts failed: ~ts~n~p", [Action, lyn_mask:reason(Class, Reason), [{M, F, arity(A), L} || {M, F, A, L} <- Stack]]),
+                            logger:error("Lyn Studio ~ts failed: ~ts~n~p", [Action, lyn_mask:reason(Class, Reason), lyn_mask:stack(Stack)]),
                             error_json(lyn_mask:reason(Reason), 500)
                     end;
                 {refused, Res} -> Res
             end
     end.
-
-%% (a stack holds the arguments of the call that failed: a password may be among them)
-arity(Args) when is_list(Args) -> length(Args);
-arity(Arity) -> Arity.
 
 %% (refuse/3 has checked Host, Origin and a cross-site Sec-Fetch-Site for every request already)
 check(read, _Req) -> ok;

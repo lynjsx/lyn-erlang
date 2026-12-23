@@ -539,6 +539,26 @@ smtp_data(Mod, S, Tls, Me, Lines) ->
         {ok, _} -> smtp_data(Mod, S, Tls, Me, Lines)
     end.
 
+%% A server that hangs up once it has taken the mail: it is sent, or the queue would send it again
+mail_is_sent_when_the_server_hangs_up_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}, {packet, line}]),
+    {ok, Port} = inet:port(L),
+    spawn_link(fun() ->
+        {ok, S} = gen_tcp:accept(L),
+        ok = gen_tcp:send(S, <<"220 test\r\n">>),
+        (fun Loop(In) ->
+            case {gen_tcp:recv(S, 0, 5000), In} of
+                {{ok, <<"DATA", _/binary>>}, talk} -> ok = gen_tcp:send(S, <<"354 go\r\n">>), Loop(data);
+                {{ok, <<".\r\n">>}, data} -> ok = gen_tcp:send(S, <<"250 ok\r\n">>), gen_tcp:close(S);
+                {{ok, _}, data} -> Loop(data);
+                {{ok, _}, talk} -> ok = gen_tcp:send(S, <<"250 ok\r\n">>), Loop(talk)
+            end
+        end)(talk)
+    end),
+    ?assertEqual({ok, sent}, lyn_mail:send(#{to => <<"ann@x.example">>, from => <<"app@x.example">>, subject => <<"Hi">>, text => <<"Hi">>},
+                                           #{<<"driver">> => <<"smtp">>, <<"host">> => <<"127.0.0.1">>, <<"port">> => Port, <<"tls">> => <<"none">>})).
+
 s14_mail_checks_the_servers_certificate_test() ->
     {ok, _} = application:ensure_all_started([lyn, ssl]),
     Dir = lyn_test:tmp_dir("smtp"),

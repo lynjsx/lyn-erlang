@@ -227,7 +227,7 @@ accounts_test() ->
         Al = #{<<"id">> => 7, <<"email">> => <<"Al@X.y">>},
         ?assertEqual({[Al], Al, Al, Al}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"al@x.Y">>), lyn_auth:find_account(7, null), lyn_auth:find_account(<<"7">>, null)}),
         ?assertEqual([undefined, undefined, undefined], [lyn_auth:find_account(I, null) || I <- [8, <<"7x">>, <<"7 OR 1=1">>]]),
-        lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"u-1">>, <<"email">> => <<"Žofie@x.y"/utf8>>, <<"secret">> => <<"s">>}, #{<<"id">> => 2, <<"email">> => null}, not_an_account] end),
+        lyn_auth:set_accounts_resolver(fun(_) -> [#{<<"id">> => <<"u-1">>, <<"email">> => <<"Žofie@x.y"/utf8>>, <<"secret">> => <<"s">>}, #{<<"id">> => 2, <<"email">> => null}, #{<<"name">> => <<"No id">>}, not_an_account] end),
         try
             Zofie = #{<<"id">> => <<"u-1">>, <<"email">> => <<"Žofie@x.y"/utf8>>},
             ?assertEqual([Zofie, #{<<"id">> => 2, <<"email">> => null}], lyn_auth:accounts(10)),

@@ -207,6 +207,21 @@ broken_test() ->
         ?assertMatch([#{<<"rows">> := 1}], [T || #{<<"name">> := <<"people">>} = T <- Tables])
     end).
 
+%% The app's own database can't be read: each action says so, or answers without it, and none looks as if nothing was there
+broken_default_test() ->
+    with_app([], fun(C, Dir) ->
+        File = filename:join(Dir, "broken.sqlite"),
+        ok = file:write_file(File, binary:copy(<<"not a database ">>, 300)),
+        {ok, _} = lyn_db:connect(File),
+        [?assertEqual({A, {500, <<"file is not a database">>}}, {A, refusal(get(C, A))}) || A <- [<<"db/tables">>, <<"db/rows?table=x">>, <<"migrations">>, <<"queue">>]],
+        [?assertEqual({A, 200}, {A, maps:get(status, get(C, A))}) || A <- [<<"overview">>, <<"routes">>, <<"graph">>, <<"services">>, <<"middlewares">>, <<"impersonation">>, <<"cache">>, <<"live">>,
+                                                                             <<"schedules">>, <<"mail">>, <<"profiler">>, <<"diagnostics">>, <<"ui/catalog">>, <<"db/connections">>]],
+        [?assertMatch({A, #{status := 500}}, {A, post(C, A, #{<<"all">> => true})}) || A <- [<<"queue/work">>, <<"queue/retry">>, <<"queue/forget">>, <<"migrations/run">>, <<"migrations/rollback">>]],
+        Admin = fun(A) -> lyn_test:get(C, <<"/_lyn/admin/api/", A/binary>>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}) end,
+        [?assertEqual({A, 200}, {A, maps:get(status, Admin(A))}) || A <- [<<"schema">>, <<"docs">>]],
+        [?assertMatch({A, #{status := 500, json := #{<<"error">> := <<"file is not a database">>}}}, {A, Admin(A)}) || A <- [<<"rbac">>, <<"rbac/inspect?userId=1">>]]
+    end).
+
 %% Migrations given as functions: one without a way back is only forgotten
 functions_test() ->
     with_app([], fun(_, _) ->

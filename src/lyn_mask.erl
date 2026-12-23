@@ -6,7 +6,7 @@
 %%
 %% A text of any size and origin goes in: only its start is ever looked at.
 
--export([message/1, secrets/1, urls/1, reason/1, reason/2, start/2, cut/2]).
+-export([message/1, secrets/1, urls/1, reason/1, reason/2, stack/1, start/2, cut/2]).
 
 -include("lyn.hrl").
 
@@ -36,6 +36,11 @@ reason(_, {tx_begin_failed, _} = Reason) -> reason(Reason);
 %% (the class is no user and what follows no password, so it comes after the masking)
 reason(Class, Reason) -> cut(<<(atom_to_binary(Class))/binary, $:, (reason(Reason))/binary>>, ?MESSAGE_CHARS).
 
+%% Where something failed, for a log: the stack holds the arguments of the call that failed, and a password may be among
+%% them. How many there were is enough.
+-spec stack([tuple()]) -> [tuple()].
+stack(Stack) -> [{M, F, case A of _ when is_list(A) -> length(A); _ -> A end, L} || {M, F, A, L} <- Stack].
+
 %% The text without the values of secret settings, the user and password of an address (also of one that can't be parsed,
 %% or has no scheme), and the values of `password=` and the like
 -spec secrets(binary()) -> binary().
@@ -58,6 +63,8 @@ known() ->
     end,
     [V || V <- lists:usort(Env ++ Config), byte_size(V) >= ?MIN_SECRET].
 
+%% (PWD is the shell's folder, not a password)
+secret_name(Name) when Name =:= <<"PWD">>; Name =:= <<"OLDPWD">> -> false;
 secret_name(Name) ->
     lyn_redact:sensitive(Name)
         orelse re:run(Name, <<"(?:^|_)(?:KEY|SALT|PASS|PW|AUTH|PRIVATE|SIGNATURE)(?:_|$)">>, [caseless, {capture, none}]) =:= match.
@@ -118,7 +125,7 @@ user_start(Before, FirstAt) ->
         {{_, E}, _} -> E
     end.
 
-%% The first `:` with something after it: not `::`, and not the one of {"to":"ann@x.example"}
+%% The first `:` with something after it: not `::`, and not those of {"id":7,"to":"ann@x.example"}
 plain_colon(Text, From) when From >= byte_size(Text) -> none;
 plain_colon(Text, From) ->
     case binary:match(Text, <<":">>, [{scope, {From, byte_size(Text) - From}}]) of
@@ -128,6 +135,12 @@ plain_colon(Text, From) ->
             case {At > 0 andalso binary:at(Text, At - 1) =:= $", binary:at(Text, At + 1)} of
                 {_, $:} -> plain_colon(Text, At + 2);
                 {true, C} when C =:= $"; C =:= ${; C =:= $[ -> plain_colon(Text, At + 1);
+                {true, _} ->
+                    Next = binary:part(Text, At + 1, min(40, byte_size(Text) - At - 1)),
+                    case re:run(Next, <<"^(?:-?[0-9][0-9.eE+-]*|true|false|null)[,}\\]]">>, [{capture, none}]) of
+                        match -> plain_colon(Text, At + 1);
+                        nomatch -> At
+                    end;
                 _ -> At
             end
     end.
