@@ -10,7 +10,7 @@
 | `lyne migrate`, `migrate:rollback`, `migrate:status` | [Migrations](database.md) |
 | `lyne make:page`, `make:component`, `make:migration <name>` | A file to start from |
 | `lyne make:model <name>` | A model; with the columns of its table if that is there |
-| `lyne make:crud <table>` | A page that lists, adds and deletes rows, for the permission `<table>.manage` |
+| `lyne make:crud <table>` | A page that lists, adds and deletes rows, for the permission `<table>.manage`. It shows the first column whose name says neither secret nor right (`password_hash`, `api_token`, `role`, `is_admin`), and only that column and the id go to the browser. Ids that a browser would round are texts there |
 | `lyne queue:work`, `schedule:work`, `schedule:run` | [Jobs and schedules](queue-and-schedule.md) |
 | `lyne services:start` | [Services](microservices.md) on this computer |
 | `lyne lsp` | The language server for editors |

@@ -358,8 +358,10 @@ generate_crud_for_table(Table0, #lyn_config{} = Cfg) ->
     Table = to_bin(Table0),
     _ = lists:member(Table, lyn_db:tables()) andalso re:run(Table, <<"^[a-z][a-z0-9_]*\\z">>) =/= nomatch
         orelse error({crud, <<"There is no table of that name (lower case letters, digits and _)">>}),
-    FirstCol = case [N || #{<<"name">> := N} <- lyn_db:columns(Table), N =/= <<"id">>] of
-        [H | _] -> H;
+    {KeptOff, Shown} = lists:partition(fun(#{<<"name">> := N}) -> is_kept_off(N) end, [C || #{<<"name">> := N} = C <- lyn_db:columns(Table), N =/= <<"id">>]),
+    FirstCol = case Shown of
+        [#{<<"name">> := H} | _] -> H;
+        [] when KeptOff =/= [] -> error({crud, <<"Every column of the table besides id holds secrets or rights, by its name: write its page yourself">>});
         [] -> error({crud, <<"The table has no column besides id">>})
     end,
     Path = filename:join([binary_to_list(Cfg#lyn_config.root), "ui", "pages", binary_to_list(Table) ++ ".lyne"]),
@@ -370,7 +372,11 @@ generate_crud_for_table(Table0, #lyn_config{} = Cfg) ->
         <<"-module(">>, Table, <<"_crud).\n\n">>,
         <<"%% Every function checks the permission itself: a browser can call them without the page.\n">>,
         <<"%% Give it to a role: lyn_permissions:define_role(<<\"editor\">>, [<<\"">>, Table, <<".manage\">>]).\n\n">>,
-        <<"list_rows() ->\n    lyn_query:get(lyn_query:order_by(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, <<\"DESC\">>)).\n\n">>,
+        <<"%% Only what the page shows goes to the browser. lyn_json:exact: whole numbers that a browser would round are texts\n"
+          "%% there, an id too, and find their row.\n">>,
+        <<"list_rows() ->\n    Rows = lyn_query:get(lyn_query:order_by(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, <<\"DESC\">>)),\n"
+          "    lyn_json:exact([maps:with([<<\"id\">>, <<\"">>, FirstCol, <<"\">>], R) || R <- Rows]).\n\n">>,
+        kept_off(KeptOff),
         <<"-rpc.\n">>, Guard, <<"create_row(Val) ->\n    lyn_query:insert(lyn_query:from(<<\"">>, Table, <<"\">>), #{<<\"">>, FirstCol, <<"\">> => Val}),\n    list_rows().\n\n">>,
         <<"-rpc.\n">>, Guard, <<"delete_row(Id) ->\n    lyn_query:delete(lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id)),\n    list_rows().\n\n">>,
         <<"-page(\"/">>, Table, <<"\").\n">>, Guard,
@@ -388,6 +394,24 @@ generate_crud_for_table(Table0, #lyn_config{} = Cfg) ->
     ]),
     ok = file:write_file(Path, Code),
     list_to_binary(Path).
+
+%% The columns that the page leaves out, and what a new row needs
+kept_off([]) -> <<>>;
+kept_off(Columns) ->
+    Named = [{re:replace(N, <<"[^A-Za-z0-9_ ]">>, <<"_">>, [global, {return, binary}]),
+              maps:get(<<"notnull">>, C, 0) =:= 1 andalso not is_binary(maps:get(<<"dflt_value">>, C, undefined))} || #{<<"name">> := N} = C <- Columns],
+    [<<"%% Left out, as they hold secrets or rights: ">>,
+     lists:join(<<", ">>, [[N, case Needed of true -> <<" (can't be empty)">>; false -> <<>> end] || {N, Needed} <- Named]), <<".\n">>,
+     case lists:keymember(true, 2, Named) of
+         true -> <<"%% A new row needs a value for what can't be empty: set it in create_row, as in <<\"name\">> => Value.\n">>;
+         false -> <<>>
+     end].
+
+%% By its name the column holds a secret (a password's hash, a token), or it decides who may do what (role, is_admin)
+is_kept_off(Name) ->
+    Letters = re:replace(Name, <<"[^A-Za-z0-9]">>, <<>>, [global, {return, binary}]),
+    re:run(Letters, <<"password|passwd|pwd|passphrase|secret|token|apikey|privatekey|credential|authorization|creditcard|cardnumber|cvv">>, [caseless, {capture, none}]) =:= match
+        orelse re:run(Name, <<"(?<![A-Za-z])ssn(?![a-z])|(?:^|_)(?:salt|otp)(?:_|\\z)|^roles?\\z|^is_?(?:admin|staff|superuser)\\z|^admin\\z|permissions?\\z">>, [caseless, {capture, none}]) =:= match.
 
 cmd_queue_work(Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
