@@ -126,11 +126,15 @@ load_file(Dir0) ->
 load_dotenv(Path) ->
     case file:read_file(Path) of
         {ok, Bin} ->
-            Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global]),
-            lists:foreach(fun parse_env_line/1, Lines),
+            %% (a byte order mark isn't part of the first name)
+            Text = case Bin of <<16#EF, 16#BB, 16#BF, Rest/binary>> -> Rest; _ -> Bin end,
+            lists:foreach(fun parse_env_line/1, binary:split(Text, [<<"\r\n">>, <<"\n">>, <<"\r">>], [global])),
             ok;
-        _ ->
-            ok
+        {error, enoent} ->
+            ok;
+        %% (without its settings an app may be another one: in development instead of production)
+        {error, Why} ->
+            error({lyn_config_error, iolist_to_binary([<<"can't read ">>, unicode:characters_to_binary(Path), <<": ">>, file:format_error(Why)])})
     end.
 
 parse_env_line(Line0) ->
@@ -140,13 +144,13 @@ parse_env_line(Line0) ->
         <<"#", _/binary>> -> ok;
         _ ->
             Line1 = case Line of
-                <<"export ", Rest/binary>> -> string:trim(Rest);
+                <<"export", C, Rest/binary>> when C =:= $\s; C =:= $\t -> string:trim(Rest);
                 _ -> Line
             end,
             case binary:split(Line1, <<"=">>) of
                 [K0, V0] ->
                     K = binary_to_list(string:trim(K0)),
-                    V = binary_to_list(unquote(string:trim(V0))),
+                    V = binary_to_list(env_value(V0)),
                     case os:getenv(K) of
                         false -> os:putenv(K, V);
                         _ -> ok
@@ -156,18 +160,12 @@ parse_env_line(Line0) ->
             end
     end.
 
-unquote(Bin) ->
-    Sz = byte_size(Bin),
-    if
-        Sz >= 2 ->
-            First = binary:first(Bin),
-            Last = binary:last(Bin),
-            if
-                (First =:= $" andalso Last =:= $") orelse (First =:= $' andalso Last =:= $') ->
-                    binary:part(Bin, 1, Sz - 2);
-                true -> Bin
-            end;
-        true -> Bin
+%% What stands in the quotes, else everything up to a comment, which has a blank before it: `a#b` and `#fff` are values.
+%% (A quote that isn't closed is a part of the value.)
+env_value(Given) ->
+    case re:run(Given, <<"^[ \\t]*([\"'])(.*?)\\1[ \\t]*(?:#.*)?\\z">>, [dotall, {capture, [2], binary}]) of
+        {match, [Inner]} -> Inner;
+        nomatch -> string:trim(hd(binary:split(Given, [<<" #">>, <<"\t#">>])))
     end.
 
 env(Key) ->

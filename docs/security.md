@@ -21,7 +21,7 @@ Production doesn't start without a `LYN_SECRET` of 32 characters or more. Debug 
 | `LYN_SESSION_SECURE=0` | production without HTTPS |
 | `HOST`, `PORT`, `LYN_DB_PATH`, `REDIS_URL`, `MERCURE_URL`, `MERCURE_JWT` | addresses |
 
-They may stand in `.env` beside `lyn.json`. Keep that file out of git.
+They may stand in `.env` beside `lyn.json`, one `NAME=value` on a line. A comment begins with `#`, also behind a value and a blank: put a value with ` #` in it in quotes. An app whose `.env` can't be read doesn't start. Keep that file out of git.
 
 ## What a browser can call
 
