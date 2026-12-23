@@ -151,8 +151,15 @@ What behaves differently from version 0.2:
 - **Mail**: `cc`, `bcc`, `reply_to` and `headers` are sent, and a message with both `html` and `text` has both. `attachments`
   are refused with an error (they were left out without a word). A queued mail that can't be sent is tried again, and is
   a failed job in the end.
-- **Jobs**: the event on `job:<id>` of a job that is given up says that it failed, not why: the reason may have a password
-  in it. Studio and `lyn_queue:failed/1` have it.
+- **Jobs**: the event on `job:<id>`, `lyn_queue:status/1` and `lyn_queue:list/1` say of a job that failed "The job failed",
+  not why: the reason may have a password in it. Studio, the log and `lyn_queue:failed/1` have it, and what a job says
+  with `lyn_rpc_error:raise/1` is told as it is ([Jobs](queue-and-schedule.md)). A payload that can't be read is a failed job;
+  the job ran with an empty one.
+- **Other names of an environment**: `staging`, or a typo, in `LYN_ENV`, `APP_ENV` or `"env"` counts as production, and the
+  start says so. It was development, with Studio open. A developer's computer says `local`, `development` (`dev`) or `test`.
+- **CRUD pages** that `lyne make:crud` or Studio made send every column of the table to the browser, a password's hash too.
+  Make them again (`lyne make:crud user --force`), or put `lyn_query:select(Q, [<<"id">> | fields()])` in `list_rows`. New ones
+  leave out the columns that hold secrets or rights by their names; a comment in the page names them.
 - **`lyne schedule:run`** exits with 1 when a task failed. A cron step of 0 (`*/0`) is refused.
 - **Text typed before the page's script starts** stays, and the component gets it. A `<textarea>` that starts with an empty
   line keeps that line.

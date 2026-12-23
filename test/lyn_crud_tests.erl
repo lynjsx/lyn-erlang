@@ -81,6 +81,48 @@ from_table_test() ->
         ?assertMatch(#{<<"page">> := 1, <<"lastPage">> := 1, <<"items">> := [_ | _]}, M2:list_rows(5))
     end).
 
+%% A table of accounts: no password's hash, token or right in the page, nor in any answer to the browser
+secrets_and_rights_test() ->
+    with_app(fun(Cfg, Dir) ->
+        ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, age INTEGER, score REAL, password_hash TEXT NOT NULL, "
+                               "api_token TEXT, salt TEXT, otp TEXT, two_factor_secret TEXT, role TEXT NOT NULL DEFAULT 'member', is_admin INTEGER, permissions TEXT, "
+                               "\"Reset-Token\" TEXT, rolename TEXT, saltwater TEXT, created_at TEXT)">>),
+        ok = lyn_db:exec_raw(<<"INSERT INTO users VALUES (1, 'Al', 'al@example.com', 30, 1.5, 'HUSH-hash', 'HUSH-token', 'HUSH-salt', 'HUSH-otp', 'HUSH-2fa', 'HUSH-role', 7, 'HUSH-perm', "
+                               "'HUSH-reset', 'plain', 'sea', 'HUSH-created')">>),
+        Shown = [<<"name">>, <<"email">>, <<"age">>, <<"score">>, <<"rolename">>, <<"saltwater">>],
+        [begin
+             R = lyn_crud:generate(<<"user">>, Cfg, #{virtual => Virtual, force => true}),
+             ?assertEqual(Shown, [N || #{name := N} <- maps:get(fields, R)]),
+             {ok, Source} = file:read_file(maps:get(path, R)),
+             ?assertMatch({_, _}, binary:match(Source, <<"%% Left out, as they hold secrets or rights: password_hash (can't be empty), api_token, salt, otp, two_factor_secret, role, is_admin, permissions, Reset_Token.\n">>)),
+             ?assertMatch({_, _}, binary:match(Source, <<"%% A new row needs a value for what can't be empty">>)),
+             M = page_module(Dir, "users.lyne"),
+             Saved = M:save_row(1, #{<<"name">> => <<"Al">>, <<"age">> => <<"31">>, <<"score">> => <<"2">>, <<"role">> => <<"admin">>, <<"is_admin">> => 1, <<"password_hash">> => <<"mine">>}, 1),
+             [begin
+                  Text = lyn_json:encode(Answer),
+                  ?assertEqual({Text, nomatch}, {Text, binary:match(Text, [<<"HUSH">>, <<"password">>, <<"role\"">>, <<"created_at">>])}),
+                  ?assertEqual([lists:sort([<<"id">> | Shown])], [lists:sort(maps:keys(Row)) || Row <- maps:get(<<"items">>, Answer)])
+              end || Answer <- [M:list_rows(1), Saved]],
+             ?assertEqual([#{<<"role">> => <<"HUSH-role">>, <<"is_admin">> => 7, <<"password_hash">> => <<"HUSH-hash">>}], lyn_db:query(<<"SELECT role, is_admin, password_hash FROM users">>)),
+             %% What isn't a number is the visitor's mistake
+             [?assertThrow({lyn_rpc_error, 422, _, #{K := [_]}}, M:save_row(1, #{<<"name">> => <<"Al">>, K => V}, 1)) || {K, V} <- [{<<"age">>, <<"abc">>}, {<<"age">>, <<"1.5">>}, {<<"score">>, <<"abc">>}]]
+         end || Virtual <- [false, true]],
+        %% Named, they are taken as named
+        Named = lyn_crud:generate(<<"user">>, Cfg, #{fields => <<"name:string,role:string">>, force => true}),
+        ?assertEqual([<<"name">>, <<"role">>], [N || #{name := N} <- maps:get(fields, Named)]),
+        {ok, NamedSource} = file:read_file(maps:get(path, Named)),
+        ?assertEqual(nomatch, binary:match(NamedSource, <<"Left out">>)),
+        %% None of them needs a value: nothing is said about new rows
+        ok = lyn_db:exec_raw(<<"CREATE TABLE guests (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT, role TEXT NOT NULL DEFAULT 'guest')">>),
+        {ok, Guests} = file:read_file(maps:get(path, lyn_crud:generate(<<"guest">>, Cfg, #{}))),
+        ?assertMatch({_, _}, binary:match(Guests, <<"%% Left out, as they hold secrets or rights: api_token, role.\nclean(">>)),
+        %% A table of nothing else has no page until they are named
+        ok = lyn_db:exec_raw(<<"CREATE TABLE vaults (id INTEGER PRIMARY KEY, secret TEXT, api_key TEXT, created_at TEXT)">>),
+        ?assertEqual(<<"The columns of vaults hold secrets or rights by their names (secret, api_key): name the ones the page shows with --fields">>,
+                     err(fun() -> lyn_crud:generate(<<"vault">>, Cfg, #{}) end)),
+        ?assertNot(filelib:is_regular(filename:join([Dir, "ui", "pages", "vaults.lyne"])))
+    end).
+
 from_fields_test() ->
     with_app(fun(Cfg, Dir) ->
         Spec = <<"title:string, price:number, done:boolean, count:integer, notes:text:nullable, email:email, id, 9bad, :x, odd:weird, "

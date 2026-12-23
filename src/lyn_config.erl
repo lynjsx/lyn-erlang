@@ -42,6 +42,11 @@ load_file(Dir0) ->
     AppEnv = string:lowercase(string:trim(env(<<"APP_ENV">>, <<>>))),
     EnvName = string:lowercase(string:trim(env(<<"LYN_ENV">>, case is_prod_name(AppEnv) of true -> AppEnv; false -> EnvJson end))),
     IsProd = is_prod_name(EnvName),
+    %% (LYN_ENV decides alone where it is set)
+    [unknown_name(Key, V) || {Key, V} <- case string:trim(env(<<"LYN_ENV">>, <<>>)) of
+        <<>> -> [{<<"APP_ENV">>, env(<<"APP_ENV">>, <<>>)}, {<<"\"env\" in lyn.json: ">>, EnvJson}];
+        LynEnv -> [{<<"LYN_ENV">>, LynEnv}]
+    end],
     %% (lyn.json is checked whole, also where production ignores it)
     DevDefault = not IsProd,
     [DebugJson, HotJson, StudioJson, AdminJson] =
@@ -410,7 +415,20 @@ resolve_path(#lyn_config{root = Root}, Rel) ->
 
 is_prod(#lyn_config{env = Env}) -> is_prod_name(Env).
 
-is_prod_name(Env) -> Env =:= <<"prod">> orelse Env =:= <<"production">>.
+%% A name nobody knows ("staging", a typo) must not open the development tools, so it counts as production.
+is_prod_name(Env0) ->
+    Env = string:lowercase(string:trim(Env0)),
+    Env =/= <<>> andalso not lists:member(Env, [<<"development">>, <<"dev">>, <<"local">>, <<"test">>, <<"testing">>]).
+
+unknown_name(Key, Given) ->
+    Name = string:trim(Given),
+    case is_prod_name(Name) andalso not lists:member(string:lowercase(Name), [<<"prod">>, <<"production">>]) of
+        true ->
+            Eq = case Key of <<"\"env\"", _/binary>> -> <<>>; _ -> <<"=">> end,
+            Shown = re:replace(string:slice(Name, 0, 64), <<"[\\x00-\\x1f\\x7f-\\x9f]">>, <<" ">>, [global, unicode, {return, binary}]),
+            notice(<<Key/binary, Eq/binary, Shown/binary, " counts as production. Where you develop, write local, development or test">>);
+        false -> ok
+    end.
 
 %% The app's secret. Development makes one per project (`.lyn-cache/dev.secret`); production refuses to run
 %% without its own, so this raises there instead of inventing a key that changes at every start.

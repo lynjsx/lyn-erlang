@@ -14,7 +14,9 @@ lyn_queue:enqueue_unique(<<"export_csv">>, <<"export:42">>, #{<<"team">> => 42})
 
 `lyne queue:work` runs them. They are in the database, so they survive a restart. A job that fails is tried again, later each time; one that says nothing for 5 minutes is taken up by another worker, so a job may run twice, and a long one should call `progress/3`, which keeps it. The worker that lost it stops there. `enqueue_unique/3` gives the id of the same job if it still waits.
 
-`lyn_queue:progress/3` publishes on the channel `job:<id>` for [`live`](live.md). Progress and results are for who started the job: check that in the function that reads them. When a job is given up, the channel says that it failed, but not why: `lyn_queue:status/1` and Studio have the error.
+`lyn_queue:progress/3` publishes on the channel `job:<id>` for [`live`](live.md). Progress and results are for who started the job: check that in the function that reads them. When a job fails, the channel, `lyn_queue:status/1` and `lyn_queue:list/1` say "The job failed" and not why, in development too: an error can name tables, files and passwords. A job that ends with `lyn_rpc_error:raise(<<"The file has no rows">>)` writes for the visitor, and that text is told. The real error is in the log, in Studio and in `lyn_queue:failed/1`.
+
+A job whose payload can't be read fails without running. When the database is away as a job ends, the worker writes the end down as soon as it can, so the job doesn't run twice; a worker that can't read its jobs tries again for a minute before it stops.
 
 ## Schedules
 

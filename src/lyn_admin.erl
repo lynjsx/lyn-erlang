@@ -609,7 +609,7 @@ dev_accounts(Req) ->
 
 %% The app's accounts with an administrator's role (lyn_auth:accounts/1 leaves out every secret)
 admin_accounts() ->
-    [A || A <- accounts_from(fun() -> lyn_auth:accounts(50) end), has_admin_role(A)].
+    [A || A <- accounts_from(fun() -> lyn_auth:accounts_with_role(?ADMIN_ROLES, 50) end), has_admin_role(A)].
 
 has_admin_role(User) ->
     lists:member(lyn_bytes:lowercase(lyn_bytes:trim(text(maps:get(<<"role">>, User, maps:get(role, User, <<>>))))), ?ADMIN_ROLES).

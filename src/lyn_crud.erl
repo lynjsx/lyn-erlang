@@ -24,6 +24,14 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
         _ when Exists -> table_fields(Table);
         _ -> []
     end,
+    %% (columns that the developer names are taken as named)
+    KeptOff = case maps:get(fields, Opts, undefined) of
+        Given when is_binary(Given), Given =/= <<>> -> [];
+        _ when Exists -> kept_off(Table);
+        _ -> []
+    end,
+    Fields =:= [] andalso KeptOff =/= [] andalso error({crud, iolist_to_binary([<<"The columns of ">>, Table, <<" hold secrets or rights by their names (">>,
+        lists:join(<<", ">>, [N || {N, _} <- KeptOff]), <<"): name the ones the page shows with --fields">>])}),
     Fields =:= [] andalso error({crud, case Exists of
         true -> <<"The table ", Table/binary, " has no column besides id and timestamps">>;
         false -> <<"There is no table ", Table/binary, ": give its fields (title:string,price:float,done:bool)">>
@@ -33,7 +41,7 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     Force = maps:get(force, Opts, false) =:= true,
     PagesDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
     Path = lyn_source_file:target(PagesDir, Table, Cfg#lyn_config.extension),
-    write(Path, source(Table, Fields, Virtual, Auth), Force, Cfg),
+    write(Path, source(Table, Fields, KeptOff, Virtual, Auth), Force, Cfg),
     Migration = case Exists of
         true -> undefined;
         false -> write_migration(Table, Fields, Cfg)
@@ -82,8 +90,20 @@ nth(_, _, Default) -> Default.
 table_fields(Table) ->
     [#{name => N, type => col_type(maps:get(<<"type">>, C, <<>>)), label => label(N), required => maps:get(<<"notnull">>, C, 0) =:= 1}
      || #{<<"name">> := N} = C <- lyn_db:columns(Table),
-        not lists:member(N, [<<"id">>, <<"created_at">>, <<"updated_at">>]),
+        not lists:member(N, [<<"id">>, <<"created_at">>, <<"updated_at">>]), not is_kept_off(N),
         re:run(N, <<"^[a-z_][a-z0-9_]*$">>) =/= nomatch].
+
+%% The columns that a page made from the table leaves out, and whether a new row needs a value for them
+kept_off(Table) ->
+    [{re:replace(N, <<"[^A-Za-z0-9_ ]">>, <<"_">>, [global, {return, binary}]),
+      maps:get(<<"notnull">>, C, 0) =:= 1 andalso not is_binary(maps:get(<<"dflt_value">>, C, undefined))}
+     || #{<<"name">> := N} = C <- lyn_db:columns(Table), is_kept_off(N)].
+
+%% By its name the column holds a secret (a password's hash, a token: the names Studio masks), or it decides who may do
+%% what (role, is_admin), which a form for everybody mustn't change
+is_kept_off(Name) ->
+    lyn_redact:sensitive(Name) orelse
+        re:run(Name, <<"(?:^|_)(?:salt|otp)(?:_|\\z)|^roles?\\z|^is_?(?:admin|staff|superuser)\\z|^admin\\z|permissions?\\z">>, [caseless, {capture, none}]) =:= match.
 
 col_type(T0) ->
     T = string:uppercase(T0),
@@ -142,7 +162,7 @@ sql_type(_) -> <<"TEXT">>.
 %% ---------------------------------------------------------------------------------------------
 %% The page
 
-source(Table, Fields, Virtual, Auth) ->
+source(Table, Fields, KeptOff, Virtual, Auth) ->
     Perm = <<Table/binary, ".manage">>,
     Guard = iolist_to_binary([<<"-permission(<<\"">>, Perm, <<"\">>).\n">>,
                               case Auth of true -> <<"-auth(true).\n">>; false -> <<>> end]),
@@ -161,7 +181,8 @@ source(Table, Fields, Virtual, Auth) ->
         <<"fields() -> [">>, NameList, <<"].\n\n">>,
         <<"-rpc.\n">>, Guard,
         <<"list_rows(Page) when is_integer(Page) ->\n">>,
-        <<"    Q = lyn_query:order_by(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, <<\"DESC\">>),\n">>,
+        <<"    %% (only what the page shows goes to the browser)\n">>,
+        <<"    Q = lyn_query:order_by(lyn_query:select(lyn_query:from(<<\"">>, Table, <<"\">>), [<<\"id\">> | fields()]), <<\"id\">>, <<\"DESC\">>),\n">>,
         case Virtual of
             true -> <<"    #{<<\"items\">> => lyn_query:get(lyn_query:limit(Q, 10000)), <<\"page\">> => 1, <<\"lastPage\">> => 1}.\n\n">>;
             false ->
@@ -185,6 +206,15 @@ source(Table, Fields, Virtual, Auth) ->
         <<"delete_row(Id, Page) ->\n">>,
         <<"    lyn_query:delete(lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id)),\n">>,
         <<"    list_rows(Page).\n\n">>,
+        case KeptOff of
+            [] -> <<>>;
+            _ -> [<<"%% Left out, as they hold secrets or rights: ">>,
+                  lists:join(<<", ">>, [[N, case Needed of true -> <<" (can't be empty)">>; false -> <<>> end] || {N, Needed} <- KeptOff]), <<".\n">>,
+                  case lists:keymember(true, 2, KeptOff) of
+                      true -> <<"%% A new row needs a value for what can't be empty: set it in the map below, as in <<\"name\">> => Value.\n">>;
+                      false -> <<>>
+                  end]
+        end,
         <<"clean(Values) ->\n">>,
         <<"    V = maps:with(fields(), Values),\n">>,
         <<"    Str = fun(K) -> case maps:get(K, V, <<\"\">>) of B when is_binary(B) -> string:trim(B); null -> <<\"\">>; X -> X end end,\n">>,
@@ -268,9 +298,9 @@ input(#{name := N, label := L, type := T}) ->
      <<"                    </label>\n">>].
 
 convert(<<"int">>, N) ->
-    [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; I when is_integer(I) -> I; B when is_binary(B) -> binary_to_integer(B); _ -> null end">>];
+    [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; I when is_integer(I) -> I; B when is_binary(B) -> try binary_to_integer(B) catch _:_ -> lyn_rpc_error:validation(#{<<\"">>, N, <<"\">> => [<<\"Must be a whole number\">>]}) end; _ -> null end">>];
 convert(<<"float">>, N) ->
-    [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; F when is_number(F) -> F; B when is_binary(B) -> try binary_to_float(B) catch _:_ -> float(binary_to_integer(B)) end; _ -> null end">>];
+    [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; F when is_number(F) -> F; B when is_binary(B) -> try binary_to_float(B) catch _:_ -> try float(binary_to_integer(B)) catch _:_ -> lyn_rpc_error:validation(#{<<\"">>, N, <<"\">> => [<<\"Must be a number\">>]}) end end; _ -> null end">>];
 convert(<<"bool">>, N) ->
     [<<"case maps:get(<<\"">>, N, <<"\">>, V, false) of true -> 1; 1 -> 1; <<\"1\">> -> 1; <<\"true\">> -> 1; _ -> 0 end">>];
 convert(_, N) ->

@@ -193,12 +193,13 @@ jobs_test() ->
             Unknown = lyn_queue:enqueue(db_unknown, #{}, #{max_attempts => 1}),
             Later = lyn_queue:enqueue(db_ok, #{}, #{delay => 100}),
             ?assertEqual(3, lyn_queue:drain()),
-            ?assertMatch([#{<<"status">> := <<"completed">>, <<"progress_msg">> := <<"nearly é"/utf8>>}, #{<<"status">> := <<"failed">>, <<"last_error">> := <<"No handler registered for job db_unknown">>}, #{<<"status">> := <<"pending">>}],
+            ?assertMatch([#{<<"status">> := <<"completed">>, <<"progress_msg">> := <<"nearly é"/utf8>>}, #{<<"status">> := <<"failed">>, <<"last_error">> := <<"The job failed">>}, #{<<"status">> := <<"pending">>}],
                          [lyn_queue:status(J) || J <- [Slow, Unknown, Later]]),
             %% From outside a job: any job's progress, never below 0
             ok = lyn_queue:progress(Later, -5, <<"x">>),
             ?assertMatch(#{<<"progress">> := 0, <<"status">> := <<"pending">>}, lyn_queue:status(Later)),
             ?assertEqual([Later], [I || #{<<"id">> := I} <- lyn_queue:list(1)]),
+            ?assertMatch([#{<<"error_message">> := <<"No handler registered for job db_unknown">>} | _], lyn_queue:failed(10)),
             %% Why a job failed, for Studio: also what another program wrote there, or nothing
             lyn_db:execute(<<"UPDATE lyn_jobs SET last_error = NULL WHERE id = ?">>, [Two]),
             lyn_db:execute(<<"UPDATE lyn_jobs SET last_error = 'out of paper' WHERE id = ?">>, [Unknown]),
@@ -207,7 +208,7 @@ jobs_test() ->
         after [lyn_state:delete_global(queue_handlers, N) || N <- [<<"db_ok">>, <<"db_bad">>, <<"db_slow">>]] end
     end).
 
-%% A table from an older version, met by many processes at the same moment: each gets its two new columns or finds them
+%% A table from an older version, met by many processes at the same moment: each gets its three new columns or finds them
 old_table_at_once_test() ->
     with_db(fun() ->
         [begin
@@ -215,7 +216,8 @@ old_table_at_once_test() ->
                                     "max_attempts INTEGER, progress INTEGER, progress_msg TEXT, available_at INTEGER, leased_until INTEGER, last_error TEXT, created_at TEXT)">>),
              Refs = [element(2, spawn_monitor(fun() -> lyn_queue:ensure_table() end)) || _ <- lists:seq(1, 16)],
              ?assertEqual([normal], lists:usort([receive {'DOWN', R, _, _, Why} -> Why end || R <- Refs])),
-             ?assertMatch({_, _, _}, column(<<"lyn_jobs">>, <<"last_trace">>))
+             ?assertMatch({_, _, _}, column(<<"lyn_jobs">>, <<"last_trace">>)),
+             ?assertMatch({_, _, _}, column(<<"lyn_jobs">>, <<"public_error">>))
          end || _ <- lists:seq(1, 10)]
     end).
 

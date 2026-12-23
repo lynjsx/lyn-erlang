@@ -524,6 +524,21 @@ rate_limits_test() ->
         ?assertEqual(200, status(login(C, <<"admin">>, <<"first long password">>, #{remote_ip => ip(23)})))
     end).
 
+%% However many customers come before them, and in whatever case the role is written
+administrators_behind_customers_test() ->
+    with_app(fun(C, Dir) ->
+        users(Dir),
+        ok = lyn_db:exec_raw(<<"DELETE FROM users; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) "
+                               "INSERT INTO users (id, name, email, role) SELECT i, 'C' || i, 'c' || i || '@example.com', CASE i % 3 WHEN 0 THEN NULL ELSE 'customer' END FROM n; "
+                               "INSERT INTO users (id, name, email, password_hash, role) VALUES (1201, 'Boss', 'boss@example.com', 'HUSH', ' Admin ')">>),
+        Page = maps:get(body, lyn_test:get(C, <<"/_lyn/admin">>)),
+        ?assertMatch({{_, _}, nomatch}, {binary:match(Page, <<"boss@example.com">>), binary:match(Page, [<<"c1@example.com">>, <<"c1200@example.com">>, <<"HUSH">>])}),
+        ?assertEqual([#{<<"id">> => 1201}], [maps:with([<<"id">>, <<"password_hash">>], A) || A <- lyn_auth:accounts_with_role([<<"admin">>, <<"owner">>], 50)]),
+        ?assertEqual([], lyn_auth:accounts_with_role([<<"owner">>], 50)),
+        ?assertMatch(#{<<"user">> := #{<<"id">> := 1201}}, json(apost(C, <<"dev-login">>, #{<<"id">> => 1201}))),
+        ?assertEqual(403, status(apost(C, <<"dev-login">>, #{<<"id">> => 1200})))
+    end).
+
 dev_login_test() ->
     with_app(fun(C, Dir) ->
         users(Dir),

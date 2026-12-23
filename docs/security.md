@@ -14,7 +14,7 @@ Production doesn't start without a `LYN_SECRET` (or the `APP_KEY` that `lyne new
 
 | Variable | For |
 |----------|-----|
-| `LYN_ENV=prod` | production; `lyne serve --prod` and `dist/server` set it. `APP_ENV=production` in `.env` does the same |
+| `LYN_ENV=prod` | production; `lyne serve --prod` and `dist/server` set it. `APP_ENV=production` in `.env` does the same. Only `development` (`dev`), `local` and `test` (`testing`) are for a developer's computer: any other name, such as `staging`, counts as production |
 | `LYN_SECRET` | everything that is signed |
 | `LYN_SERVICE_SECRET` | calls between services |
 | `LYN_ADMIN`, `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_EMAIL`, `LYN_ADMIN_USER`, `LYN_ADMIN_HOSTS` | [the admin console](admin.md) |

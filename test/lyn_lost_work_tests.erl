@@ -242,7 +242,8 @@ left_open_test() ->
         [begin
              Id = lyn_queue:enqueue(lost, #{fail => Fail}, #{max_attempts => 1}),
              ?assertMatch({failed, Id, _}, lyn_queue:run_next()),
-             #{<<"last_error">> := Why, <<"status">> := <<"failed">>} = lyn_queue:status(Id),
+             ?assertMatch(#{<<"last_error">> := <<"The job failed">>, <<"status">> := <<"failed">>}, lyn_queue:status(Id)),
+             [#{<<"id">> := Id, <<"error_message">> := Why} | _] = lyn_queue:failed(1),
              ?assertMatch({_, _}, binary:match(Why, Says))
          end || {Fail, Says} <- [{false, <<"never ended">>}, {true, <<"first">>}]],
         ?assertEqual([2], all())
@@ -587,3 +588,97 @@ roles_that_cannot_be_read_test() ->
 %% (this module as a handler of the log)
 log(#{level := Level, msg := {Format, Args}}, #{config := Pid}) -> Pid ! {logged, Level, unicode:characters_to_binary(io_lib:format(Format, Args))};
 log(_, _) -> ok.
+
+%% An app may show a visitor what status/1 and list/1 say: nothing of the error, unless the job wrote it for them
+what_an_app_shows_of_a_failed_job_test() ->
+    with_db(fun() ->
+        Run = fun(Fun, Max) ->
+            lyn_queue:register_handler(lost, Fun),
+            Id = lyn_queue:enqueue(lost, #{}, #{max_attempts => Max}),
+            lyn_live:subscribe(self(), [<<"job:", (integer_to_binary(Id))/binary>>]),
+            _ = lyn_queue:run_next(),
+            Event = case Max of 1 -> receive {lyn_live_event, E} -> iolist_to_binary(io_lib:format("~tp", [E])) after 2000 -> none end; _ -> none end,
+            lyn_live:unsubscribe(self()),
+            [Listed] = [J || #{<<"id">> := I} = J <- lyn_queue:list(), I =:= Id],
+            Status = lyn_queue:status(Id),
+            ?assertEqual(Status, Listed),
+            ?assertEqual([], [K || K <- [<<"last_trace">>, <<"public_error">>], maps:is_key(K, Status)]),
+            {Id, maps:get(<<"last_error">>, Status), Event}
+        end,
+        Secret = fun(_) -> error({connect, <<"redis://app:S3cret@db">>}) end,
+        {First, <<"The job failed">>, _} = Run(Secret, 1),
+        %% ...between two tries too
+        {Again, <<"The job failed">>, none} = Run(Secret, 3),
+        [#{<<"error_message">> := Why}] = lyn_queue:failed(10),
+        ?assertMatch({_, _}, binary:match(Why, <<"connect">>)),
+        {Said, <<"The file has no rows">>, Event} = Run(fun(_) -> lyn_rpc_error:raise(<<"The file has no rows">>, 422) end, 1),
+        ?assertMatch({_, _}, binary:match(Event, <<"The file has no rows">>)),
+        %% A row of an older version, whose error is the real one
+        lyn_db:execute(<<"UPDATE lyn_jobs SET last_error = 'S3cret', public_error = NULL WHERE id = ?">>, [First]),
+        ?assertMatch(#{<<"last_error">> := <<"The job failed">>}, lyn_queue:status(First)),
+        %% What went well in the end has no error left
+        lyn_queue:register_handler(lost, fun(_) -> fine end),
+        lyn_db:execute(<<"UPDATE lyn_jobs SET available_at = 0">>),
+        ?assertEqual({ok, Again, fine}, lyn_queue:run_next()),
+        ?assertMatch(#{<<"last_error">> := undefined, <<"status">> := <<"completed">>}, lyn_queue:status(Again)),
+        ?assert(is_integer(Said))
+    end).
+
+%% A payload that can't be read: the job doesn't run without it, and isn't tried again
+unreadable_payload_test() ->
+    with_db(fun() ->
+        Me = self(),
+        lyn_queue:register_handler(lost, fun(P) -> Me ! {ran, P} end),
+        Id = lyn_queue:enqueue(lost, #{a => 1}, #{max_attempts => 5}),
+        lyn_db:execute(<<"UPDATE lyn_jobs SET payload = '{\"a\": ' WHERE id = ?">>, [Id]),
+        ?assertEqual({failed, Id, <<"The job's payload can't be read as JSON">>}, lyn_queue:run_next()),
+        ?assertEqual({empty, none}, {lyn_queue:run_next(), receive {ran, _} = R -> R after 0 -> none end}),
+        ?assertMatch([#{<<"id">> := Id, <<"error_message">> := <<"The job's payload can't be read as JSON">>}], lyn_queue:failed(5)),
+        ?assertEqual([#{<<"payload">> => <<"{\"a\": ">>}], lyn_db:query(<<"SELECT payload FROM lyn_jobs">>))
+    end).
+
+%% The job is done, and the database doesn't take that: it is written before the next job, and the job doesn't run twice
+an_end_that_is_written_later_test() ->
+    with_db(fun() ->
+        Me = self(),
+        Refuse = fun() -> lyn_db:exec_raw(<<"CREATE TRIGGER full BEFORE UPDATE OF last_error ON lyn_jobs BEGIN SELECT RAISE(ABORT, 'disk is full'); END">>) end,
+        Row = fun(Id) -> [#{<<"status">> := S, <<"last_error">> := E}] = lyn_db:query(<<"SELECT status, last_error FROM lyn_jobs WHERE id = ?">>, [Id]), {S, E} end,
+        [begin
+             lyn_queue:register_handler(lost, fun(_) -> Me ! ran, Refuse(), Fun() end),
+             Id = lyn_queue:enqueue(lost, #{}, #{max_attempts => 1}),
+             ?assertMatch({What, Id, _}, lyn_queue:run_next()),
+             ?assertEqual({<<"running">>, undefined}, Row(Id)),
+             %% Still refused: the queue says so, and starts no other job
+             lyn_queue:register_handler(lost, fun(_) -> Me ! other end),
+             Next = lyn_queue:enqueue(lost, #{}),
+             ?assertError(_, lyn_queue:run_next()),
+             lyn_db:exec_raw(<<"DROP TRIGGER full">>),
+             ?assertMatch({ok, Next, _}, lyn_queue:run_next()),
+             ?assertMatch({Status, _}, Row(Id)),
+             ?assertEqual({true, false, true}, {did(ran), did(ran), did(other)}),
+             ?assertEqual([], lyn_state:list_global(queue_ends))
+         end || {Fun, What, Status} <- [{fun() -> fine end, ok, <<"completed">>}, {fun() -> error(bad) end, failed, <<"failed">>}]],
+        %% Another worker took it up in between: its news count
+        lyn_queue:register_handler(lost, fun(_) -> Refuse() end),
+        Id3 = lyn_queue:enqueue(lost, #{}),
+        {ok, Id3, _} = lyn_queue:run_next(),
+        lyn_db:exec_raw(<<"DROP TRIGGER full; UPDATE lyn_jobs SET attempts = attempts + 1, leased_until = 99999999999 WHERE status = 'running'">>),
+        ?assertEqual({empty, {<<"running">>, undefined}}, {lyn_queue:run_next(), Row(Id3)})
+    end).
+
+%% The worker goes on after a moment without its table
+the_worker_goes_on_test_() -> {timeout, 30, fun() ->
+    with_file(fun() ->
+        Me = self(),
+        lyn_queue:register_handler(lost, fun(_) -> Me ! ran end),
+        _ = lyn_queue:enqueue(lost, #{}),
+        lyn_db:exec_raw(<<"CREATE TRIGGER away BEFORE UPDATE ON lyn_jobs BEGIN SELECT RAISE(ABORT, 'away'); END">>),
+        {Pid, Ref} = spawn_monitor(fun() -> lyn_queue:work(#{sleep_ms => 20}) end),
+        ?assertEqual(still_there, receive {'DOWN', Ref, _, _, Why} -> Why after 500 -> still_there end),
+        ?assertNot(did(ran)),
+        lyn_db:exec_raw(<<"DROP TRIGGER away">>),
+        ?assertEqual(ran, receive ran -> ran after 5000 -> nothing end),
+        exit(Pid, kill),
+        receive {'DOWN', Ref, _, _, _} -> ok end
+    end)
+end}.

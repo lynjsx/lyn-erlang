@@ -33,7 +33,7 @@
     verify_token/2, verify_token/3,
     set_user_loader/1,
     set_accounts_resolver/1,
-    accounts/1, with_id/1,
+    accounts/1, accounts_with_role/2, with_id/1,
     find_account/2,
     impersonator_id/0,
     constant_time_eq/2
@@ -301,6 +301,22 @@ accounts(Limit) ->
     end,
     %% (nobody can be told from another without an id)
     [without_secrets(A) || R <- lists:sublist(Rows, Limit), is_map(R), A <- [with_id(R)], maps:get(<<"id">>, A, null) =/= null].
+
+%% Those with one of these roles (lower case; an account may have it in any case), however many others there are
+accounts_with_role(Roles, Limit) ->
+    Resolver = lyn_state:get_global(auth, accounts_resolver),
+    Rows = case is_function(Resolver, 1) of
+        true -> accounts(1000000);
+        false ->
+            HasRole = has_users() andalso lists:any(fun(#{<<"name">> := N}) -> N =:= <<"role">> end, lyn_db:columns(<<"users">>)),
+            {Column, _} = case HasRole of true -> id_column(); false -> {none, none} end,
+            Marks = lists:join(<<", ">>, [<<"?">> || _ <- Roles]),
+            [without_secrets(A) || Column =/= none,
+                R <- lyn_db:query(iolist_to_binary([<<"SELECT * FROM users WHERE LOWER(TRIM(role)) IN (">>, Marks, <<") LIMIT ?">>]), Roles ++ [Limit]),
+                A <- [with_id(R, Column)], maps:get(<<"id">>, A, null) =/= null]
+    end,
+    Has = fun(A) -> case maps:get(<<"role">>, A, maps:get(role, A, null)) of R when is_binary(R) -> lists:member(lyn_bytes:lowercase(lyn_bytes:trim(R)), Roles); _ -> false end end,
+    lists:sublist([A || A <- Rows, Has(A)], Limit).
 
 %% (asking a database that isn't there would make one. One that can't be read is an error, not "nobody".)
 has_users() -> lyn_db:is_connected() andalso lists:any(fun(T) -> string:lowercase(T) =:= <<"users">> end, lyn_db:tables()).

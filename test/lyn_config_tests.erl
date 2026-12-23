@@ -147,7 +147,26 @@ app_env_test() ->
                   <<"# caf", 16#E9, "\nAPP_ENV=production # caf", 16#E9, "\n">>, <<"A=1\rAPP_ENV=production\r">>, <<"LYN_ENV=\nAPP_ENV=production\n">>]],
         %% LYN_ENV is asked first
         ?assertEqual({false, true, true}, Prod(#{}, <<"APP_ENV=production\nLYN_ENV=dev\n">>)),
-        ?assertEqual({true, false, false}, Prod(#{}, <<"APP_ENV=dev\nLYN_ENV=production\n">>))
+        ?assertEqual({true, false, false}, Prod(#{}, <<"APP_ENV=dev\nLYN_ENV=production\n">>)),
+        %% The names of a developer's computer, in any case; every other name is production, and that is said
+        [?assertEqual({E, {false, true, true}}, {E, Prod(#{}, <<"APP_ENV=", E/binary, "\n">>)})
+         || E <- [<<"development">>, <<"dev">>, <<"Local">>, <<"test">>, <<" TESTING ">>, <<>>]],
+        [begin
+             Notice = {lyn_config, notice, <<Said/binary, " counts as production. Where you develop, write local, development or test">>},
+             _ = persistent_term:erase(Notice),
+             ?assertEqual({E, {true, false, false}}, {E, Prod(Json, E)}),
+             ?assert(persistent_term:get(Notice, false))
+         end || {Json, E, Said} <- [
+             {#{}, <<"APP_ENV=staging\n">>, <<"APP_ENV=staging">>},
+             {#{}, <<"APP_ENV=\" Developement \"\n">>, <<"APP_ENV=Developement">>},
+             {#{}, <<"LYN_ENV=preview\nAPP_ENV=dev\n">>, <<"LYN_ENV=preview">>},
+             {#{}, <<"APP_ENV=é\n"/utf8>>, <<"APP_ENV=é"/utf8>>},
+             {#{<<"env">> => <<"staging">>}, <<"APP_ENV=dev\n">>, <<"\"env\" in lyn.json: staging">>}]],
+        %% Nothing is said about a name that doesn't count, or about production itself
+        Quiet = [{lyn_config, notice, <<"APP_ENV=", V/binary, " counts as production. Where you develop, write local, development or test">>} || V <- [<<"qa">>, <<"production">>]],
+        ?assertEqual({false, true, true}, Prod(#{}, <<"LYN_ENV=dev\nAPP_ENV=qa\n">>)),
+        ?assertEqual({true, false, false}, Prod(#{}, <<"APP_ENV=production\n">>)),
+        ?assertEqual([false, false], [persistent_term:get(Q, false) || Q <- Quiet])
     after
         [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
         file:del_dir_r(Dir)

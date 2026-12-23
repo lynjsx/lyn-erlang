@@ -43,11 +43,13 @@ ensure_table() ->
           "last_error TEXT, "
           "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
           "updated_at INTEGER, "
-          "last_trace TEXT);">>
+          "last_trace TEXT, "
+          "public_error TEXT);">>
     ),
-    %% (a table from before 0.3 doesn't have these two)
+    %% (a table made by an older version doesn't have these)
     Have = [N || #{<<"name">> := N} <- lyn_db:query(<<"PRAGMA table_info(lyn_jobs)">>, [])],
-    [add_column(C) || <<Name:10/binary, _/binary>> = C <- [<<"updated_at INTEGER">>, <<"last_trace TEXT">>], not lists:member(Name, Have)],
+    [add_column(<<Name/binary, " ", Type/binary>>)
+     || {Name, Type} <- [{<<"updated_at">>, <<"INTEGER">>}, {<<"last_trace">>, <<"TEXT">>}, {<<"public_error">>, <<"TEXT">>}], not lists:member(Name, Have)],
     ok.
 
 %% Is there a queue yet? Looking at it makes no table, and adds no column to an old one.
@@ -145,8 +147,17 @@ status(JobId) ->
         [Row | _] -> for_app(Row)
     end.
 
-%% (where in the code a job failed is for Studio: an app may show its visitors what it gets here)
-for_app(Row) -> maps:remove(<<"last_trace">>, Row).
+%% What an app may show its visitors: that a job failed, not why (an error names tables, files and hosts), in development
+%% too. A job that ends with lyn_rpc_error:raise/1,2,3 writes for them. Studio and the log have the reason.
+for_app(Row0) ->
+    Row = maps:without([<<"last_trace">>, <<"public_error">>], Row0),
+    case maps:get(<<"last_error">>, Row, undefined) of
+        Why when is_binary(Why) -> Row#{<<"last_error">> := public_error(maps:get(<<"public_error">>, Row0, undefined))};
+        _ -> Row
+    end.
+
+public_error(Text) when is_binary(Text) -> Text;
+public_error(_) -> <<"The job failed">>.
 
 list() -> list(50).
 list(Limit) ->
@@ -155,6 +166,7 @@ list(Limit) ->
 run_next() -> run_next(<<"default">>).
 run_next(Queue0) ->
     ensure_table(),
+    write_ends(),
     Queue = to_bin(Queue0),
     Now = erlang:system_time(second),
     LeaseUntil = Now + ?LEASE,
@@ -176,13 +188,14 @@ run_next(Queue0) ->
         undefined ->
             empty;
         #{<<"id">> := Id, <<"job">> := JobName, <<"payload">> := PayJson, <<"attempts">> := Attempts, <<"max_attempts">> := MaxAtt} ->
-            Payload = case lyn_json:decode_safe(PayJson) of {ok, P} -> P; _ -> #{} end,
             erlang:put({lyn_lease, Id}, Attempts),
             try
-                case Attempts > MaxAtt of
+                case lyn_json:decode_safe(PayJson) of
                     %% its last worker died without a word, and so did those before
-                    true -> fail_job(Id, <<"The worker stopped while running this job">>, null, Attempts, MaxAtt);
-                    false -> execute_job(Id, JobName, Payload, Attempts, MaxAtt)
+                    _ when Attempts > MaxAtt -> fail_job(Id, JobName, <<"The worker stopped while running this job">>, null, null, Attempts, MaxAtt);
+                    {ok, Payload} -> execute_job(Id, JobName, Payload, Attempts, MaxAtt);
+                    %% (not without its payload, and not again: it stays as it is)
+                    _ -> fail_job(Id, JobName, <<"The job's payload can't be read as JSON">>, null, null, Attempts, Attempts)
                 end
             after
                 erlang:erase({lyn_lease, Id})
@@ -192,29 +205,50 @@ run_next(Queue0) ->
 execute_job(Id, JobName, Payload, Attempts, MaxAtt) ->
     case handler(JobName) of
         undefined ->
-            fail_job(Id, <<"No handler registered for job ", JobName/binary>>, null, Attempts, MaxAtt);
+            fail_job(Id, JobName, <<"No handler registered for job ", JobName/binary>>, null, null, Attempts, MaxAtt);
         Fun ->
-            try
-                Res = lyn_db:ended(fun() ->
+            try lyn_db:ended(fun() ->
                     case erlang:fun_info(Fun, arity) of
                         {arity, 2} -> Fun(Payload, Id);
                         _ -> Fun(Payload)
                     end
-                end),
-                case held(Id, Attempts, <<"status = 'completed', progress = 100">>, []) of
+                end) of
+                Res ->
+                  %% (not in the try: a job that is done hasn't failed when that can't be written)
+                  case ended(Id, Attempts, <<"status = 'completed', progress = 100, last_error = NULL, last_trace = NULL, public_error = NULL">>, []) of
                     true ->
                         lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"completed">>, <<"progress">> => 100}),
                         {ok, Id, Res};
                     false ->
                         {taken_over, Id}
-                end
+                  end
             catch
                 Class:Reason:Stack ->
                     Err = iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])),
                     Where = unicode:characters_to_binary(erl_error:format_exception(Class, Reason, Stack)),
-                    fail_job(Id, Err, string:slice(Where, 0, 4000), Attempts, MaxAtt)
+                    Public = case Reason of
+                        {lyn_rpc_error, _, Said, _} when is_binary(Said) -> Said;
+                        _ -> null
+                    end,
+                    fail_job(Id, JobName, Err, string:slice(Where, 0, 4000), Public, Attempts, MaxAtt)
             end
     end.
+
+%% How a job ended. When the database doesn't take that (away, full), it is kept as long as this program runs and written
+%% before the next job: the row still says "running", and the job would run a second time.
+ended(Id, Attempt, Set, Values) ->
+    try held(Id, Attempt, Set, Values)
+    catch Class:Reason ->
+        logger:error("Lyn queue: how job ~p ended can't be written yet: ~ts", [Id, lyn_mask:reason(Class, Reason)]),
+        lyn_state:put_global(queue_ends, Id, {Attempt, Set, Values}),
+        true
+    end.
+
+write_ends() ->
+    lists:foreach(fun({Id, {Attempt, Set, Values}}) ->
+        _ = held(Id, Attempt, Set, Values), % (false: another worker has the job by now, and its news count)
+        lyn_state:delete_global(queue_ends, Id)
+    end, lyn_state:list_global(queue_ends)).
 
 %% (lyn_mail:queue/1's own is always there: the worker is often another program than the one that wrote the mail)
 handler(JobName) ->
@@ -224,12 +258,13 @@ handler(JobName) ->
     end.
 
 %% (the channel says that it failed, not why: visitors may follow it, and an error can hold anything)
-fail_job(Id, Err, Trace, Attempts, MaxAtt) ->
+fail_job(Id, JobName, Err, Trace, Public, Attempts, MaxAtt) ->
+    logger:error("Lyn queue: job ~p (~ts) failed, attempt ~p of ~p: ~ts", [Id, lyn_mask:secrets(JobName), Attempts, MaxAtt, lyn_mask:secrets(case Trace of null -> Err; _ -> Trace end)]),
     case Attempts >= MaxAtt of
         true ->
-            case held(Id, Attempts, <<"status = 'failed', last_error = ?, last_trace = ?">>, [Err, Trace]) of
+            case ended(Id, Attempts, <<"status = 'failed', last_error = ?, last_trace = ?, public_error = ?">>, [Err, Trace, Public]) of
                 true ->
-                    lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"failed">>, <<"error">> => <<"The job failed">>}),
+                    lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"failed">>, <<"error">> => public_error(Public)}),
                     {failed, Id, Err};
                 false ->
                     {taken_over, Id}
@@ -237,7 +272,7 @@ fail_job(Id, Err, Trace, Attempts, MaxAtt) ->
         false ->
             Backoff = round(math:pow(2, Attempts)) * 5,
             NextAt = erlang:system_time(second) + Backoff,
-            case held(Id, Attempts, <<"status = 'pending', available_at = ?, last_error = ?, last_trace = ?">>, [NextAt, Err, Trace]) of
+            case ended(Id, Attempts, <<"status = 'pending', available_at = ?, last_error = ?, last_trace = ?, public_error = ?">>, [NextAt, Err, Trace, Public]) of
                 true -> {retrying, Id, Err};
                 false -> {taken_over, Id}
             end
@@ -256,15 +291,25 @@ work(Opts) ->
     Queue = maps:get(queue, Opts, <<"default">>),
     SleepMs = maps:get(sleep_ms, Opts, 1000),
     io:format("[lyn-queue] Working queue '~s'...~n", [Queue]),
-    work_loop(Queue, SleepMs).
+    work_loop(Queue, SleepMs, undefined).
 
-work_loop(Queue, SleepMs) ->
-    case run_next(Queue) of
+%% A database that is away for a moment doesn't end the worker; one that stays away does.
+-define(AWAY_MS, 60000).
+
+work_loop(Queue, SleepMs, AwaySince) ->
+    try run_next(Queue) of
         empty ->
             timer:sleep(SleepMs),
-            work_loop(Queue, SleepMs);
+            work_loop(Queue, SleepMs, undefined);
         _ ->
-            work_loop(Queue, SleepMs)
+            work_loop(Queue, SleepMs, undefined)
+    catch Class:Reason:Stack ->
+        Now = erlang:monotonic_time(millisecond),
+        Since = case AwaySince of undefined -> Now; _ -> AwaySince end,
+        AwaySince =:= undefined andalso logger:error("Lyn queue: the worker can't read its jobs, and tries again: ~ts", [lyn_mask:reason(Class, Reason)]),
+        Now - Since < ?AWAY_MS orelse erlang:raise(Class, Reason, Stack),
+        timer:sleep(max(100, SleepMs)),
+        work_loop(Queue, SleepMs, Since)
     end.
 
 %% For Studio's Queue section (docs/studio-api.md)
