@@ -29,7 +29,7 @@
 -define(MAX_BODY, 256 * 1024).
 -define(MAX_TEXT, 1000).
 -define(MAX_ITEMS, 100).
--define(LOCK_MS, 100).
+-define(LOCK_MS, 500). % enough on a busy computer; the task isn't held up for longer
 -define(DIED, <<"The task's process ended before it finished">>).
 
 %% ---------------------------------------------------------------------------------------------
@@ -283,7 +283,6 @@ runs(Dir) ->
 
 remember(Dir, Runs, Keys) ->
     case lock(["--lock", filename:join(Dir, "schedule.lock"), integer_to_list(?LOCK_MS)]) of
-        %% The task isn't held up for this
         error -> ok;
         {ok, Port} ->
             try

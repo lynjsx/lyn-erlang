@@ -275,10 +275,21 @@ runs_test() ->
              ok = file:write_file(File, Text),
              ?assertEqual({Text, #{}}, {Text, lyn_activity:runs(Dir)})
          end || Text <- [<<"{">>, <<"[]">>, <<"{\"a\": 1}">>, <<"{\"a\": {\"at\": \"x\", \"status\": \"ran\", \"durationMs\": 1, \"error\": null}}">>]],
-        %% Another process holds the list for longer than this waits: the task isn't held up, and its end isn't noted
+        %% Another process has the list for a moment: the end is noted all the same
         {ok, Program} = lyn_package:file(["priv", "lyn_sqlite_port"]),
-        Port = open_port({spawn_executable, Program}, [{args, ["--lock", filename:join(Dir, "schedule.lock"), "0"]}, binary, exit_status]),
-        receive {Port, {data, <<"1">>}} -> ok after 5000 -> error(no_lock) end,
+        Hold = fun() ->
+            P = open_port({spawn_executable, Program}, [{args, ["--lock", filename:join(Dir, "schedule.lock"), "0"]}, binary, exit_status]),
+            receive {P, {data, <<"1">>}} -> P after 5000 -> error(no_lock) end
+        end,
+        Brief = lyn_activity:run_started(Key),
+        Self = self(),
+        spawn_link(fun() -> P = Hold(), Self ! held, timer:sleep(200), port_close(P) end),
+        receive held -> ok after 5000 -> error(no_lock) end,
+        ok = lyn_activity:run_ended(Brief, {ran, 1, null}, [Key]),
+        ?assertMatch(#{last := #{<<"status">> := <<"ran">>}}, Runs()),
+        ok = file:delete(File),
+        %% Another process holds the list for longer than this waits: the task isn't held up, and its end isn't noted
+        Port = Hold(),
         T0 = erlang:monotonic_time(millisecond),
         ok = lyn_activity:run_ended(lyn_activity:run_started(Key), {ran, 1, null}, [Key]),
         ?assert(erlang:monotonic_time(millisecond) - T0 < 3000),
