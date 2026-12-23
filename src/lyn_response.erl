@@ -66,10 +66,11 @@ redirect_external(Url, Status) ->
 location(Url, Status) ->
     #lyn_res{status = Status, headers = #{<<"location">> => check_value(Url)}, body = <<>>}.
 
-%% Browsers skip tabs and newlines in a URL and read a backslash as a slash
+%% Browsers skip tabs and newlines in a URL, and spaces in front of it, and read a backslash as a slash. An address of
+%% this site needs none of them, so one that has them isn't looked at a second time without them.
 local_url(Url) ->
     not has_control(Url) andalso binary:match(Url, <<"\t">>) =:= nomatch
-        andalso re:run(Url, <<"^\\s*([a-z][a-z0-9+.-]*:|[/\\\\]{2})">>, [caseless]) =:= nomatch.
+        andalso re:run(Url, <<"^(?:\\s|[a-z][a-z0-9+.-]*:|[/\\\\]{2})">>, [caseless]) =:= nomatch.
 
 sse(StreamFun) when is_function(StreamFun, 1) ->
     #lyn_res{

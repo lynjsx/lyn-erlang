@@ -403,6 +403,7 @@ console_stays_closed_test() ->
         #{status := 200, body := Open} = Call(C, <<"GET">>, <<"/api/schema">>, #{}),
         ?assertMatch(#{<<"loginAvailable">> := false, <<"user">> := null, <<"rbacSummary">> := #{<<"roles">> := 0, <<"groups">> := 0}}, lyn_json:decode(Open)),
         ?assertEqual([503, 503], [maps:get(status, Call(C, <<"POST">>, P, SignIn#{<<"id">> => 1})) || P <- [<<"/api/login">>, <<"/api/dev-login">>]]),
+        ?assertMatch(#{status := 500}, Call(C, <<"GET">>, <<"/api/rbac/inspect?userId=1&check=a.b">>, #{})),
         lyn_admin:configure(#{}),
         os:putenv("LYN_ADMIN_PASSWORD", "long-enough-password"),
         try
@@ -425,6 +426,9 @@ console_stays_closed_test() ->
         %% One that goes away while somebody is signed in: they stay signed in, for when it is back
         #{status := 200, client := C2} = Call(C, <<"POST">>, <<"/api/dev-login">>, #{<<"id">> => 1}),
         ?assertMatch(#{status := 200}, Call(C2, <<"GET">>, <<"/api/schema">>, #{})),
+        %% (a table without names: each has their number)
+        #{status := 200, body := Rbac} = Call(C2, <<"GET">>, <<"/api/rbac">>, #{}),
+        ?assertMatch(#{<<"users">> := [#{<<"id">> := <<"1">>, <<"name">> := <<"#1">>}]}, lyn_json:decode(Rbac)),
         lyn_db:close(),
         [begin ok = file:rename(filename:join(Dir, "new.sqlite" ++ E), filename:join(Dir, "kept" ++ E)) end || E <- ["", "-wal", "-shm"], filelib:is_regular(filename:join(Dir, "new.sqlite" ++ E))],
         ok = file:make_dir(filename:join(Dir, "new.sqlite")),

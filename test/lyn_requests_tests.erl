@@ -131,7 +131,7 @@ redirects_test() ->
     ?assertMatch(#lyn_res{status = 302, headers = #{<<"location">> := <<"/a?b=c#d">>}}, lyn_response:redirect(<<"/a?b=c#d">>)),
     ?assertMatch(#lyn_res{status = 303, headers = #{<<"location">> := <<"next">>}}, lyn_response:redirect("next", 303)),
     %% Every way a browser reads another site into it
-    [?assertError({external_redirect, _}, lyn_response:redirect(U)) || U <- [<<"https://evil.example">>, <<"//evil.example">>, <<"/\\evil.example">>, <<"\\\\evil.example">>, <<" https://evil.example">>, <<" //evil.example">>, <<"  /\\evil.example">>,
+    [?assertError({external_redirect, _}, lyn_response:redirect(U)) || U <- [<<"https://evil.example">>, <<"//evil.example">>, <<"/\\evil.example">>, <<"\\\\evil.example">>, <<" https://evil.example">>, <<" //evil.example">>, <<" /inside">>, <<"  /\\evil.example">>,
         <<"javascript:alert(1)">>, <<"/\t/evil.example">>, <<"/a\r\nx: y">>, <<" //evil.example">>,
         %% (`http:/x` is http://x, and browsers leave out tabs, line ends and the control characters before an address)
         <<"http:/evil.example">>, <<"HTTPS:evil.example">>, <<"/\n/evil.example">>, <<"\n//evil.example">>, <<1, "//evil.example">>, <<0, "https://evil.example">>,
