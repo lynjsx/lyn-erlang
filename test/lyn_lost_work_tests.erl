@@ -416,10 +416,10 @@ console_stays_closed_test() ->
         ?assertMatch(#{status := 200}, Page(lyn_test:new(Dir), <<>>))
     end) || Boot <- [None, <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> lyn_db:execute(<<\"CREATE TABLE a (n INTEGER)\">>).\n">>]],
     %% (SQL knows this table as `users`)
-    project(Files(<<"new.sqlite">>, <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> lyn_db:execute(<<\"CREATE TABLE Users (id INTEGER PRIMARY KEY, role TEXT)\">>).\n">>), fun(Dir) ->
+    project(Files(<<"new.sqlite">>, <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> lyn_db:execute(<<\"CREATE TABLE Users (id INTEGER PRIMARY KEY, role TEXT, password_hash TEXT)\">>).\n">>), fun(Dir) ->
         C = lyn_test:new(Dir),
         ?assertMatch(#{status := 401}, Call(C, <<"GET">>, <<"/api/schema">>, #{})),
-        lyn_db:execute(<<"INSERT INTO users VALUES (1, 'admin')">>),
+        lyn_db:execute(<<"INSERT INTO users VALUES (1, 'admin', NULL)">>),
         ?assertMatch([#{<<"id">> := 1}], lyn_auth:accounts(5)),
         ?assertEqual(undefined, lyn_auth:find_account(null, <<"ann@x.example">>)),
         %% One that goes away while somebody is signed in: they stay signed in, for when it is back

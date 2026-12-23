@@ -96,9 +96,19 @@ outcomes(C, _, Dir) ->
     %% (the program of a task that is killed goes on, and so says what happened)
     ?assertMatch({<<"failed">>, true, <<"exit:killed">>}, run(C, <<"killed">>)),
     ?assertMatch({<<"failed">>, true, <<"exit:gone">>}, run(C, <<"loops">>)),
+    %% What waits for a task ends: that is said, and the task goes on to its end
+    Asker = self(),
+    spawn_link(fun() -> Asker ! {answer, run(C, <<"slow">>)} end),
+    ?assert(until(fun() -> is_pid(global:whereis_name({lyn_run_now, <<"slow">>})) andalso maps:get(<<"running">>, task(C, <<"slow">>)) end)),
+    exit(global:whereis_name({lyn_run_now, <<"slow">>}), kill),
+    ?assertEqual({<<"failed">>, false, <<"exit:killed">>}, receive {answer, A} -> A after 10000 -> timeout end),
+    ?assert(until(fun() -> lists:member(<<"slow">>, effects(Dir)) andalso not maps:get(<<"running">>, task(C, <<"slow">>)) end)),
+    ?assertMatch(#{<<"lastRun">> := #{<<"status">> := <<"ran">>}}, task(C, <<"slow">>)),
+    %% (its folder would go with the first run after this Erlang has ended)
+    [ok = file:del_dir_r(Left) || Left <- filelib:wildcard(filename:dirname(Dir) ++ "/lyn-run-now-" ++ os:getpid() ++ "-*")],
     %% Nothing of a run stays
     ?assertEqual([], filelib:wildcard("*.run", filename:join(Dir, ".lyn-cache/studio/runs"))),
-    ?assertEqual(5, map_size(lyn_activity:runs(filename:join(Dir, ".lyn-cache/studio")))).
+    ?assertEqual(6, map_size(lyn_activity:runs(filename:join(Dir, ".lyn-cache/studio")))).
 
 at_once_test_() -> {timeout, 120, fun() -> with_app(fun at_once/3) end}.
 at_once(C, Cfg, Dir) ->

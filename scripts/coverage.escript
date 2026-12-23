@@ -9,20 +9,22 @@
 
 -mode(compile).
 
--define(TOTAL_MIN, 92.7).
+-define(TOTAL_MIN, 93.0).
 -define(MODULE_MIN, [
     %% Studio, the Admin Console, their guards and what they show
     {lyn_admin, 99.5}, {lyn_studio, 99.7}, {lyn_config, 98.0}, {lyn_ui_kit, 98.5}, {lyn_crud, 99.5}, {lyn_rbac, 99.5},
-    {lyn_devguard, 99.5}, {lyn_sql_guard, 99.5}, {lyn_sql_columns, 99.0}, {lyn_profiler, 99.5}, {lyn_redact, 98.0}, {lyn_mask, 95.5}, {lyn_port_info, 93.5}, {lyn_dev_json, 99.5},
+    {lyn_devguard, 99.5}, {lyn_sql_guard, 99.5}, {lyn_sql_columns, 99.5}, {lyn_profiler, 99.5}, {lyn_redact, 98.0}, {lyn_mask, 95.5}, {lyn_port_info, 93.5}, {lyn_dev_json, 99.5},
     {lyn_activity, 92.0}, {lyn_schedule, 98.5}, {lyn_mail, 96.5}, {lyn_graph, 91.0}, {lyn_cowboy, 99.5},
     %% (these two start another Erlang, where nothing is measured: its side is tested by what it answers)
-    {lyn_remote_demo, 84.0}, {lyn_run_now, 80.0},
+    {lyn_remote_demo, 84.0}, {lyn_run_now, 80.0}, {lyn_temp, 99.5},
+    %% What an error says, and where
+    {lyn_error_page, 99.5}, {lyn_lines, 98.0}, {lyn_source_file, 99.5}, {lyn_router, 96.0},
     %% Who may do what, and what comes from outside
     {lyn_auth, 97.0}, {lyn_permissions, 98.0}, {lyn_guard, 99.5}, {lyn_origin, 95.0}, {lyn_request, 95.5}, {lyn_response, 99.5},
     {lyn_rpc_error, 99.5}, {lyn_validation, 98.0}, {lyn_storage, 93.0}, {lyn_uploaded_file, 99.5}, {lyn_oauth, 98.5}, {lyn_outbound, 94.0},
     {lyn_rate_limit, 93.0}, {lyn_http_app, 92.0}, {lyn_http_server, 92.0}, {lyn_path, 94.5}, {lyn_bytes, 94.5}, {lyn_json, 99.5},
     %% The data
-    {lyn_db, 96.0}, {lyn_sqlite_port, 93.0}, {lyn_migrator, 98.5}, {lyn_schema, 99.5}, {lyn_query, 99.0}, {lyn_queue, 96.0},
+    {lyn_db, 99.0}, {lyn_sqlite_port, 93.0}, {lyn_migrator, 98.5}, {lyn_schema, 99.5}, {lyn_query, 99.0}, {lyn_queue, 96.0},
     {lyn_cache, 94.5}, {lyn_service, 90.0}, {lyn_live, 94.5}, {lyn_project, 90.5}
 ]).
 
