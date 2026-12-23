@@ -38,7 +38,7 @@ files() ->
             "-route({get, \"/api/cards\"}).\ncards() -> #{<<\"items\">> => []}.\n\n"
             "-admin(#{title => \"Import cards\", group => \"Cards\", type => \"import\", columns => [\"title\", \"n\"]}).\n"
             "-route({post, \"/api/cards/import\"}).\nimport_cards(P) -> P.\n\n"
-            "-admin(#{title => \"Save a card\", group => \"Cards\", type => \"action\", confirm => \"Sure?\", danger => true, order => 2, fields => [\"title\", {\"copies\", #{input => \"number\"}}]}).\n"
+            "-admin(#{title => \"Save a card\", group => \"Cards\", type => \"action\", confirm => \"Sure?\", danger => true, order => 2, fields => [\"title\", {\"copies\", #{type => \"number\", value_type => \"int\", required => false}}]}).\n"
             "save_card(_Title, _Copies) -> #{<<\"ok\">> => true}.\n\n"
             "-admin(#{title => \"Numbers\", group => \"Reports\", type => \"stats\", group_order => 3}).\nnumbers() -> #{<<\"cards\">> => 2}.\n">>
     }.
@@ -202,7 +202,7 @@ the_checker_test() ->
 -define(OF_ANOTHER_APP, [
     <<"everyStudioView">>, <<"sectionsAPortDoesNotHave">>, <<"adminSaysWhatWentWrong">>,
     <<"roleAndGroupIdsComeBackAsTheyWere">>, <<"membersWhoAreNotListedStay">>,
-    <<"bigNumbersKeepTheirDigits">>, <<"pagesOfATable">>, <<"linksAreOnlyWebLinks">>,
+    <<"pagesOfATable">>, <<"linksAreOnlyWebLinks">>,
     <<"aDemoRunsSomeonesCode">>, <<"activityWithData">>, <<"liveHub">>, <<"runNow">>,
     <<"runNowAndGoingElsewhere">>, <<"runsOfATask">>, <<"aMail">>, <<"aMailThatNeverSettles">>,
     <<"aConnectionThatHangsOrFails">>, <<"thePreviewHasTheFocus">>]).

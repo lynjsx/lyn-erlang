@@ -111,10 +111,21 @@ db_grants(User) ->
     Key = {rbac_grants, maps:get(<<"id">>, User, maps:get(id, User, undefined)), maps:get(<<"role">>, User, maps:get(role, User, undefined))},
     case lyn_state:get_req(Key, undefined) of
         undefined ->
-            G = try lyn_rbac:db_grants(User) catch _:_ -> [] end,
+            G = try lyn_rbac:db_grants(User) catch Class:Reason -> unread(Class, Reason), [] end,
             lyn_state:put_req(Key, G),
             G;
         G -> G
+    end.
+
+%% The page is served without what the console's roles grant: a page that asks for nothing needs no database. Said once a
+%% minute, not at every request.
+unread(Class, Reason) ->
+    Now = erlang:monotonic_time(second),
+    case lyn_state:get_global(perm_unread, at) of
+        At when is_integer(At), Now - At < 60 -> ok;
+        _ ->
+            lyn_state:put_global(perm_unread, at, Now),
+            logger:warning("lyn_permissions: the roles in the database can't be read, so they grant nothing: ~ts", [lyn_mask:reason(Class, Reason)])
     end.
 
 matches_grants(Grants, Needed) ->

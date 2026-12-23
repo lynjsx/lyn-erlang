@@ -2,6 +2,8 @@
 -include_lib("eunit/include/eunit.hrl").
 -include("lyn.hrl").
 
+-export([log/2]).
+
 %% What an app hands over isn't lost without a word: the writes of a transaction, a job, a task, a queued mail.
 
 with_db(Fun) -> with_db(<<":memory:">>, Fun).
@@ -27,6 +29,9 @@ kill_database() ->
     {os_pid, OsPid} = erlang:port_info(Port, os_pid),
     _ = os:cmd("kill -9 " ++ integer_to_list(OsPid)),
     ok.
+
+%% (the first statement after that may be the one that finds out)
+again(Fun) -> try Fun() catch error:{sql_error, 10, _, Sql} when Sql =/= <<"transaction">> -> Fun() end.
 
 did(What) -> receive What -> true after 0 -> false end.
 
@@ -133,6 +138,66 @@ begun_in_sql_test_() -> {timeout, 60, fun() ->
         ?assertEqual([2, 3, 4], all())
     end)
 end}.
+
+%% ...and when the database's program ends in it, the rest isn't written on its own, until the app has ended it
+begun_in_sql_and_lost_test() ->
+    with_file(fun() ->
+        Lost = fun(Fun) -> ?assertError({sql_error, 10, _, _}, Fun()) end,
+        [begin
+             lyn_db:exec_raw(<<"BEGIN">>), add(1),
+             kill_database(),
+             Lost(fun() -> add(2) end), Lost(fun() -> lyn_db:exec_raw(<<"ROLLBACK TO a">>) end), Lost(fun() -> lyn_db:transaction(fun() -> add(3) end) end),
+             Lost(fun() -> lyn_db:exec_raw(End) end),
+             ?assertEqual({[], []}, {all(), lyn_db:left_open()}),
+             %% (the end itself is what finds it gone)
+             lyn_db:exec_raw(<<"BEGIN">>), add(1),
+             kill_database(),
+             Lost(fun() -> lyn_db:exec_raw(End) end),
+             ?assertEqual({[], []}, {again(fun all/0), lyn_db:left_open()})
+         end || End <- [<<"ROLLBACK">>, <<" commit;">>]],
+        %% One that the app never ended counts as left open
+        lyn_db:exec_raw(<<"BEGIN">>),
+        kill_database(),
+        Lost(fun() -> add(4) end),
+        ?assertEqual([default], lyn_db:left_open()),
+        %% One that was ended before is nobody's concern
+        lyn_db:exec_raw(<<"BEGIN">>), add(5), lyn_db:exec_raw(<<"COMMIT">>),
+        kill_database(),
+        again(fun() -> add(6) end),
+        ?assertEqual([5, 6], all())
+    end).
+
+%% Another file in the database's place while the server runs: that one is read and written, not the old one, which has no
+%% name any more
+replaced_file_test() ->
+    with_file(fun() ->
+        #{path := Path} = sys:get_state(lyn_db:connection()),
+        Other = fun(N) ->
+            {ok, Pid} = lyn_sqlite_port:start(#{path => <<Path/binary, ".new">>}),
+            {ok, _} = lyn_sqlite_port:exec_raw(Pid, [<<"CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (">>, integer_to_binary(N), <<")">>]),
+            ok = lyn_sqlite_port:close(Pid)
+        end,
+        Move = fun() -> ok = file:rename(<<Path/binary, ".new">>, Path) end,
+        add(1),
+        %% (its log, app.sqlite-wal, is still there: nothing of it gets into the new one)
+        Other(100), Move(),
+        ?assertEqual([100], all()),
+        add(101),
+        %% Not in the middle of a transaction: that one is the old file's to its end
+        Other(200),
+        lyn_db:transaction(fun() -> add(102), Move(), add(103), ?assertEqual([100, 101, 102, 103], all()) end),
+        ?assertEqual([200], all()),
+        %% A deleted file without another one: the open one goes on
+        ok = file:delete(Path),
+        add(201),
+        ?assertEqual([200, 201], all()),
+        %% A damaged one says so, and a good one after it is read without a restart
+        ok = file:write_file(Path, binary:copy(<<"no database ">>, 1000)),
+        ?assertError({sql_error, 26, _, _}, all()),
+        ?assertError({sql_error, 26, _, _}, all()),
+        Other(300), Move(),
+        ?assertEqual([300], all())
+    end).
 
 %% A task, a job, a statement of Studio's SQL Runner and a request that leave one open: the work of others stays
 left_open_test() ->
@@ -455,3 +520,45 @@ change_while_a_page_is_made_test() ->
         ?assertEqual(2, length(Cursors)),
         ?assertEqual(2, length(lyn_live:events_since([<<"table:t">>], Before)))
     end).
+
+%% A page that slept while more happened than is kept, or while the server was started again, hears that its channels may
+%% have changed: once
+missed_events_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Say = fun(Channel, Times) -> [lyn_live:publish(Channel, #{<<"n">> => N}) || N <- lists:seq(1, Times)] end,
+    Since = Say(<<"lost:a">>, 1),
+    Say(<<"lost:a">>, 1), Say(<<"lost:b">>, 1500),
+    A = lyn_live:events_since([<<"lost:a">>], hd(Since)),
+    ?assertMatch([#{<<"channel">> := <<"lost:a">>, <<"payload">> := null}], A),
+    B = lyn_live:events_since([<<"lost:a">>, <<"lost:b">>], hd(Since)),
+    ?assertEqual({1002, #{<<"n">> => 1500}}, {length(B), maps:get(<<"payload">>, lists:last(B))}),
+    ?assertEqual(lists:sort([Id || #{<<"id">> := Id} <- B]), [Id || #{<<"id">> := Id} <- B]),
+    ?assertEqual([], lyn_live:events_since([<<"lost:a">>], lyn_live:latest_cursor())),
+    ?assertEqual([], lyn_live:events_since([<<"lost:a">>], maps:get(<<"id">>, hd(A)))),
+    %% (one that names no number begins now: it has missed nothing)
+    ?assertEqual([], lyn_live:events_since([<<"lost:a">>], 0)).
+
+%% Pages are served without the console's roles while the database is away, and the log says so: once a minute
+roles_that_cannot_be_read_test() ->
+    with_file(fun() ->
+        #{path := Path} = sys:get_state(lyn_db:connection()),
+        ok = file:write_file(<<Path/binary, ".new">>, binary:copy(<<"no database ">>, 1000)),
+        ok = file:rename(<<Path/binary, ".new">>, Path),
+        lyn_state:delete_global(perm_unread, at),
+        ok = logger:add_handler(lost_log, ?MODULE, #{config => self()}),
+        try
+            [begin
+                 lyn_state:clear_req(),
+                 ?assertEqual([<<"own">>], lyn_permissions:grants_for(#{<<"id">> => 1, <<"role">> => <<"editor">>, <<"permissions">> => [<<"own">>]}))
+             end || _ <- [1, 2]],
+            ?assertMatch({_, _}, binary:match(receive {logged, warning, Said} -> Said after 1000 -> <<>> end, <<"file is not a database">>)),
+            ?assertEqual(once, receive {logged, warning, _} -> twice after 50 -> once end)
+        after
+            logger:remove_handler(lost_log),
+            lyn_state:delete_global(perm_unread, at)
+        end
+    end).
+
+%% (this module as a handler of the log)
+log(#{level := Level, msg := {Format, Args}}, #{config := Pid}) -> Pid ! {logged, Level, unicode:characters_to_binary(io_lib:format(Format, Args))};
+log(_, _) -> ok.

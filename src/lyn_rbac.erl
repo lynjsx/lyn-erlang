@@ -24,9 +24,9 @@
 -define(ROLES, <<"lyn_roles">>).
 
 has_tables() ->
-    try lyn_db:is_connected() andalso lists:member(?ROLES, lyn_db:tables()) andalso lists:member(<<"lyn_role_permissions">>, lyn_db:tables())
-    catch _:_ -> false
-    end.
+    try there() catch _:_ -> false end.
+
+there() -> lyn_db:is_connected() andalso [] =:= [?ROLES, <<"lyn_role_permissions">>] -- lyn_db:tables().
 
 ensure_tables() ->
     lyn_db:is_connected() orelse error({rbac, <<"No database connected. Connect one with lyn_db:connect/1 (or \"database\" in lyn.json) to manage roles and user groups.">>}),
@@ -49,9 +49,9 @@ ensure_tables() ->
     ]),
     ok.
 
-%% What the database's roles grant this user (lowercase keys)
+%% What the database's roles grant this user (lowercase keys). An error when it can't be read.
 db_grants(User) when is_map(User) ->
-    case has_tables() of
+    case there() of
         false -> [];
         true ->
             case role_ids(User) of

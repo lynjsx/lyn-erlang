@@ -54,4 +54,4 @@ A `*` at the end stands for the rest of the name.
 
 ## Several servers
 
-Events live in the memory of one server. `MERCURE_URL` and `MERCURE_JWT` publish them to a Mercure hub too, for clients of your own that listen there.
+Events live in the memory of one server: the last 1,000. A page that missed more, or the start of a new server, gets one event for each of its channels with `null` as `payload`: ask for the value again. `MERCURE_URL` and `MERCURE_JWT` publish them to a Mercure hub too, for clients of your own that listen there.

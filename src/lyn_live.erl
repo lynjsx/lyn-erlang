@@ -221,7 +221,8 @@ sse_wait(Sock) ->
 
 init([]) ->
     %% Numbers go on from the clock, so that after a restart they are still higher than what browsers have seen
-    {ok, #{cursor => erlang:system_time(millisecond), events => [], subs => #{}}}.
+    Start = erlang:system_time(millisecond),
+    {ok, #{cursor => Start, dropped => Start, events => [], subs => #{}}}.
 
 handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, subs := Subs} = State) ->
     C = C0 + 1,
@@ -231,7 +232,7 @@ handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, s
         <<"payload">> => Payload,
         <<"ts">> => erlang:system_time(millisecond)
     },
-    Evs1 = lists:sublist([Ev | Evs], ?MAX_EVENTS),
+    {Evs1, Old} = lists:split(min(?MAX_EVENTS, length(Evs) + 1), [Ev | Evs]),
     maps:foreach(
         fun(Pid, Chans) ->
             case lists:member(Channel, Chans) of
@@ -241,13 +242,18 @@ handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, s
         end,
         Subs
     ),
-    {reply, C, State#{cursor => C, events => Evs1}};
+    Dropped = case Old of [#{<<"id">> := Last} | _] -> Last; [] -> maps:get(dropped, State) end,
+    {reply, C, State#{cursor => C, events => Evs1, dropped => Dropped}};
 handle_call({overview, Max}, _From, #{events := Evs, subs := Subs} = State) ->
     {reply, {lists:sublist(Evs, Max), uniq([C || #{<<"channel">> := C} <- Evs], #{}), maps:values(Subs)}, State};
 handle_call(latest_cursor, _From, #{cursor := C} = State) ->
     {reply, C, State};
-handle_call({events_since, Channels, Since}, _From, #{events := Evs} = State) ->
-    Matched = lists:reverse([
+handle_call({events_since, Channels, Since}, _From, #{events := Evs, dropped := Dropped} = State) ->
+    %% A page that has seen less than what is kept here (it slept, or the server was started again) can't be told what it
+    %% missed, only that there may be something: each of its channels changed, without a value.
+    Unknown = [#{<<"id">> => Dropped, <<"channel">> => Ch, <<"payload">> => null, <<"ts">> => Dropped}
+               || Since > 0, Since < Dropped, Ch <- Channels],
+    Matched = Unknown ++ lists:reverse([
         E || #{<<"id">> := Cur, <<"channel">> := Ch} = E <- Evs,
              Cur > Since,
              lists:member(Ch, Channels)

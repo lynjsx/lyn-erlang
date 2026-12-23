@@ -89,6 +89,19 @@ connection(Name) ->
             Pid
     end.
 
+%% ...for this statement
+connection(Name, Sql) ->
+    try connection(Name)
+    catch error:{sql_error, 10, _, <<"transaction">>} = Lost ->
+        lyn_state:get_req({tx_depth, Name}, 0) =:= 0 andalso ended_in_sql(Name, Sql),
+        error(Lost)
+    end.
+
+%% The app's COMMIT or ROLLBACK is the end of a transaction in SQL whose connection is gone, too
+ended_in_sql(Name, Sql) ->
+    re:run(Sql, <<"^\\s*(?:COMMIT|END|ROLLBACK)\\b(?!\\s+(?:TRANSACTION\\s+)?TO\\b)">>, [caseless, {capture, none}]) =:= match
+        andalso lyn_state:delete_req({tx_pid, Name}).
+
 %% The names of the app's connections: the default (when there is a database to look at), then the others by name
 -spec connections() -> [term()].
 connections() ->
@@ -153,12 +166,12 @@ query(Sql) -> query(Sql, []).
 query(Sql, Bindings) -> query(default, Sql, Bindings).
 query(ConnName, Sql0, Bindings) ->
     Sql = to_bin(Sql0),
-    Pid = connection(ConnName),
+    Pid = connection(ConnName, Sql),
     track_sql_tables(Sql),
     Start = erlang:monotonic_time(microsecond),
     Res = lyn_sqlite_port:query(Pid, Sql, Bindings),
     Dur = erlang:monotonic_time(microsecond) - Start,
-    may_begin(ConnName, Sql),
+    may_begin(ConnName, Pid, Sql),
     lyn_profiler:record_sql(ConnName, Sql, Bindings, Dur, case Res of {ok, #{rows := Rs}} -> length(Rs); _ -> 0 end),
     case Res of
         {ok, #{rows := Rows}} ->
@@ -183,8 +196,9 @@ read(Sql, Keep, Ms) -> read(default, Sql, Keep, Ms).
 -spec read(term(), iodata(), non_neg_integer(), pos_integer()) -> #{rows := [map()], count := non_neg_integer()}.
 read(ConnName, Sql0, Keep, Ms) ->
     Sql = to_bin(Sql0),
-    Res = lyn_sqlite_port:read(connection(ConnName), Sql, Keep, Ms),
-    may_begin(ConnName, Sql),
+    Pid = connection(ConnName, Sql),
+    Res = lyn_sqlite_port:read(Pid, Sql, Keep, Ms),
+    may_begin(ConnName, Pid, Sql),
     case Res of
         {ok, #{rows := Rows, changes := Count}} -> #{rows => Rows, count => Count};
         {error, {Code, Msg}} -> error({sql_error, Code, Msg, Sql})
@@ -194,11 +208,11 @@ execute(Sql) -> execute(Sql, []).
 execute(Sql, Bindings) -> execute(default, Sql, Bindings).
 execute(ConnName, Sql0, Bindings) ->
     Sql = to_bin(Sql0),
-    Pid = connection(ConnName),
+    Pid = connection(ConnName, Sql),
     Start = erlang:monotonic_time(microsecond),
     Res = lyn_sqlite_port:query(Pid, Sql, Bindings),
     Dur = erlang:monotonic_time(microsecond) - Start,
-    may_begin(ConnName, Sql),
+    may_begin(ConnName, Pid, Sql),
     lyn_profiler:record_sql(ConnName, Sql, Bindings, Dur, case Res of {ok, #{changes := Ch}} -> Ch; _ -> 0 end),
     case Res of
         {ok, #{changes := Changes, last_insert_rowid := LastId}} ->
@@ -215,9 +229,9 @@ insert_get_id(Sql, Bindings) ->
 exec_raw(Sql) -> exec_raw(default, Sql).
 exec_raw(ConnName, Sql0) ->
     Sql = to_bin(Sql0),
-    Pid = connection(ConnName),
+    Pid = connection(ConnName, Sql),
     Res = lyn_sqlite_port:exec_raw(Pid, Sql),
-    may_begin(ConnName, Sql),
+    may_begin(ConnName, Pid, Sql),
     case Res of
         {ok, _} ->
             notify_write_tables(ConnName, Sql),
@@ -300,11 +314,24 @@ after_commit(ConnName, Fun) when is_function(Fun, 0) ->
             ok
     end.
 
-%% (asked for at the end, and only when there was such a statement: the answer takes a word with the connection)
-may_begin(ConnName, Sql) ->
-    case re:run(Sql, <<"\\b(?:BEGIN|SAVEPOINT)\\b">>, [caseless, {capture, none}]) of
-        nomatch -> ok;
-        match -> lyn_state:put_req(may_have_begun, lists:usort([ConnName | lyn_state:get_req(may_have_begun, [])]))
+%% After a statement that may have begun or ended a transaction in SQL: is this process in one? Then the connection is
+%% kept for the rest of it, as in transaction/2.
+may_begin(ConnName, Pid, Sql) ->
+    Words = case lyn_state:get_req({tx_pid, ConnName}) of
+        undefined -> <<"\\b(?:BEGIN|SAVEPOINT)\\b">>;
+        _ -> <<"\\b(?:COMMIT|END|ROLLBACK|RELEASE)\\b">>
+    end,
+    case lyn_state:get_req({tx_depth, ConnName}, 0) =:= 0 andalso re:run(Sql, Words, [caseless, {capture, none}]) of
+        match ->
+            case lyn_sqlite_port:holds(Pid) of
+                {ok, true} ->
+                    lyn_state:put_req({tx_pid, ConnName}, Pid),
+                    lyn_state:put_req(may_have_begun, lists:usort([ConnName | lyn_state:get_req(may_have_begun, [])]));
+                {ok, false} -> lyn_state:delete_req({tx_pid, ConnName});
+                %% (gone: the next statement says so)
+                {error, _} -> ended_in_sql(ConnName, Sql)
+            end;
+        _ -> ok
     end.
 
 %% The connections on which this process began a transaction in SQL (`BEGIN`) and never ended it. It is taken back:
@@ -314,7 +341,8 @@ may_begin(ConnName, Sql) ->
 left_open() ->
     Names = lyn_state:get_req(may_have_begun, []),
     lyn_state:delete_req(may_have_begun),
-    [Name || Name <- Names, Pid <- [lyn_state:get_global(?NS, Name)], is_pid(Pid), lyn_sqlite_port:leave_open(Pid)].
+    [Name || Name <- Names, Pid <- [lyn_state:get_req({tx_pid, Name})], is_pid(Pid), lyn_state:get_req({tx_depth, Name}, 0) =:= 0,
+             lyn_state:delete_req({tx_pid, Name}) =:= ok, not is_process_alive(Pid) orelse lyn_sqlite_port:leave_open(Pid)].
 
 %% What Fun gives; an error when it leaves such a transaction open
 ended(Fun) ->

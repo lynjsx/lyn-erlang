@@ -11,6 +11,11 @@
 %%
 %% A transaction that somebody begins in SQL (`BEGIN`) is theirs like one of begin_tx/2: the others wait, and it is
 %% taken back when their process ends. leave_open/1 tells whether the caller still has one.
+%%
+%% When another file is put in the database's place (a backup, or a new one after the old was deleted), that one is
+%% opened: the open file would be the old one, and what is written to it is lost.
+
+-include_lib("kernel/include/file.hrl").
 
 -export([
     start_link/1, start/1,
@@ -19,7 +24,7 @@
     read/4,
     begin_tx/2,
     finish_tx/2,
-    leave_open/1,
+    holds/1, leave_open/1,
     close/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
 ]).
@@ -72,6 +77,11 @@ begin_tx(Pid, Sql) ->
 finish_tx(Pid, Sql) ->
     ask(Pid, {{finish_tx, to_bin(Sql)}, self()}).
 
+%% Has this process begun a transaction in SQL that is still open? {error, _} when the connection is gone.
+-spec holds(pid()) -> {ok, boolean()} | {error, {integer(), binary()}}.
+holds(Pid) ->
+    ask(Pid, {holds, self()}).
+
 %% Takes back the transaction that this process began in SQL and never ended: was there one?
 -spec leave_open(pid()) -> boolean().
 leave_open(Pid) ->
@@ -102,17 +112,46 @@ init(Opts) ->
         %% (a folder that can't be made is an error when the file is opened)
         _ -> _ = filelib:ensure_dir(unicode:characters_to_list(Path)), ok
     end,
-    Bin = port_binary(),
-    Port = open_port({spawn_executable, Bin}, [binary, {packet, 4}, exit_status, use_stdio]),
-    Frame = <<?OP_OPEN, (byte_size(Path)):32/big-unsigned, Path/binary, Wal:8>>,
-    case send_and_recv(Port, Frame) of
+    case opened(Path, Wal) of
+        {ok, Port} ->
+            {ok, #{port => Port, path => Path, wal => Wal, file => file_id(Path), owner => undefined, waiting => queue:new(),
+                   query_ms => maps:get(query_ms, Opts, ?QUERY_MS)}};
+        %% (no crash: whoever connects gets the reason)
+        {error, Reason} -> {error, Reason}
+    end.
+
+opened(Path, Wal) ->
+    Port = open_port({spawn_executable, port_binary()}, [binary, {packet, 4}, exit_status, use_stdio]),
+    case send_and_recv(Port, <<?OP_OPEN, (byte_size(Path)):32/big-unsigned, Path/binary, Wal:8>>) of
         {ok, _} ->
             _ = send_and_recv(Port, raw_frame(<<"PRAGMA foreign_keys = ON;">>)),
-            {ok, #{port => Port, path => Path, owner => undefined, waiting => queue:new(), query_ms => maps:get(query_ms, Opts, ?QUERY_MS)}};
-        {error, Reason} ->
+            {ok, Port};
+        {error, _} = Failed ->
             safe_close_port(Port),
-            %% (no crash: whoever connects gets the reason)
-            {error, Reason}
+            Failed
+    end.
+
+%% Which file it is, whatever its name
+file_id(<<":memory:">>) -> undefined;
+file_id(Path) ->
+    case file:read_file_info(unicode:characters_to_list(Path), [raw]) of
+        {ok, #file_info{major_device = Device, inode = Inode}} -> {Device, Inode};
+        _ -> undefined
+    end.
+
+%% The connection to the file that has the database's name now. (As long as there is no other, the open one stays.)
+same_file(#{file := Open, path := Path, port := Port, wal := Wal} = State) ->
+    case Open =/= undefined andalso file_id(Path) of
+        Now when Now =:= false; Now =:= undefined; Now =:= Open -> {ok, State};
+        Now ->
+            %% (the old one's log has the name of the new one's, which must not take it for its own)
+            _ = Wal =:= 1 andalso send_and_recv(Port, raw_frame(<<"PRAGMA wal_checkpoint(TRUNCATE)">>)),
+            _ = send_and_recv(Port, <<?OP_CLOSE>>),
+            safe_close_port(Port),
+            case opened(Path, Wal) of
+                {ok, New} -> {ok, State#{port := New, file := Now}};
+                {error, _} = Failed -> Failed
+            end
     end.
 
 handle_call(close, _From, #{port := Port} = State) ->
@@ -126,6 +165,17 @@ handle_call({leave_open, Pid}, From, #{owner := {Pid, Mon, sql}} = State) ->
     next(State1#{owner => undefined});
 handle_call({leave_open, _}, _From, State) ->
     {reply, {ok, false}, State};
+handle_call({holds, Pid}, _From, #{owner := Owner} = State) ->
+    {reply, {ok, case Owner of {Pid, _, sql} -> true; _ -> false end}, State};
+handle_call({Request, CallerPid}, From, #{owner := undefined} = State0) ->
+    case same_file(State0) of
+        {ok, State} ->
+            {Reply, State1} = run_op(Request, CallerPid, State),
+            gen_server:reply(From, Reply),
+            next(State1);
+        {error, _} = Failed ->
+            {stop, normal, Failed, State0}
+    end;
 handle_call({Request, CallerPid}, From, #{owner := Owner} = State) ->
     case may_run(Owner, CallerPid) of
         true ->
