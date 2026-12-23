@@ -166,6 +166,14 @@ launcher_test_() ->
             ?assertMatch({_, _}, binary:match(Model, <<"fillable => [<<\"name\">>]">>)),
             [begin Out = In(C), Has("is there already", Out), Has("exit 1", Out) end || C <- ["make:page reports", "make:model item", "make:crud items"]],
             Has("is there already and isn't empty", Run("new shop")),
+            %% From cron: a task that fails is said, and the exit status tells it, after the other tasks ran
+            ok = file:write_file(filename:join(Dir, "shop/app/bootstrap.erl"),
+                                 <<"-module(bootstrap).\n-export([init/0]).\ninit() ->\n"
+                                   "    lyn_schedule:register(<<\"a\">>, <<\"* * * * *\">>, fun() -> error(<<\"password=S3cret\">>) end),\n"
+                                   "    lyn_schedule:register(<<\"b\">>, <<\"* * * * *\">>, fun() -> ok end).\n">>),
+            Due = In("schedule:run"),
+            [Has(T, Due) || T <- ["a failed: error:password=", "Executed 1 scheduled tasks", "exit 1"]],
+            ?assertEqual({Due, nomatch}, {Due, string:find(Due, "S3cret")}),
             %% The other extension: asked for before anything is written, then what each generator uses
             Wrong = Run("new wrong --ext=erl"),
             Has("--ext is lyne or lerl", Wrong),

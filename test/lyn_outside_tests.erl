@@ -426,9 +426,19 @@ counters() ->
              ?assertEqual({D, 3}, {D, lyn_cache:increment(<<"n">>, 3)})
          end || {D, Times} <- [{ets, 1000}, {{file, Dir}, 60}]],
         %% A lock that its process never gave back holds nobody up for long; a folder that can't be used is the caller's error
-        ok = file:write_file(filename:join(Dir, binary_to_list(binary:encode_hex(crypto:hash(sha256, <<"n">>), lowercase)) ++ ".cache.lock"), <<>>),
+        Lock = filename:join(Dir, binary_to_list(binary:encode_hex(crypto:hash(sha256, <<"n">>), lowercase)) ++ ".cache.lock"),
+        ok = file:write_file(Lock, <<>>),
         ?assertEqual(4, lyn_cache:increment(<<"n">>)),
         ?assertEqual([], filelib:wildcard(filename:join(Dir, "*.lock"))),
+        %% Another program of the app is counting: this one waits for it
+        ok = file:write_file(Lock, <<>>),
+        Me = self(),
+        spawn(fun() -> Me ! {counted, lyn_cache:increment(<<"n">>, 10)} end),
+        ?assertEqual(waits, receive {counted, _} -> counted after 300 -> waits end),
+        ok = lyn_cache:put(<<"n">>, 20, 60),
+        ok = file:delete(Lock),
+        ?assertEqual(30, receive {counted, N30} -> N30 after 10000 -> timeout end),
+        ok = lyn_cache:put(<<"n">>, 4, 60),
         ok = file:write_file(filename:join(Dir, "a file"), <<>>),
         lyn_cache:use_driver({file, filename:join([Dir, "a file", "cache"])}),
         ?assertError(_, lyn_cache:increment(<<"n">>)),

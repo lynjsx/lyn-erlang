@@ -42,6 +42,8 @@ run(["version" | _]) ->
     io:format("Lyn Erlang v~s (OTP ~s)~n", [?LYN_VERSION, erlang:system_info(otp_release)]);
 run(["--version" | _]) ->
     io:format("Lyn Erlang v~s (OTP ~s)~n", [?LYN_VERSION, erlang:system_info(otp_release)]);
+run(["new", "--ext", E, Dir | Rest]) ->
+    run(["new", Dir, "--ext", E | Rest]);
 run(["new", "-" ++ _ = Option, Dir | Rest]) ->
     run(["new", Dir, Option | Rest]);
 run(["new", Dir | Rest]) ->
