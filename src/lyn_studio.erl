@@ -511,7 +511,7 @@ db_query(Req, #{config := Cfg}) ->
     end.
 
 run_sql(Fun) ->
-    try Fun()
+    try lyn_db:ended(Fun)
     catch error:{sql_error, _Code, _Msg, _} = Why -> lyn_dev_json:refuse(400, lyn_mask:reason(Why))
     end.
 

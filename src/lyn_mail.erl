@@ -10,7 +10,7 @@
 
 -export([
     send/1, send/2,
-    queue/1,
+    queue/1, send_queued/1,
     fake/0,
     unfake/0,
     sent/0,
@@ -41,11 +41,22 @@ assert_sent(Pred) when is_function(Pred, 1) ->
     end;
 assert_sent(ToEmail) ->
     Target = to_bin(ToEmail),
-    assert_sent(fun(M) -> to_bin(maps:get(to, M, maps:get(<<"to">>, M, <<>>))) =:= Target end).
+    assert_sent(fun(M) -> lists:member(Target, recipients(maps:get(<<"to">>, M, <<>>))) end).
 
+%% The number of the job that sends it: now it is only kept in the database
 queue(Message) when is_map(Message) ->
-    lyn_queue:register_handler(<<"lyn:mail">>, fun(Pay) -> send(Pay) end),
-    lyn_queue:enqueue(<<"lyn:mail">>, Message).
+    Keep = normalize_msg(Message, #{}),
+    case is_map_key(from, Message) orelse is_map_key(<<"from">>, Message) of
+        true -> lyn_queue:enqueue(<<"lyn:mail">>, Keep);
+        false -> lyn_queue:enqueue(<<"lyn:mail">>, maps:remove(<<"from">>, Keep))
+    end.
+
+%% What the queue does with it. A mail that wasn't sent is a job that failed, and is tried again.
+send_queued(Message) ->
+    case send(Message) of
+        {ok, _} = Sent -> Sent;
+        {error, Reason} -> error({mail_not_sent, Reason})
+    end.
 
 send(Message) ->
     MailCfg = case lyn_project:current() of
@@ -55,7 +66,12 @@ send(Message) ->
     send(Message, MailCfg).
 
 send(Message0, MailCfg) when is_map(Message0) ->
-    Message = normalize_msg(Message0, MailCfg),
+    try normalize_msg(Message0, MailCfg) of
+        Message -> send_now(Message, MailCfg)
+    catch error:{not_supported, _} = Why -> {error, Why}
+    end.
+
+send_now(Message, MailCfg) ->
     case lyn_state:get_global(mail, fake, false) of
         true ->
             Prev = lyn_state:get_global(mail, sent, []),
@@ -90,10 +106,10 @@ send(Message0, MailCfg) when is_map(Message0) ->
 
 %% Hands a message to its transport and notes that for Lyn Studio (in development only: lyn_activity), also when it
 %% fails. What the app gets is the same with and without.
-kept(Transport, #{<<"from">> := From, <<"to">> := To, <<"subject">> := Subject, <<"text">> := Text, <<"html">> := Html}, Headers, Send) ->
+kept(Transport, #{<<"from">> := From, <<"subject">> := Subject, <<"text">> := Text, <<"html">> := Html} = Message, Headers, Send) ->
     Note = fun(Outcome) ->
-        lyn_activity:add_mail(Outcome#{transport => Transport, from => From, to => [To || To =/= <<>>], subject => Subject,
-                                       text => Text, html => Html, headers => Headers})
+        lyn_activity:add_mail(Outcome#{transport => Transport, from => From, to => recipients(<<"to">>, Message), cc => recipients(<<"cc">>, Message),
+                                       bcc => recipients(<<"bcc">>, Message), reply_to => recipients(<<"reply_to">>, Message), subject => Subject, text => Text, html => Html, headers => Headers})
     end,
     try Send() of
         {ok, Status} = Sent -> Note(#{status => Status}), Sent;
@@ -109,9 +125,9 @@ api_result({error, _} = Err) -> Err.
 
 send_http_api(Url, Message, Cfg) ->
     ApiKey = to_bin(maps:get(<<"api_key">>, Cfg, maps:get(api_key, Cfg, <<>>))),
-    Body = lyn_json:encode(#{
+    Body = lyn_json:encode((given([{<<"cc">>, <<"cc">>}, {<<"bcc">>, <<"bcc">>}, {<<"reply_to">>, <<"reply_to">>}, {<<"headers">>, <<"headers">>}], Message))#{
         <<"from">> => maps:get(<<"from">>, Message),
-        <<"to">> => [maps:get(<<"to">>, Message)],
+        <<"to">> => recipients(<<"to">>, Message),
         <<"subject">> => maps:get(<<"subject">>, Message),
         <<"html">> => maps:get(<<"html">>, Message, <<>>),
         <<"text">> => maps:get(<<"text">>, Message, <<>>)
@@ -123,9 +139,12 @@ send_http_api(Url, Message, Cfg) ->
 
 send_postmark(Message, Cfg) ->
     Tok = to_bin(maps:get(<<"token">>, Cfg, maps:get(token, Cfg, <<>>))),
-    Body = lyn_json:encode(#{
+    Listed = fun(Key) -> iolist_to_binary(lists:join(<<", ">>, recipients(Key, Message))) end,
+    Also = maps:from_list([{Name, Listed(Key)} || {Key, Name} <- [{<<"cc">>, <<"Cc">>}, {<<"bcc">>, <<"Bcc">>}, {<<"reply_to">>, <<"ReplyTo">>}], is_map_key(Key, Message)]
+        ++ [{<<"Headers">>, [#{<<"Name">> => N, <<"Value">> => V} || {N, V} <- maps:to_list(Own)]} || #{<<"headers">> := Own} <- [Message]]),
+    Body = lyn_json:encode(Also#{
         <<"From">> => maps:get(<<"from">>, Message),
-        <<"To">> => maps:get(<<"to">>, Message),
+        <<"To">> => Listed(<<"to">>),
         <<"Subject">> => maps:get(<<"subject">>, Message),
         <<"HtmlBody">> => maps:get(<<"html">>, Message, <<>>),
         <<"TextBody">> => maps:get(<<"text">>, Message, <<>>)
@@ -135,14 +154,18 @@ send_postmark(Message, Cfg) ->
         <<"x-postmark-server-token">> => Tok
     })).
 
+%% The parts of a message under the names that a service has for them, when it has them
+given(Names, Message) -> maps:from_list([{Name, maps:get(Key, Message)} || {Key, Name} <- Names, is_map_key(Key, Message)]).
+
 %% What an SMTP server gets of a message, or why it can't be sent: a bad address
 smtp_message(Message) ->
     try
-        Headers = headers(Message),
-        #{from => address(maps:get(<<"from">>, Message)), to => address(maps:get(<<"to">>, Message)),
-          data => data_section(rfc2822(Headers, Message)),
+        {Headers, Body} = written(Message),
+        #{from => address(maps:get(<<"from">>, Message)),
+          to => [address(A) || Key <- [<<"to">>, <<"cc">>, <<"bcc">>], A <- case {Key, recipients(Key, Message)} of {<<"to">>, []} -> [<<>>]; {_, As} -> As end],
+          data => data_section(joined(Headers, Body)),
           %% (for Studio, which has the others elsewhere)
-          headers => [H || {Name, _} = H <- Headers, not lists:member(Name, [<<"From">>, <<"To">>, <<"Subject">>])]}
+          headers => [H || {Name, _} = H <- Headers, not lists:member(Name, [<<"From">>, <<"To">>, <<"Cc">>, <<"Subject">>])]}
     catch error:Reason -> {error, Reason}
     end.
 
@@ -202,7 +225,7 @@ smtp_session({Mod0, Sock0}, Mode, Host, CaOpts, Login, From, To, Data) ->
             none -> ok
         end,
         smtp_cmd(Mod, Sock, <<"MAIL FROM:<", From/binary, ">">>),
-        smtp_cmd(Mod, Sock, <<"RCPT TO:<", To/binary, ">">>),
+        [smtp_cmd(Mod, Sock, <<"RCPT TO:<", A/binary, ">">>) || A <- To],
         smtp_cmd(Mod, Sock, <<"DATA">>),
         ok = Mod:send(Sock, Data),
         _ = smtp_reply(Mod, Sock),
@@ -248,32 +271,51 @@ address(Value) ->
         _ -> Addr
     end.
 
-format_rfc2822(Msg) -> rfc2822(headers(Msg), Msg).
+format_rfc2822(Msg) ->
+    {Headers, Body} = written(Msg),
+    joined(Headers, Body).
 
-rfc2822(Headers, Msg) ->
-    {_, Body} = body(Msg),
-    iolist_to_binary([[[K, <<": ">>, V, <<"\r\n">>] || {K, V} <- Headers], <<"\r\n">>, wrap76(base64:encode(Body))]).
+joined(Headers, Body) ->
+    iolist_to_binary([[[K, <<": ">>, V, <<"\r\n">>] || {K, V} <- Headers], <<"\r\n">>, Body]).
 
-body(Msg) ->
-    case maps:get(<<"html">>, Msg, <<>>) of
-        <<>> -> {<<"text/plain">>, maps:get(<<"text">>, Msg, <<>>)};
-        Html -> {<<"text/html">>, Html}
-    end.
+%% {headers, body}: the text, or the HTML, or both for the reader's program to choose from
+written(Msg) ->
+    {Content, Body} = case {maps:get(<<"text">>, Msg, <<>>), maps:get(<<"html">>, Msg, <<>>)} of
+        {Text, <<>>} -> part(<<"text/plain">>, Text);
+        {<<>>, Html} -> part(<<"text/html">>, Html);
+        {Text, Html} ->
+            Mark = <<"lyn-", (binary:encode_hex(crypto:strong_rand_bytes(16)))/binary>>,
+            {[{<<"Content-Type">>, <<"multipart/alternative; boundary=\"", Mark/binary, "\"">>}],
+             [[[<<"--">>, Mark, <<"\r\n">>, joined(H, B), <<"\r\n">>] || {H, B} <- [part(<<"text/plain">>, Text), part(<<"text/html">>, Html)]],
+              <<"--">>, Mark, <<"--\r\n">>]}
+    end,
+    {headers(Msg) ++ Content, Body}.
+
+part(Type, Text) ->
+    {[{<<"Content-Type">>, <<Type/binary, "; charset=utf-8">>}, {<<"Content-Transfer-Encoding">>, <<"base64">>}], wrap76(base64:encode(Text))}.
 
 headers(Msg) ->
-    {Type, _} = body(Msg),
     From = maps:get(<<"from">>, Msg),
     [_, Domain] = binary:split(<<(address(From))/binary, "@localhost">>, <<"@">>),
-    [
-        {<<"From">>, mailbox(From)},
-        {<<"To">>, mailbox(maps:get(<<"to">>, Msg))},
+    [{<<"From">>, mailbox(From)}]
+        ++ [{Name, iolist_to_binary(lists:join(<<",\r\n ">>, [mailbox(A) || A <- As]))}
+            || {Key, Name} <- [{<<"to">>, <<"To">>}, {<<"cc">>, <<"Cc">>}, {<<"reply_to">>, <<"Reply-To">>}], As <- [recipients(Key, Msg)], As =/= []]
+        ++ [
         {<<"Subject">>, encoded(header_text(maps:get(<<"subject">>, Msg)))},
         {<<"Date">>, list_to_binary(httpd_util:rfc1123_date(calendar:local_time()))},
         {<<"Message-ID">>, <<"<", (binary:encode_hex(crypto:strong_rand_bytes(16)))/binary, "@", (hd(binary:split(Domain, <<"@">>)))/binary, ">">>},
-        {<<"MIME-Version">>, <<"1.0">>},
-        {<<"Content-Type">>, <<Type/binary, "; charset=utf-8">>},
-        {<<"Content-Transfer-Encoding">>, <<"base64">>}
-    ].
+        {<<"MIME-Version">>, <<"1.0">>}]
+        ++ [{header_name(K), case byte_size(V) < 900 andalso re:run(header_text(V), <<"[^\\x20-\\x7e]">>, [{capture, none}]) of nomatch -> V; _ -> encoded(header_text(V)) end}
+            || {K, V} <- maps:to_list(maps:get(<<"headers">>, Msg, #{}))].
+
+%% A header of the app's own: not one of those that the message has already
+header_name(Name) ->
+    Own = [<<"from">>, <<"to">>, <<"cc">>, <<"bcc">>, <<"reply-to">>, <<"subject">>, <<"date">>, <<"message-id">>, <<"mime-version">>,
+           <<"content-type">>, <<"content-transfer-encoding">>],
+    case re:run(Name, <<"^[A-Za-z0-9-]{1,76}\\z">>, [{capture, none}]) =:= match andalso not lists:member(lyn_bytes:lowercase(Name), Own) of
+        true -> Name;
+        false -> error({invalid_mail_header, Name})
+    end.
 
 mailbox(Value) ->
     Addr = address(Value),
@@ -305,15 +347,28 @@ pieces(V) ->
 wrap76(<<L:76/binary, R/binary>>) when R =/= <<>> -> [L, <<"\r\n">> | wrap76(R)];
 wrap76(L) -> [L].
 
+%% The message with its parts as texts. `to`, `cc`, `bcc` and `reply_to` are one address or a list of them, `headers` a map.
 normalize_msg(M, Cfg) ->
     DefFrom = to_bin(maps:get(<<"from">>, Cfg, maps:get(from, Cfg, <<"noreply@localhost">>))),
-    #{
-        <<"from">> => to_bin(maps:get(<<"from">>, M, maps:get(from, M, DefFrom))),
-        <<"to">> => to_bin(maps:get(<<"to">>, M, maps:get(to, M, <<>>))),
-        <<"subject">> => to_bin(maps:get(<<"subject">>, M, maps:get(subject, M, <<>>))),
-        <<"text">> => to_bin(maps:get(<<"text">>, M, maps:get(text, M, <<>>))),
-        <<"html">> => to_bin(maps:get(<<"html">>, M, maps:get(html, M, <<>>)))
+    Get = fun(Key, Default) -> maps:get(atom_to_binary(Key), M, maps:get(Key, M, Default)) end,
+    %% (a mail without the file that it speaks of is worse than none)
+    [error({not_supported, attachments}) || As <- [Get(attachments, undefined)], As =/= undefined, As =/= [], As =/= null],
+    Also = [{K, Addresses} || K <- [cc, bcc, reply_to], Addresses <- [recipients(Get(K, <<>>))], Addresses =/= []]
+        ++ [{headers, maps:from_list([{to_bin(K), to_bin(V)} || {K, V} <- maps:to_list(H)])} || H <- [Get(headers, #{})], is_map(H), map_size(H) > 0]
+        ++ [error({not_supported, headers}) || H <- [Get(headers, #{})], not is_map(H)],
+    (maps:from_list([{atom_to_binary(K), V} || {K, V} <- Also]))#{
+        <<"from">> => to_bin(Get(from, DefFrom)),
+        <<"to">> => case recipients(Get(to, <<>>)) of [] -> <<>>; [One] -> One; Many -> Many end,
+        <<"subject">> => to_bin(Get(subject, <<>>)),
+        <<"text">> => to_bin(Get(text, <<>>)),
+        <<"html">> => to_bin(Get(html, <<>>))
     }.
+
+recipients(Key, Message) -> recipients(maps:get(Key, Message, <<>>)).
+
+%% (a list of numbers is a text)
+recipients([A | _] = Many) when not is_integer(A) -> [to_bin(M) || M <- Many];
+recipients(One) -> [T || T <- [to_bin(One)], T =/= <<>>].
 
 to_bin(undefined) -> <<>>;
 to_bin(B) when is_binary(B) -> B;

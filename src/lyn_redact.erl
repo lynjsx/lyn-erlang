@@ -223,7 +223,7 @@ statement(Sql, Secrets) ->
 %% the request, or are a password hash; and texts whose column the statement doesn't tell (`INSERT INTO users VALUES (?)`)
 -spec bindings(binary(), [term()], secrets()) -> [term()].
 bindings(Sql, Bindings, Secrets) ->
-    Read = lyn_sql_columns:of_placeholders(Sql),
+    Read = lyn_sql_columns:of_placeholders(Sql, length(Bindings)),
     [begin
          Columns = case Read of #{N := Cs} -> Cs; _ -> [unknown] end,
          Hidden = lists:any(fun(unknown) -> not (is_number(V) orelse is_boolean(V) orelse V =:= null orelse V =:= undefined);

@@ -67,19 +67,18 @@ run(["make:crud", Table | Rest]) ->
     cmd_make_crud(Table, parse_opts(Rest));
 run(["queue:work" | Rest]) ->
     cmd_queue_work(parse_opts(Rest));
-run(["schedule:run" | _]) ->
-    Cfg = lyn_config:load_file(caller_cwd()),
-    _ = lyn_project:load(Cfg),
-    lyn_activity:keep_in(Cfg),
+run(["schedule:run" | Rest]) ->
+    _ = app(parse_opts(Rest)),
     Res = lyn_schedule:run_due(),
-    io:format("Executed ~p scheduled tasks~n", [length(Res)]);
-run(["schedule:work" | _]) ->
-    Cfg = lyn_config:load_file(caller_cwd()),
-    _ = lyn_project:load(Cfg),
-    lyn_activity:keep_in(Cfg),
+    Failed = [io:format(standard_error, "~ts failed: ~ts~n", [N, lyn_mask:reason(C, R)]) || {error, N, {C, R}} <- Res],
+    io:format("Executed ~p scheduled tasks~n", [length(Res) - length(Failed)]),
+    Failed =:= [] orelse halt(1);
+run(["schedule:work" | Rest]) ->
+    _ = app(parse_opts(Rest)),
     lyn_schedule:work();
-run(["services:start" | _]) ->
-    Cfg = lyn_config:load_file(caller_cwd()),
+run(["services:start" | Rest]) ->
+    Opts = parse_opts(Rest),
+    Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
     {ok, Started} = lyn_service:start_all(Cfg),
     maps:foreach(fun(K, #{url := U}) -> io:format("[lyn-service] ~ts -> ~ts~n", [K, U]) end, Started),
     timer:sleep(infinity);
@@ -428,10 +427,15 @@ cmd_make_crud(Model, Opts) ->
     end.
 
 cmd_queue_work(Opts) ->
+    _ = app(Opts),
+    lyn_queue:work(Opts).
+
+%% The app in the folder that was named, or in this one
+app(Opts) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
     _ = lyn_project:load(Cfg),
     lyn_activity:keep_in(Cfg),
-    lyn_queue:work(Opts).
+    Cfg.
 
 parse_opts(Args) ->
     parse_opts(Args, #{}).

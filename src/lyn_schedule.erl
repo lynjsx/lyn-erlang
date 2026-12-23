@@ -45,15 +45,18 @@ clear() ->
 tasks() ->
     lists:sort(fun(#{order := A}, #{order := B}) -> A =< B end, [V || {_K, V} <- lyn_state:list_global(?NS)]).
 
+%% What became of each task that is due, and of each whose expression can't be read
+-spec run_due() -> [{ok, binary()} | {error, binary(), {atom(), term()}}].
 run_due() ->
     run_due(calendar:universal_time()).
 
 run_due(DateTime) ->
     lists:filtermap(
-        fun(#{cron := Expr} = Task) ->
-            case matches_cron(Expr, DateTime) of
-                false -> false;
-                true ->
+        fun(#{name := Name, cron := Expr} = Task) ->
+            case parse(Expr) of
+                {error, Why} -> {true, {error, Name, {error, {invalid_schedule, Why}}}};
+                {ok, Fields} ->
+                    due(Fields, DateTime) andalso
                     case run_task(Task, fun(_) -> ok end) of
                         skipped -> false;
                         {_Status, _Ms, _Error, Result} -> {true, Result}
@@ -79,11 +82,14 @@ run_now(Name, Locked) ->
             end
     end.
 
-run_task(#{without_overlapping := false} = Task, _) -> run(Task);
+run_task(#{without_overlapping := false} = Task, _) -> ended(Task, run(Task));
 run_task(#{name := Name, lock_ttl := Ttl} = Task, Locked) ->
     try acquire_lock(Name, Ttl) of
         false -> skipped;
-        Until -> try _ = Locked(Until), run(Task) after release_lock(Name, Until) end
+        Until ->
+            Run = try _ = Locked(Until), run(Task) after release_lock(Name, Until) end,
+            %% (whoever sees that it ended can start it again)
+            ended(Task, Run)
     catch
         %% (the database is down: the other tasks still get their turn)
         error:Reason -> {failed, null, lyn_mask:reason(error, Reason), {error, Name, {error, Reason}}}
@@ -93,13 +99,15 @@ run(#{name := Name, fun_ref := Fun}) ->
     Mark = lyn_activity:run_started(lyn_activity:task_key(Name)),
     T0 = erlang:monotonic_time(microsecond),
     {Pid, Ref} = spawn_monitor(fun() ->
-        exit({?MODULE, try Fun(), ok catch Class:Reason -> {Class, Reason} end})
+        exit({?MODULE, try lyn_db:ended(Fun), ok catch Class:Reason -> {Class, Reason} end})
     end),
     Ended = receive
         {'DOWN', Ref, process, Pid, {?MODULE, Result}} -> Result;
         {'DOWN', Ref, process, Pid, Why} -> {exit, Why}
     end,
-    Ms = round((erlang:monotonic_time(microsecond) - T0) / 10) / 100,
+    {Mark, round((erlang:monotonic_time(microsecond) - T0) / 10) / 100, Ended}.
+
+ended(#{name := Name}, {Mark, Ms, Ended}) ->
     {Status, Error} = case Ended of
         ok -> {ran, null};
         {C, R} -> {failed, lyn_mask:reason(C, R)}
@@ -116,7 +124,7 @@ work() ->
 work_loop(Last) ->
     Minute = erlang:system_time(second) div 60,
     [io:format(standard_error, "[lyn-schedule] ~ts failed: ~ts~n", [Name, lyn_mask:reason(C, R)])
-     || {error, Name, {C, R}} <- run_minute(Minute, Last)],
+     || {error, Name, {C, R}} <- run_minute(Minute, Last), not (is_tuple(R) andalso element(1, R) =:= invalid_schedule)],
     timer:sleep(max(20, (Minute + 1) * 60000 - erlang:system_time(millisecond))),
     work_loop(Minute).
 
@@ -127,12 +135,14 @@ run_minute(_, _) -> run_due().
 %% ---------------------------------------------------------------------------------------------
 %% Cron expressions: Min Hour Dom Month Dow, all in UTC. A day matches when the day of the month and the weekday both do.
 
-matches_cron(Expr, {{Y, Mo, D}, {H, Mi, _S}}) ->
+matches_cron(Expr, DateTime) ->
     case parse(Expr) of
-        {ok, {Mins, Hours, _, _, _} = Fields} ->
-            day_matches(Fields, {Y, Mo, D}) andalso lists:member(H, Hours) andalso lists:member(Mi, Mins);
+        {ok, Fields} -> due(Fields, DateTime);
         {error, _} -> false
     end.
+
+due({Mins, Hours, _, _, _} = Fields, {Date, {H, Mi, _S}}) ->
+    day_matches(Fields, Date) andalso lists:member(H, Hours) andalso lists:member(Mi, Mins).
 
 day_matches({_, _, Doms, Months, Dows}, {Y, Mo, D}) ->
     lists:member(Mo, Months) andalso lists:member(D, Doms) andalso
@@ -210,15 +220,20 @@ part(Part, Min, Max) ->
         {match, [<<"*">>, _, _, Step]} -> lists:seq(Min, Max, step(Step));
         {match, [_, From, To, Step]} ->
             A = binary_to_integer(From),
-            B = case To of <<>> -> A; _ -> binary_to_integer(To) end,
-            (A >= Min andalso B =< Max) orelse throw(["\"", Part, "\" is outside ", integer_to_binary(Min), "-", integer_to_binary(Max)]),
+            %% (5/15: from 5 on)
+            B = case {To, Step} of {<<>>, <<>>} -> A; {<<>>, _} -> Max; _ -> binary_to_integer(To) end,
+            (A >= Min andalso A =< Max andalso B =< Max) orelse throw(["\"", Part, "\" is outside ", integer_to_binary(Min), "-", integer_to_binary(Max)]),
             A =< B orelse throw(["\"", Part, "\" ends before it starts"]),
             lists:seq(A, B, step(Step));
         nomatch -> throw(["\"", Part, "\" isn't a number, a range such as ", integer_to_binary(Min), "-", integer_to_binary(Max), ", * or */5"])
     end.
 
 step(<<>>) -> 1;
-step(Digits) -> max(1, binary_to_integer(Digits)).
+step(Digits) ->
+    case binary_to_integer(Digits) of
+        0 -> throw(["\"/", Digits, "\" is no step: the smallest is 1"]);
+        N -> N
+    end.
 
 %% ---------------------------------------------------------------------------------------------
 %% The lock against overlapping: a row with the time it is void. That time is also whose it is.

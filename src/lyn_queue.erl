@@ -190,15 +190,17 @@ run_next(Queue0) ->
     end.
 
 execute_job(Id, JobName, Payload, Attempts, MaxAtt) ->
-    case lyn_state:get_global(queue_handlers, JobName) of
+    case handler(JobName) of
         undefined ->
             fail_job(Id, <<"No handler registered for job ", JobName/binary>>, null, Attempts, MaxAtt);
         Fun ->
             try
-                Res = case erlang:fun_info(Fun, arity) of
-                    {arity, 2} -> Fun(Payload, Id);
-                    _ -> Fun(Payload)
-                end,
+                Res = lyn_db:ended(fun() ->
+                    case erlang:fun_info(Fun, arity) of
+                        {arity, 2} -> Fun(Payload, Id);
+                        _ -> Fun(Payload)
+                    end
+                end),
                 case held(Id, Attempts, <<"status = 'completed', progress = 100">>, []) of
                     true ->
                         lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"completed">>, <<"progress">> => 100}),
@@ -214,12 +216,20 @@ execute_job(Id, JobName, Payload, Attempts, MaxAtt) ->
             end
     end.
 
+%% (lyn_mail:queue/1's own is always there: the worker is often another program than the one that wrote the mail)
+handler(JobName) ->
+    case lyn_state:get_global(queue_handlers, JobName) of
+        undefined when JobName =:= <<"lyn:mail">> -> fun lyn_mail:send_queued/1;
+        Fun -> Fun
+    end.
+
+%% (the channel says that it failed, not why: visitors may follow it, and an error can hold anything)
 fail_job(Id, Err, Trace, Attempts, MaxAtt) ->
     case Attempts >= MaxAtt of
         true ->
             case held(Id, Attempts, <<"status = 'failed', last_error = ?, last_trace = ?">>, [Err, Trace]) of
                 true ->
-                    lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"failed">>, <<"error">> => Err}),
+                    lyn_live:publish(<<"job:", (integer_to_binary(Id))/binary>>, #{<<"id">> => Id, <<"status">> => <<"failed">>, <<"error">> => <<"The job failed">>}),
                     {failed, Id, Err};
                 false ->
                     {taken_over, Id}

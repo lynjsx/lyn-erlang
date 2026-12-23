@@ -8,6 +8,9 @@
 %% How long a query may run is decided in that program, which stops it (`query_ms` in start_link/1, 30 seconds unless
 %% set). This process always waits for the answer: if it gave up first, the late one would answer the next query,
 %% and one visitor would get another one's rows.
+%%
+%% A transaction that somebody begins in SQL (`BEGIN`) is theirs like one of begin_tx/2: the others wait, and it is
+%% taken back when their process ends. leave_open/1 tells whether the caller still has one.
 
 -export([
     start_link/1, start/1,
@@ -16,6 +19,7 @@
     read/4,
     begin_tx/2,
     finish_tx/2,
+    leave_open/1,
     close/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
 ]).
@@ -25,6 +29,7 @@
 -define(OP_QUERY, 3).
 -define(OP_CLOSE, 4).
 -define(OP_READ, 5).
+-define(OP_IDLE, 6).
 
 -define(TYPE_NULL, 0).
 -define(TYPE_INT, 1).
@@ -34,6 +39,8 @@
 
 -define(MAX_WAIT, 30000).
 -define(QUERY_MS, 30000).
+%% (SQLITE_IOERR)
+-define(GONE, 10).
 
 start_link(Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
@@ -43,7 +50,7 @@ start(Opts) when is_map(Opts) ->
     gen_server:start(?MODULE, Opts, []).
 
 exec_raw(Pid, Sql) ->
-    gen_server:call(Pid, {{exec_raw, to_bin(Sql)}, self()}, infinity).
+    ask(Pid, {{exec_raw, to_bin(Sql)}, self()}).
 
 query(Pid, Sql) ->
     query(Pid, Sql, []).
@@ -52,18 +59,30 @@ query(Pid, Sql) ->
 %% stop the connection that everyone uses
 query(Pid, Sql, Bindings) ->
     Values = [encode_binding(B) || B <- Bindings],
-    gen_server:call(Pid, {{query, to_bin(Sql), length(Values), Values}, self()}, infinity).
+    ask(Pid, {{query, to_bin(Sql), length(Values), Values}, self()}).
 
 %% One statement that only reads: SQLite refuses it if it writes. The first `Keep` rows, how many there are in all
 %% (`changes`), and an error when it runs longer than `Ms`.
 read(Pid, Sql, Keep, Ms) ->
-    gen_server:call(Pid, {{read, to_bin(Sql), Keep, Ms}, self()}, infinity).
+    ask(Pid, {{read, to_bin(Sql), Keep, Ms}, self()}).
 
 begin_tx(Pid, Sql) ->
-    gen_server:call(Pid, {{begin_tx, to_bin(Sql)}, self()}, infinity).
+    ask(Pid, {{begin_tx, to_bin(Sql)}, self()}).
 
 finish_tx(Pid, Sql) ->
-    gen_server:call(Pid, {{finish_tx, to_bin(Sql)}, self()}, infinity).
+    ask(Pid, {{finish_tx, to_bin(Sql)}, self()}).
+
+%% Takes back the transaction that this process began in SQL and never ended: was there one?
+-spec leave_open(pid()) -> boolean().
+leave_open(Pid) ->
+    ask(Pid, {leave_open, self()}) =:= {ok, true}.
+
+%% (the program may have ended, and this process with it: that is an error of the database like any other. The reason
+%% of such an exit holds the values of the query.)
+ask(Pid, Request) ->
+    try gen_server:call(Pid, Request, infinity)
+    catch exit:_ -> {error, {?GONE, <<"The connection to the database was lost">>}}
+    end.
 
 close(Pid) ->
     case is_process_alive(Pid) of
@@ -74,6 +93,8 @@ close(Pid) ->
     end.
 
 init(Opts) ->
+    %% (a program that was killed ends its port with a signal, on some systems instead of an exit status)
+    _ = process_flag(trap_exit, true),
     Path = to_bin(maps:get(path, Opts, <<":memory:">>)),
     Wal = case maps:get(wal, Opts, Path =/= <<":memory:">>) of true -> 1; false -> 0 end,
     case Path of
@@ -97,12 +118,19 @@ handle_call(close, _From, #{port := Port} = State) ->
     _ = send_and_recv(Port, <<?OP_CLOSE>>),
     safe_close_port(Port),
     {stop, normal, ok, State};
+handle_call({leave_open, Pid}, From, #{owner := {Pid, Mon, sql}} = State) ->
+    _ = demonitor(Mon, [flush]),
+    State1 = tell(raw_frame(<<"ROLLBACK">>), State),
+    gen_server:reply(From, {ok, true}),
+    next(State1#{owner => undefined});
+handle_call({leave_open, _}, _From, State) ->
+    {reply, {ok, false}, State};
 handle_call({Request, CallerPid}, From, #{owner := Owner} = State) ->
     case may_run(Owner, CallerPid) of
         true ->
             {Reply, State1} = run_op(Request, CallerPid, State),
             gen_server:reply(From, Reply),
-            {noreply, drain_waiting(State1)};
+            next(State1);
         false ->
             Ref = make_ref(),
             Timer = erlang:send_after(?MAX_WAIT, self(), {waited_too_long, Ref}),
@@ -113,9 +141,13 @@ handle_call({Request, CallerPid}, From, #{owner := Owner} = State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({'DOWN', MonRef, process, Pid, _Reason}, #{owner := {Pid, MonRef}, port := Port} = State) ->
-    _ = send_and_recv(Port, raw_frame(<<"ROLLBACK">>)),
-    {noreply, drain_waiting(State#{owner => undefined})};
+handle_info({'DOWN', MonRef, process, Pid, _Reason}, #{owner := {Pid, MonRef, _}} = State) ->
+    next((tell(raw_frame(<<"ROLLBACK">>), State))#{owner => undefined});
+%% The program ended: so does this process, and the next query opens the database again
+handle_info({Port, {exit_status, _}}, #{port := Port} = State) ->
+    {stop, normal, State};
+handle_info({'EXIT', Port, _}, #{port := Port} = State) ->
+    {stop, normal, State};
 handle_info({waited_too_long, Ref}, #{waiting := Q} = State) ->
     {Late, Keep} = lists:partition(fun(Item) -> element(1, Item) =:= Ref end, queue:to_list(Q)),
     lists:foreach(
@@ -133,7 +165,18 @@ terminate(_Reason, #{port := Port}) ->
     ok.
 
 may_run(undefined, _Pid) -> true;
-may_run({OwnerPid, _Mon}, Pid) -> OwnerPid =:= Pid.
+may_run({OwnerPid, _Mon, _}, Pid) -> OwnerPid =:= Pid.
+
+tell(Frame, #{port := Port} = State) ->
+    _ = send_and_recv(Port, Frame),
+    State.
+
+%% What waits gets its turn. Without the program there is nothing to wait for: everybody is told, by the exit.
+next(#{port := Port} = State) ->
+    case erlang:port_info(Port) of
+        undefined -> {stop, normal, State};
+        _ -> {noreply, drain_waiting(State)}
+    end.
 
 drain_waiting(#{owner := undefined, waiting := Q} = State) ->
     case queue:out(Q) of
@@ -148,23 +191,24 @@ drain_waiting(#{owner := undefined, waiting := Q} = State) ->
 drain_waiting(State) ->
     State.
 
-run_op({exec_raw, Sql}, _Pid, #{port := Port} = State) ->
-    {send_and_recv(Port, raw_frame(Sql)), State};
-run_op({query, Sql, Count, Values}, _Pid, #{port := Port, query_ms := Ms} = State) ->
+run_op({exec_raw, Sql}, Pid, #{port := Port} = State) ->
+    {send_and_recv(Port, raw_frame(Sql)), owned(Sql, Pid, State)};
+run_op({query, Sql, Count, Values}, Pid, #{port := Port, query_ms := Ms} = State) ->
     Frame = iolist_to_binary([
         <<?OP_QUERY, Ms:32/big-unsigned, (byte_size(Sql)):32/big-unsigned>>,
         Sql,
         <<Count:32/big-unsigned>>,
         Values
     ]),
-    {send_and_recv(Port, Frame), State};
-run_op({read, Sql, Keep, Ms}, _Pid, #{port := Port} = State) ->
-    {send_and_recv(Port, <<?OP_READ, Keep:32/big-unsigned, Ms:32/big-unsigned, (byte_size(Sql)):32/big-unsigned, Sql/binary>>), State};
+    {send_and_recv(Port, Frame), owned(Sql, Pid, State)};
+run_op({read, Sql, Keep, Ms}, Pid, #{port := Port} = State) ->
+    %% (to SQLite, BEGIN only reads)
+    {send_and_recv(Port, <<?OP_READ, Keep:32/big-unsigned, Ms:32/big-unsigned, (byte_size(Sql)):32/big-unsigned, Sql/binary>>), owned(Sql, Pid, State)};
 run_op({begin_tx, Sql}, Pid, #{port := Port, owner := undefined} = State) ->
     case send_and_recv(Port, raw_frame(Sql)) of
         {ok, _} = Ok ->
             Mon = monitor(process, Pid),
-            {Ok, State#{owner => {Pid, Mon}}};
+            {Ok, State#{owner => {Pid, Mon, lyn}}};
         Err ->
             {Err, State}
     end;
@@ -175,24 +219,42 @@ run_op({finish_tx, Sql}, _Pid, #{port := Port, owner := Owner} = State) ->
     ShouldRelease = Owner =/= undefined andalso (element(1, Reply) =:= ok orelse Sql =/= <<"COMMIT">>),
     case ShouldRelease of
         true ->
-            {_, Mon} = Owner,
+            {_, Mon, _} = Owner,
             demonitor(Mon, [flush]),
             {Reply, State#{owner => undefined}};
         false ->
             {Reply, State}
     end.
 
+%% After a statement that may have begun or ended a transaction: whose it is now
+owned(_, _, #{owner := {_, _, lyn}} = State) -> State;
+owned(Sql, Pid, #{port := Port, owner := Owner} = State) ->
+    case re:run(Sql, <<"\\b(?:BEGIN|SAVEPOINT|COMMIT|END|ROLLBACK|RELEASE)\\b">>, [caseless, {capture, none}]) of
+        nomatch -> State;
+        match ->
+            case {send_and_recv(Port, <<?OP_IDLE>>), Owner} of
+                {{ok, #{changes := 0}}, undefined} -> State#{owner => {Pid, monitor(process, Pid), sql}};
+                {{ok, #{changes := 1}}, {_, Mon, sql}} -> _ = demonitor(Mon, [flush]), State#{owner => undefined};
+                _ -> State
+            end
+    end.
+
 raw_frame(Sql) ->
     <<?OP_EXEC_RAW, (byte_size(Sql)):32/big-unsigned, Sql/binary>>.
 
 send_and_recv(Port, Frame) ->
-    port_command(Port, Frame),
-    receive
-        {Port, {data, Resp}} ->
-            decode_response(Resp);
-        {Port, {exit_status, Status}} ->
-            {error, {Status, iolist_to_binary(io_lib:format("SQLite port exited with status ~p", [Status]))}}
+    try port_command(Port, Frame) of
+        true ->
+            receive
+                {Port, {data, Resp}} ->
+                    decode_response(Resp);
+                {Port, {exit_status, _}} -> gone();
+                {'EXIT', Port, _} -> gone()
+            end
+    catch error:badarg -> gone()
     end.
+
+gone() -> {error, {?GONE, <<"The database's program ended">>}}.
 
 encode_binding(undefined) -> <<?TYPE_NULL>>;
 encode_binding(nil) -> <<?TYPE_NULL>>;

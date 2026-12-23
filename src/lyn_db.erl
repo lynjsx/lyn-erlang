@@ -7,6 +7,8 @@
 %%   - Query profiling integration (`lyn_profiler`)
 %%   - Optional named connections & multi-driver adapter hook
 
+-include("lyn.hrl").
+
 -export([
     connect/1, connect/2,
     close/0, close/1,
@@ -20,7 +22,8 @@
     exec_raw/1, exec_raw/2,
     insert_get_id/2,
     transaction/1, transaction/2,
-    after_commit/1,
+    after_commit/1, after_commit/2,
+    left_open/0, ended/1,
     tables/0, tables/1,
     columns/1, columns/2,
     table/1
@@ -67,14 +70,23 @@ close(Name) ->
 
 connection() -> connection(default).
 connection(Name) ->
-    case lyn_state:get_global(?NS, Name) of
-        Pid when is_pid(Pid) ->
-            case is_process_alive(Pid) of
-                true -> Pid;
-                false -> auto_connect(Name)
+    case lyn_state:get_req({tx_pid, Name}) of
+        undefined ->
+            case lyn_state:get_global(?NS, Name) of
+                Pid when is_pid(Pid) ->
+                    case is_process_alive(Pid) of
+                        true -> Pid;
+                        false -> auto_connect(Name)
+                    end;
+                _ ->
+                    auto_connect(Name)
             end;
-        _ ->
-            auto_connect(Name)
+        %% In a transaction it is the connection that this began on. On another one the rest would be kept, whatever
+        %% becomes of the first part.
+        Pid ->
+            is_process_alive(Pid) orelse
+                error({sql_error, 10, <<"The connection to the database was lost during a transaction: nothing of the transaction was kept">>, <<"transaction">>}),
+            Pid
     end.
 
 %% The names of the app's connections: the default (when there is a database to look at), then the others by name
@@ -93,19 +105,16 @@ registered(Text) ->
         [] -> error
     end.
 
-%% Is there a database to look at: a connection, or the project's database file (opening it would create it)
+%% Is there a database to look at: a connection, or the project's database file (opening it would create it). One that
+%% can't be opened, or whose program ended, is there: it is tried again, and the error says what is wrong.
 is_connected() ->
-    case lyn_state:get_global(?NS, default) of
-        Pid when is_pid(Pid) -> is_process_alive(Pid);
-        _ ->
-            case lyn_state:get_global(?NS, {path, default}) of
-                undefined ->
-                    case lyn_project:current() of
-                        #{config := Cfg} -> filelib:is_regular(lyn_config:resolve_path(Cfg, element(9, Cfg)));
-                        _ -> false
-                    end;
-                _ -> true
-            end
+    case lyn_state:get_global(?NS, {path, default}) of
+        undefined ->
+            case lyn_project:current() of
+                #{config := #lyn_config{db_path = Db} = Cfg} -> file:read_file_info(lyn_config:resolve_path(Cfg, Db)) =/= {error, enoent};
+                _ -> false
+            end;
+        _ -> true
     end.
 
 auto_connect(Name) ->
@@ -127,8 +136,8 @@ open_again(Name) ->
         undefined when Name =/= default -> error({sql_error, 14, <<"No connection is called \"", (to_text(Name))/binary, "\": connect it first">>, <<"open">>});
         undefined ->
             case lyn_project:current() of
-                #{config := Cfg} ->
-                    lyn_config:resolve_path(Cfg, element(9, Cfg));
+                #{config := #lyn_config{db_path = Db} = Cfg} ->
+                    lyn_config:resolve_path(Cfg, Db);
                 _ ->
                     <<":memory:">>
             end;
@@ -145,13 +154,17 @@ query(Sql, Bindings) -> query(default, Sql, Bindings).
 query(ConnName, Sql0, Bindings) ->
     Sql = to_bin(Sql0),
     Pid = connection(ConnName),
-    track_sql_tables(Sql, read),
+    track_sql_tables(Sql),
     Start = erlang:monotonic_time(microsecond),
     Res = lyn_sqlite_port:query(Pid, Sql, Bindings),
     Dur = erlang:monotonic_time(microsecond) - Start,
+    may_begin(ConnName, Sql),
     lyn_profiler:record_sql(ConnName, Sql, Bindings, Dur, case Res of {ok, #{rows := Rs}} -> length(Rs); _ -> 0 end),
     case Res of
-        {ok, #{rows := Rows}} -> Rows;
+        {ok, #{rows := Rows}} ->
+            %% (INSERT ... RETURNING)
+            notify_write_tables(ConnName, Sql),
+            Rows;
         {error, {Code, Msg}} -> error({sql_error, Code, Msg, Sql})
     end.
 
@@ -170,7 +183,9 @@ read(Sql, Keep, Ms) -> read(default, Sql, Keep, Ms).
 -spec read(term(), iodata(), non_neg_integer(), pos_integer()) -> #{rows := [map()], count := non_neg_integer()}.
 read(ConnName, Sql0, Keep, Ms) ->
     Sql = to_bin(Sql0),
-    case lyn_sqlite_port:read(connection(ConnName), Sql, Keep, Ms) of
+    Res = lyn_sqlite_port:read(connection(ConnName), Sql, Keep, Ms),
+    may_begin(ConnName, Sql),
+    case Res of
         {ok, #{rows := Rows, changes := Count}} -> #{rows => Rows, count => Count};
         {error, {Code, Msg}} -> error({sql_error, Code, Msg, Sql})
     end.
@@ -183,10 +198,11 @@ execute(ConnName, Sql0, Bindings) ->
     Start = erlang:monotonic_time(microsecond),
     Res = lyn_sqlite_port:query(Pid, Sql, Bindings),
     Dur = erlang:monotonic_time(microsecond) - Start,
+    may_begin(ConnName, Sql),
     lyn_profiler:record_sql(ConnName, Sql, Bindings, Dur, case Res of {ok, #{changes := Ch}} -> Ch; _ -> 0 end),
     case Res of
         {ok, #{changes := Changes, last_insert_rowid := LastId}} ->
-            notify_write_tables(Sql),
+            notify_write_tables(ConnName, Sql),
             #{changes => Changes, last_insert_rowid => LastId};
         {error, {Code, Msg}} ->
             error({sql_error, Code, Msg, Sql})
@@ -200,9 +216,11 @@ exec_raw(Sql) -> exec_raw(default, Sql).
 exec_raw(ConnName, Sql0) ->
     Sql = to_bin(Sql0),
     Pid = connection(ConnName),
-    case lyn_sqlite_port:exec_raw(Pid, Sql) of
+    Res = lyn_sqlite_port:exec_raw(Pid, Sql),
+    may_begin(ConnName, Sql),
+    case Res of
         {ok, _} ->
-            notify_write_tables(Sql),
+            notify_write_tables(ConnName, Sql),
             ok;
         {error, {Code, Msg}} ->
             error({sql_error, Code, Msg, Sql})
@@ -212,58 +230,98 @@ exec_raw(ConnName, Sql0) ->
 transaction(Fun) -> transaction(default, Fun).
 transaction(ConnName, Fun) when is_function(Fun, 0) ->
     Pid = connection(ConnName),
-    Depth = lyn_state:get_req({tx_depth, ConnName}, 0),
-    case Depth of
+    case lyn_state:get_req({tx_depth, ConnName}, 0) of
         0 ->
             case lyn_sqlite_port:begin_tx(Pid, <<"BEGIN IMMEDIATE">>) of
-                {ok, _} ->
-                    lyn_state:put_req({tx_depth, ConnName}, 1),
-                    lyn_state:put_req({tx_hooks, ConnName}, []),
-                    try
-                        Result = Fun(),
-                        {ok, _} = lyn_sqlite_port:finish_tx(Pid, <<"COMMIT">>),
-                        Hooks = lists:reverse(lyn_state:get_req({tx_hooks, ConnName}, [])),
-                        lyn_state:put_req({tx_depth, ConnName}, 0),
-                        lyn_state:delete_req({tx_hooks, ConnName}),
-                        lists:foreach(fun(H) -> H() end, Hooks),
-                        Result
-                    catch
-                        Class:Reason:Stack ->
-                            _ = lyn_sqlite_port:finish_tx(Pid, <<"ROLLBACK">>),
-                            lyn_state:put_req({tx_depth, ConnName}, 0),
-                            lyn_state:delete_req({tx_hooks, ConnName}),
-                            erlang:raise(Class, Reason, Stack)
-                    end;
-                {error, Err} ->
-                    error({tx_begin_failed, Err})
-            end;
+                {ok, _} -> ok;
+                {error, Err} -> error({tx_begin_failed, Err})
+            end,
+            lyn_state:put_req({tx_pid, ConnName}, Pid),
+            lyn_state:put_req({tx_depth, ConnName}, 1),
+            lyn_state:put_req({tx_hooks, ConnName}, []),
+            lyn_state:put_req(tx_open, [ConnName | lyn_state:get_req(tx_open, [])]),
+            {Result, Hooks} = try
+                R = Fun(),
+                done(lyn_sqlite_port:finish_tx(Pid, <<"COMMIT">>), <<"COMMIT">>),
+                {R, lists:reverse(lyn_state:get_req({tx_hooks, ConnName}, []))}
+            catch
+                Class:Reason:Stack ->
+                    %% (whatever comes of it: what the caller has to know is the first error)
+                    _ = lyn_sqlite_port:finish_tx(Pid, <<"ROLLBACK">>),
+                    erlang:raise(Class, Reason, Stack)
+            after
+                lists:foreach(fun lyn_state:delete_req/1, [{tx_pid, ConnName}, {tx_depth, ConnName}, {tx_hooks, ConnName}]),
+                lyn_state:put_req(tx_open, lists:delete(ConnName, lyn_state:get_req(tx_open, [])))
+            end,
+            lists:foreach(fun(H) -> H() end, Hooks),
+            Result;
         N ->
             Sp = <<"sp_", (integer_to_binary(N))/binary>>,
-            {ok, _} = lyn_sqlite_port:exec_raw(Pid, <<"SAVEPOINT ", Sp/binary>>),
+            Save = <<"SAVEPOINT ", Sp/binary>>,
+            done(lyn_sqlite_port:exec_raw(Pid, Save), Save),
+            Before = lyn_state:get_req({tx_hooks, ConnName}, []),
             lyn_state:put_req({tx_depth, ConnName}, N + 1),
             try
                 Result = Fun(),
-                {ok, _} = lyn_sqlite_port:exec_raw(Pid, <<"RELEASE SAVEPOINT ", Sp/binary>>),
-                lyn_state:put_req({tx_depth, ConnName}, N),
+                Release = <<"RELEASE ", Save/binary>>,
+                done(lyn_sqlite_port:exec_raw(Pid, Release), Release),
                 Result
             catch
                 Class:Reason:Stack ->
-                    _ = lyn_sqlite_port:exec_raw(Pid, <<"ROLLBACK TO SAVEPOINT ", Sp/binary>>),
-                    _ = lyn_sqlite_port:exec_raw(Pid, <<"RELEASE SAVEPOINT ", Sp/binary>>),
-                    lyn_state:put_req({tx_depth, ConnName}, N),
+                    _ = lyn_sqlite_port:exec_raw(Pid, <<"ROLLBACK TO ", Save/binary>>),
+                    _ = lyn_sqlite_port:exec_raw(Pid, <<"RELEASE ", Save/binary>>),
+                    %% (what was to happen after the part that is taken back doesn't)
+                    lyn_state:put_req({tx_hooks, ConnName}, Before),
                     erlang:raise(Class, Reason, Stack)
+            after
+                lyn_state:put_req({tx_depth, ConnName}, N)
             end
     end.
 
-after_commit(Fun) when is_function(Fun, 0) ->
-    case lyn_state:get_req({tx_depth, default}, 0) of
+done({ok, _}, _) -> ok;
+done({error, {Code, Msg}}, Sql) -> error({sql_error, Code, Msg, Sql}).
+
+%% Runs when the transaction that was begun last is done, and never when it is taken back; at once without one
+after_commit(Fun) ->
+    case lyn_state:get_req(tx_open, []) of
+        [Conn | _] -> after_commit(Conn, Fun);
+        [] -> after_commit(default, Fun)
+    end.
+
+%% ...of the transaction on this connection
+after_commit(ConnName, Fun) when is_function(Fun, 0) ->
+    case lyn_state:get_req({tx_depth, ConnName}, 0) of
         0 ->
             Fun(),
             ok;
         _ ->
-            Hooks = lyn_state:get_req({tx_hooks, default}, []),
-            lyn_state:put_req({tx_hooks, default}, [Fun | Hooks]),
+            Hooks = lyn_state:get_req({tx_hooks, ConnName}, []),
+            lyn_state:put_req({tx_hooks, ConnName}, [Fun | Hooks]),
             ok
+    end.
+
+%% (asked for at the end, and only when there was such a statement: the answer takes a word with the connection)
+may_begin(ConnName, Sql) ->
+    case re:run(Sql, <<"\\b(?:BEGIN|SAVEPOINT)\\b">>, [caseless, {capture, none}]) of
+        nomatch -> ok;
+        match -> lyn_state:put_req(may_have_begun, lists:usort([ConnName | lyn_state:get_req(may_have_begun, [])]))
+    end.
+
+%% The connections on which this process began a transaction in SQL (`BEGIN`) and never ended it. It is taken back:
+%% nobody else could write until this process ends, and then all of it would be gone. For the end of a request, a job, a
+%% task and a statement of Studio's SQL Runner.
+-spec left_open() -> [term()].
+left_open() ->
+    Names = lyn_state:get_req(may_have_begun, []),
+    lyn_state:delete_req(may_have_begun),
+    [Name || Name <- Names, Pid <- [lyn_state:get_global(?NS, Name)], is_pid(Pid), lyn_sqlite_port:leave_open(Pid)].
+
+%% What Fun gives; an error when it leaves such a transaction open
+ended(Fun) ->
+    Result = try Fun() catch Class:Reason:Stack -> _ = left_open(), erlang:raise(Class, Reason, Stack) end,
+    case left_open() of
+        [] -> Result;
+        _ -> error({sql_error, 1, <<"A transaction was begun (BEGIN) and never ended: it was taken back. lyn_db:transaction/1 ends its own.">>, <<"BEGIN">>})
     end.
 
 tables() -> tables(default).
@@ -276,21 +334,17 @@ columns(ConnName, Table0) ->
     Table = safe_ident(Table0),
     query(ConnName, <<"PRAGMA table_info(\"", Table/binary, "\")">>, []).
 
-track_sql_tables(Sql, read) ->
-    case re:run(Sql, <<"\\b(?:FROM|JOIN)\\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?">>, [global, caseless, {capture, [1], binary}]) of
-        {match, Matches} ->
-            lists:foreach(fun([T]) -> lyn_live:record_read(<<"table:", (string:lowercase(T))/binary>>) end, Matches);
-        nomatch -> ok
-    end.
+track_sql_tables(Sql) ->
+    [lyn_live:record_read(<<"table:", T/binary>>) || T <- lyn_sql_columns:tables(Sql, read)],
+    ok.
 
-notify_write_tables(Sql) ->
-    case re:run(Sql, <<"\\b(?:INTO|UPDATE|DELETE\\s+FROM|TABLE)\\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?">>, [global, caseless, {capture, [1], binary}]) of
-        {match, Matches} ->
-            Tables = lists:usort([string:lowercase(T) || [T] <- Matches]),
-            after_commit(fun() ->
+notify_write_tables(ConnName, Sql) ->
+    case lyn_sql_columns:tables(Sql, write) of
+        [] -> ok;
+        Tables ->
+            after_commit(ConnName, fun() ->
                 lists:foreach(fun(T) -> lyn_live:publish(<<"table:", T/binary>>, #{<<"table">> => T}) end, Tables)
-            end);
-        nomatch -> ok
+            end)
     end.
 
 safe_ident(Name) ->

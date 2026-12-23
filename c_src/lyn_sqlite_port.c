@@ -22,6 +22,7 @@
 #define OP_QUERY    3
 #define OP_CLOSE    4
 #define OP_READ     5
+#define OP_IDLE     6
 
 /* The most bytes of rows that a read keeps */
 #define MAX_READ_BYTES (32u * 1024 * 1024)
@@ -791,6 +792,17 @@ int main(int argc, char **argv) {
             handle_query(db, req + 1, len - 1);
         } else if (op == OP_READ) {
             handle_read(db, req + 1, len - 1);
+        } else if (op == OP_IDLE) {
+            /* Is no transaction open? 1 or 0, as the number of changes */
+            Buf out;
+            buf_init(&out);
+            buf_u8(&out, 0);
+            buf_u32(&out, 0);
+            buf_u32(&out, 0);
+            buf_i64(&out, db ? sqlite3_get_autocommit(db) : 1);
+            buf_i64(&out, 0);
+            send_frame(&out);
+            buf_free(&out);
         } else if (op == OP_CLOSE) {
             if (db) {
                 sqlite3_close(db);

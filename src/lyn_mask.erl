@@ -33,6 +33,7 @@ reason(Term) -> message(unicode:characters_to_binary(io_lib:format("~0tP", [with
 -spec reason(error | exit | throw, term()) -> binary().
 reason(_, {sql_error, _, _, _} = Reason) -> reason(Reason);
 reason(_, {tx_begin_failed, _} = Reason) -> reason(Reason);
+reason(_, {invalid_schedule, Why}) -> message(Why);
 %% (the class is no user and what follows no password, so it comes after the masking)
 reason(Class, Reason) -> cut(<<(atom_to_binary(Class))/binary, $:, (reason(Reason))/binary>>, ?MESSAGE_CHARS).
 

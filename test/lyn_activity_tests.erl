@@ -320,18 +320,25 @@ cron_test() ->
         {<<"@daily">>, "2026-12-23T00:00:00Z", "2026-12-24T00:00:00Z"}, {<<"@midnight">>, "2026-12-23T00:00:00Z", "2026-12-24T00:00:00Z"},
         {<<"@hourly">>, "2026-12-23T00:00:00Z", "2026-12-23T01:00:00Z"}, {<<"@every_minute">>, "2026-12-23T00:00:00Z", "2026-12-23T00:01:00Z"},
         {<<" 5  4 * * * ">>, "2026-12-23T00:00:00Z", "2026-12-23T04:05:00Z"}, {"0 9 * * 1-5", "2026-12-25T09:00:00Z", "2026-12-28T09:00:00Z"},
-        {<<"*/0 * * * *">>, "2026-12-23T00:00:00Z", "2026-12-23T00:01:00Z"}, {<<"nonsense">>, "2026-12-23T00:00:00Z", none}
+        {<<"*/0 * * * *">>, "2026-12-23T00:00:00Z", none}, {<<"5/15 * * * *">>, "2026-12-23T00:06:00Z", "2026-12-23T00:20:00Z"}, {<<"nonsense">>, "2026-12-23T00:00:00Z", none}
     ]],
     %% The scheduler runs it in the minute that was announced, and in no other
     Sunday = {{2026, 12, 27}, {0, 0, 30}},
     [?assert(lyn_schedule:matches_cron(E, Sunday)) || E <- [<<"0 0 * * 7">>, <<"0 0 * * 0">>, <<"@weekly">>, <<"0 0 27 12 *">>]],
     [?assertNot(lyn_schedule:matches_cron(E, Sunday)) || E <- [<<"0 0 * * 1-6">>, <<"1 0 * * 7">>, <<"0 0 26 12 7">>, <<"0 0 * 11 *">>, <<"0 0 * * SUN">>, <<>>]],
+    %% ...the first one in which it is due, looked for minute by minute
+    From0 = At("2027-02-27T22:58:30Z"),
+    [begin
+         Search = fun Search(T) -> case lyn_schedule:matches_cron(E, calendar:system_time_to_universal_time(T, second)) of true -> T; false -> Search(T + 60) end end,
+         ?assertEqual({E, Search((From0 div 60 + 1) * 60)}, {E, lyn_schedule:next_run(E, From0)})
+     end || E <- [<<"* * * * *">>, <<"58,59 22 * * *">>, <<"7/20 */5 * * *">>, <<"0 0 1 * *">>, <<"30 12 * 3 1-3">>, <<"0 0 31 * *">>, <<"15 3 1-7 * 1">>, <<"@weekly">>]],
     %% What is wrong with one that never runs
     [?assertEqual({E, Why}, {E, lyn_schedule:problem(E)}) || {E, Why} <- [
         {<<"0 3 * *">>, <<"\"0 3 * *\" isn't a cron expression of five fields (minute, hour, day, month, weekday)">>},
         {<<"60 * * * *">>, <<"\"60\" is outside 0-59">>}, {<<"* * 0 * *">>, <<"\"0\" is outside 1-31">>}, {<<"* * * * 8">>, <<"\"8\" is outside 0-7">>},
         {<<"5-3 * * * *">>, <<"\"5-3\" ends before it starts">>}, {<<", * * * *">>, <<"\",\" names nothing">>},
-        {<<"* * * MON *">>, <<"\"MON\" isn't a number, a range such as 1-12, * or */5">>}, {<<"*/15 * * * *">>, undefined}]].
+        {<<"* * * MON *">>, <<"\"MON\" isn't a number, a range such as 1-12, * or */5">>}, {<<"*/15 * * * *">>, undefined}, {<<"*/0 * * * *">>, <<"\"/0\" is no step: the smallest is 1">>},
+        {<<"70/5 * * * *">>, <<"\"70/5\" is outside 0-59">>}, {<<"5/15 * * * *">>, undefined}]].
 
 %% One that can't be read, one that crashes and one that is killed: the others get their turn, and the caller goes on
 one_bad_task_test() ->
@@ -340,7 +347,7 @@ one_bad_task_test() ->
         [lyn_schedule:register(N, E, F, #{without_overlapping => false}) || {N, E, F} <- [
             {<<"a">>, <<"* * * * */x">>, fun() -> Me ! a end}, {<<"b">>, <<"* * * * *">>, fun() -> exit(self(), kill) end},
             {<<"c">>, <<"* * * * *">>, fun() -> error(<<"password=S3cret">>) end}, {<<"d">>, <<"* * * * *">>, fun() -> Me ! d end}]],
-        ?assertMatch([{error, <<"b">>, {exit, killed}}, {error, <<"c">>, {error, _}}, {ok, <<"d">>}], lyn_schedule:run_due()),
+        ?assertMatch([{error, <<"a">>, {error, {invalid_schedule, _}}}, {error, <<"b">>, {exit, killed}}, {error, <<"c">>, {error, _}}, {ok, <<"d">>}], lyn_schedule:run_due()),
         ?assertEqual(d, receive X -> X after 0 -> none end),
         #{<<"tasks">> := [A, B, Cc, D]} = json(get(C, <<"schedules">>)),
         ?assertMatch({#{<<"problem">> := <<"\"*/x\" isn't", _/binary>>, <<"nextRun">> := null, <<"lastRun">> := null}, #{<<"lastRun">> := #{<<"status">> := <<"failed">>}},
@@ -365,7 +372,7 @@ loop_test() ->
             ?assertEqual([], [Again || {messages, L} <- [process_info(self(), messages)], {c, Minute1} = Again <- L, Minute1 =:= Minute]),
             ?assert(is_process_alive(Pid)),
             ?assertEqual([], lyn_schedule:run_minute(Minute, Minute)),
-            ?assertMatch([{error, <<"b">>, _}, {ok, <<"c">>}], lyn_schedule:run_minute(Minute + 1, Minute))
+            ?assertMatch([{error, <<"a">>, {error, {invalid_schedule, _}}}, {error, <<"b">>, _}, {ok, <<"c">>}], lyn_schedule:run_minute(Minute + 1, Minute))
         after
             exit(Pid, kill),
             receive {'DOWN', Ref, process, Pid, _} -> ok end

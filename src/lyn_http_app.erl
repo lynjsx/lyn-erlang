@@ -58,6 +58,7 @@ handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
             _ -> lyn_pipeline:run(Cfg#lyn_config.middlewares, Req1, fun(R) -> dispatch(R, Project) end)
         end
     end),
+    [logger:error("Lyn: ~ts began a transaction (BEGIN) and never ended it: it was taken back", [Req1#lyn_req.path]) || _ <- lyn_db:left_open()],
     Res1 = lyn_auth:persist_request_session(Req1, Res0, OrigSid, Cfg),
     Res2 = lyn_response:with_security_headers(Res1, Req1#lyn_req.scheme, Cfg),
     lyn_profiler:finish_request(Req1, Res2),
