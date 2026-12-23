@@ -232,12 +232,14 @@ page_cases(Node, Dir, #{<<"studio">> := Studio} = Answers) ->
     %% They know a library by lyn-php's address and a component by a name that Erlang writes small, and the
     %% first mail is one that stayed in memory
     #{<<"mail">> := #{<<"messages">> := [Mail | Mails]} = Kept, <<"graph">> := #{<<"components">> := Components} = Graph} = Studio,
-    [Library | _] = [V || {<<"ui/remote?", _/binary>>, V} <- maps:to_list(Studio)],
-    Named = Studio#{<<"mail">> := Kept#{<<"messages">> := [Mail#{<<"transport">> := <<"memory">>} | Mails]},
+    [{Other, Library}] = [{K, V} || {<<"ui/remote?", _/binary>> = K, V} <- maps:to_list(Studio)],
+    Named = (maps:remove(Other, Studio))#{<<"mail">> := Kept#{<<"messages">> := [Mail#{<<"transport">> := <<"memory">>} | Mails]},
                     <<"ui/remote?repo=lynjsx/php-components&branch=main">> => Library,
                     <<"graph">> := Graph#{<<"components">> := [case C of #{<<"name">> := <<"card">>} -> C#{<<"name">> := <<"Card">>}; _ -> C end || C <- Components]}},
     File = filename:join(Dir, "cases.json"),
-    ok = file:write_file(File, lyn_json:encode(Answers#{<<"studio">> := Named})),
+    %% (where they don't say which of several answers they want, they take the first one: the same in every Erlang)
+    Sorted = fun(Actions) -> [${, lists:join($,, [[lyn_json:encode(A), $:, lyn_json:encode(V)] || {A, V} <- lists:sort(maps:to_list(Actions))]), $}] end,
+    ok = file:write_file(File, ["{\"studio\":", Sorted(Named), ",\"admin\":", Sorted(maps:get(<<"admin">>, Answers)), $}]),
     Port = erlang:open_port({spawn_executable, Node}, [{args, ["test/pages.js", "priv/ui", File]}, exit_status, binary]),
     {_, Out} = finished(Port, <<>>),
     Cases = [lyn_json:decode(L) || L <- binary:split(Out, <<"\n">>, [global]), L =/= <<>>],
