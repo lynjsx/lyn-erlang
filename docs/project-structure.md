@@ -153,7 +153,8 @@ What behaves differently from version 0.2:
 - **Text typed before the page's script starts** stays, and the component gets it. A `<textarea>` that starts with an empty
   line keeps that line.
 - **Two layouts or two 404 pages in one folder** are an error; one of them was used, and it wasn't said which.
-- **Redirects** are written in ASCII: `/č` goes out as `/%C4%8D`.
+- **Redirects** are written in ASCII: `/č` goes out as `/%C4%8D`. `lyn_response:redirect/1` refuses an address with a
+  space in front.
 - **Schedules**: weekday `7` is Sunday, as `0` is (it never matched). A task that fails, or an expression that can't be read,
   no longer stops the other tasks. A lock against overlapping is only given back by the run that took it.
 - **Redis**: the user and password in the address are sent to the server. (They weren't: a server that asks for them refused
