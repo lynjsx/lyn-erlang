@@ -219,8 +219,8 @@ overview(_Req, #{config := Cfg} = Project) ->
     Router = maps:get(router, Project),
     Entries = lyn_profiler:entries(),
     Errors = length([E || E <- Entries, maps:get(<<"status">>, E, 200) >= 500 orelse maps:get(<<"error">>, E, null) =/= null]),
-    Connected = lyn_db:is_connected(),
-    Tables = case Connected of true -> safe(fun lyn_db:tables/0, []); false -> [] end,
+    %% (a database that can't be read is one that isn't connected: the page shows the rest)
+    Tables = case lyn_db:is_connected() of true -> safe(fun lyn_db:tables/0, unreadable); false -> unreadable end,
     RefreshMs = (erlang:monotonic_time(microsecond) - T0) / 1000,
     json(#{
         <<"root">> => Cfg#lyn_config.root,
@@ -232,9 +232,9 @@ overview(_Req, #{config := Cfg} = Project) ->
         <<"pagesCount">> => length(lyn_router:all_pages(Router)),
         <<"endpointsCount">> => length(lyn_router:all_endpoints(Router)),
         <<"serverFunctionsCount">> => length(server_functions()),
-        <<"dbConnected">> => Connected,
-        <<"dbDriver">> => case Connected of true -> <<"sqlite">>; false -> null end,
-        <<"tablesCount">> => length(Tables),
+        <<"dbConnected">> => is_list(Tables),
+        <<"dbDriver">> => case is_list(Tables) orelse lyn_db:is_connected() orelse lyn_config:names_database(Cfg) of true -> <<"sqlite">>; false -> null end,
+        <<"tablesCount">> => case Tables of unreadable -> 0; _ -> length(Tables) end,
         <<"recentRequests">> => length(Entries),
         <<"recentErrors">> => Errors,
         <<"lastCompile">> => lyn_profiler:last_compile(),
@@ -425,13 +425,15 @@ env_reveal(Req, _Project) ->
 
 need_db() -> need_db(default).
 
-need_db(default) -> lyn_db:is_connected() orelse lyn_dev_json:refuse(400, <<"Database is not connected">>);
+need_db(default) -> lyn_db:is_connected() orelse not_connected();
 need_db(_) -> true.
 
-%% A query or a migration opens lyn.json's database (making the file), as the app's first query would
-open_db(default, #lyn_config{db_path = Path} = Cfg) ->
-    lyn_db:is_connected() orelse begin {ok, _} = lyn_db:connect(lyn_config:resolve_path(Cfg, Path)), true end;
-open_db(_, _) -> true.
+%% A statement or a migration may be the app's first, which makes the file of the database that its settings name. The
+%% built-in name of the file is none that the app chose: nothing is made for it.
+need_named_db(default, Cfg) -> lyn_db:is_connected() orelse lyn_config:names_database(Cfg) orelse not_connected();
+need_named_db(_, _) -> true.
+
+not_connected() -> lyn_dev_json:refuse(400, <<"Database is not connected">>).
 
 %% The connection that a request names in its query or body, by the names the app's connections have
 connection(Fields) ->
@@ -482,7 +484,8 @@ db_rows(#lyn_req{query = Q}, _Project) ->
     need_db(Conn),
     Table = maps:get(<<"table">>, Q, <<>>),
     lists:member(Table, lyn_db:tables(Conn)) orelse lyn_dev_json:refuse(404, <<"Unknown table">>),
-    Page = max(1, int(maps:get(<<"page">>, Q, <<"1">>), 1)),
+    %% (SQLite's numbers end at 2^63: a page behind the last one is empty, whatever its number)
+    Page = max(1, min(1000000000000, int(maps:get(<<"page">>, Q, <<"1">>), 1))),
     PerPage = max(1, min(100, int(maps:get(<<"perPage">>, Q, <<"25">>), 25))),
     Total = count(Conn, Table),
     Last = max(1, (Total + PerPage - 1) div PerPage),
@@ -493,10 +496,10 @@ db_rows(#lyn_req{query = Q}, _Project) ->
 db_query(Req, #{config := Cfg}) ->
     Body = lyn_dev_json:body(Req),
     Conn = connection(Body),
+    need_named_db(Conn, Cfg),
     Sql = lyn_dev_json:trimmed(<<"sql">>, Body),
     AllowWrite = lyn_dev_json:flag(<<"allowWrite">>, Body),
     Sql =:= <<>> andalso lyn_dev_json:refuse(400, <<"SQL query is required">>),
-    open_db(Conn, Cfg),
     T0 = erlang:monotonic_time(microsecond),
     Ms = fun() -> round((erlang:monotonic_time(microsecond) - T0) / 10) / 100 end,
     case lyn_sql_guard:problem(Sql) of
@@ -510,9 +513,19 @@ db_query(Req, #{config := Cfg}) ->
             json(#{<<"type">> => <<"statement">>, <<"affected">> => Affected, <<"durationMs">> => Ms()})
     end.
 
+%% What the database says of a statement is a 500 (its message, masked), also when it can't be read at all. A statement
+%% that leaves a transaction open is taken back.
 run_sql(Fun) ->
-    try lyn_db:ended(Fun)
-    catch error:{sql_error, _Code, _Msg, _} = Why -> lyn_dev_json:refuse(400, lyn_mask:reason(Why))
+    try Fun() of
+        Result ->
+            lyn_db:left_open() =:= [] orelse
+                lyn_dev_json:refuse(422, <<"This began a transaction and didn't end it, so it was taken back: write to the database in one statement">>),
+            Result
+    catch
+        %% (a mistake in what the developer typed isn't one for the server's log)
+        error:{sql_error, _, _, _} = Why ->
+            _ = lyn_db:left_open(),
+            lyn_dev_json:refuse(500, lyn_mask:reason(Why))
     end.
 
 migrations_dir(Cfg) -> lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir).
@@ -544,15 +557,15 @@ migrations(#lyn_req{query = Q}, #{config := Cfg}) ->
 
 migrations_run(Req, #{config := Cfg}) ->
     Conn = connection(lyn_dev_json:body(Req)),
+    need_named_db(Conn, Cfg),
     need_runnable(Conn, Cfg),
-    open_db(Conn, Cfg),
     #{applied := Applied} = lyn_migrator:migrate(Conn, migrations_dir(Cfg)),
     json(#{<<"ok">> => true, <<"applied">> => Applied, <<"migrations">> => migration_status(Conn, Cfg)}).
 
 migrations_rollback(Req, #{config := Cfg}) ->
     Conn = connection(lyn_dev_json:body(Req)),
-    need_runnable(Conn, Cfg),
     need_db(Conn),
+    need_runnable(Conn, Cfg),
     #{rolled_back := Rolled} = lyn_migrator:rollback(Conn, migrations_dir(Cfg), 1),
     json(#{<<"ok">> => true, <<"rolledBack">> => Rolled, <<"migrations">> => migration_status(Conn, Cfg)}).
 
@@ -611,8 +624,8 @@ schedules(_Req, #{config := Cfg}) ->
                            end || #{name := Name, cron := Cron, description := Description} <- lyn_schedule:tasks()]}).
 
 schedules_run(Req, #{config := Cfg}) ->
-    Id = lyn_dev_json:id(lyn_dev_json:body(Req)),
-    Id =:= null andalso lyn_dev_json:refuse(400, <<"An id is required">>),
+    Id = lyn_dev_json:text(<<"id">>, lyn_dev_json:body(Req)),
+    string:trim(Id) =:= <<>> andalso lyn_dev_json:refuse(400, <<"An id is required">>),
     case [N || #{name := N} <- lyn_schedule:tasks(), lyn_dev_json:same_id(N, Id)] of
         [] -> error_json(<<"No task has this id">>, 404);
         [Name | _] ->

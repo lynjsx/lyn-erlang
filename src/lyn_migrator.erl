@@ -8,7 +8,7 @@
     ensure_table/0,
     migrate/1, migrate/2,
     rollback/1, rollback/2, rollback/3,
-    status/1, ran/1, names/1, portable/1,
+    status/1, ran/1, names/1, portable/1, file_name/1,
     fresh/1
 ]).
 
@@ -53,7 +53,7 @@ do_migrate(Conn, DirOrList) ->
     Batch = next_batch(Conn),
     Applied = lists:filter(
         fun(#{name := Name} = M) ->
-            lyn_db:transaction(Conn, fun() ->
+            named(Name, fun() -> lyn_db:transaction(Conn, fun() ->
                 case lyn_db:query(Conn, <<"SELECT id FROM lyn_migrations WHERE name = ?">>, [Name]) of
                     [] ->
                         run(Conn, up, M),
@@ -61,11 +61,17 @@ do_migrate(Conn, DirOrList) ->
                         true;
                     _ -> false
                 end
-            end)
+            end) end)
         end,
         Pending
     ),
     #{batch => Batch, applied => [N || #{name := N} <- Applied]}.
+
+%% An error of a migration says which one it was
+named(Name, Fun) ->
+    try Fun()
+    catch Class:Reason:Stack -> erlang:raise(error, {migration_failed, Name, Class, Reason}, Stack)
+    end.
 
 %% (a `.sql` file's statements name the connection; an Erlang function is only ever run for the default one)
 run(Conn, up, #{up_sql := Sql}) -> lyn_db:exec_raw(Conn, Sql);
@@ -91,10 +97,10 @@ do_rollback(Conn, DirOrList, Steps) ->
             Rows = lyn_db:query(Conn, <<"SELECT name FROM lyn_migrations WHERE batch = ? ORDER BY id DESC">>, [B]),
             lists:map(
                 fun(#{<<"name">> := Name}) ->
-                    lyn_db:transaction(Conn, fun() ->
+                    named(Name, fun() -> lyn_db:transaction(Conn, fun() ->
                         run(Conn, down, maps:get(Name, ByName, #{down_sql => <<>>})),
                         lyn_db:execute(Conn, <<"DELETE FROM lyn_migrations WHERE name = ?">>, [Name])
-                    end),
+                    end) end),
                     Name
                 end,
                 Rows
@@ -124,6 +130,12 @@ ran(Conn) ->
         [] -> [];
         _ -> lyn_db:query(Conn, <<"SELECT name, batch, ran_at FROM lyn_migrations ORDER BY id">>, [])
     end.
+
+%% The file of a new migration: they run in the order of their names, so all are called after the time in the same way
+-spec file_name(iodata()) -> string().
+file_name(Name) ->
+    {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
+    lists:flatten(io_lib:format("~4..0B_~2..0B_~2..0B_~2..0B~2..0B~2..0B_~ts.sql", [Y, Mo, D, H, Mi, S, Name])).
 
 %% The names of a folder's migrations, in order, without compiling or reading them
 -spec names(binary() | string()) -> [binary()].
@@ -175,7 +187,12 @@ sql_file_migration(Path) ->
 
 erl_file_migration(Path) ->
     Name = unicode:characters_to_binary(filename:basename(Path)),
-    {ok, Mod, Bin} = compile:file(Path, [binary, return_errors, nowarn_unused_vars]),
+    {Mod, Bin} = case compile:file(Path, [binary, return_errors, nowarn_unused_vars]) of
+        {ok, M, B} -> {M, B};
+        {error, [{_, [{Loc, By, Why} | _]} | _], _} ->
+            Line = case Loc of {L, _} -> [integer_to_binary(L), ": "]; L when is_integer(L) -> [integer_to_binary(L), ": "]; none -> [] end,
+            error({migration_failed, Name, compile, iolist_to_binary(["line ", Line, unicode:characters_to_binary(By:format_error(Why))])})
+    end,
     _ = code:purge(Mod),
     {module, Mod} = code:load_binary(Mod, Path, Bin),
     #{

@@ -99,10 +99,10 @@ hooks_of_two_connections_test() ->
             lyn_live:subscribe(self(), [<<"table:o">>]),
             lyn_db:transaction(lost_other, fun() ->
                 lyn_db:execute(lost_other, <<"INSERT INTO \"main\".\"O\" VALUES (1)">>, []),
-                ?assertEqual(none, receive M -> M after 50 -> none end)
+                ?assertEqual(none, receive {lyn_live_event, _} = M -> M after 50 -> none end)
             end),
-            ?assertNotEqual(none, receive M2 -> M2 after 2000 -> none end)
-        after lyn_db:close(lost_other) end
+            ?assertNotEqual(none, receive {lyn_live_event, _} = M2 -> M2 after 2000 -> none end)
+        after lyn_live:unsubscribe(self()), lyn_db:close(lost_other) end
     end).
 
 %% BEGIN in SQL: others wait, and it ends with what began it
@@ -173,7 +173,8 @@ left_open_by_a_visitor_test() ->
                                                         #{headers => #{<<"x-lyn-studio">> => <<"1">>}}),
             {S, maps:get(<<"error">>, lyn_json:decode(B), none)}
         end,
-        ?assertMatch({_, <<"A transaction was begun", _/binary>>}, Run(<<"begin">>, true)),
+        ?assertMatch({422, <<"This began a transaction", _/binary>>}, Run(<<"begin">>, true)),
+        ?assertMatch({500, <<"no such table", _/binary>>}, Run(<<"select * from nix">>, false)),
         add(3),
         ?assertEqual([2, 3], all())
     after
@@ -219,7 +220,7 @@ queued_mail_is_tried_again_test() ->
             ?assertMatch(#{<<"to">> := [<<"a@x.example">>, <<"b@x.example">>], <<"from">> := <<"me@x.example">>, <<"headers">> := #{<<"X-Tag">> := <<"one">>}}, lists:last(lyn_mail:sent())),
             ok = lyn_mail:assert_sent("b@x.example"),
             ?assertError(mail_not_sent, lyn_mail:assert_sent(<<"c@x.example">>))
-        after lyn_mail:unfake() end
+        after lyn_mail:unfake(), lyn_live:unsubscribe(self()) end
     end).
 
 %% Who follows a job learns that it failed, not why
@@ -231,6 +232,7 @@ a_failed_job_tells_no_secret_test() ->
         {failed, Id, _} = lyn_queue:run_next(),
         All = fun All() -> receive M -> [M | All()] after 200 -> [] end end,
         Event = unicode:characters_to_binary(io_lib:format("~0tp", [All()])),
+        lyn_live:unsubscribe(self()),
         ?assertMatch({{_, _}, nomatch}, {binary:match(Event, <<"The job failed">>), binary:match(Event, <<"S3cret">>)})
     end).
 
@@ -303,3 +305,144 @@ body(S, Acc) ->
         nomatch -> more(S, Acc)
     end.
 more(S, Acc) -> {ok, More} = gen_tcp:recv(S, 0, 5000), body(S, <<Acc/binary, More/binary>>).
+
+%% ---------------------------------------------------------------------------------------------
+%% Starting an app
+
+project(Files, Fun) ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Dir = lyn_test:tmp_dir("lost_start"),
+    [begin P = filename:join(Dir, F), ok = filelib:ensure_dir(P), ok = file:write_file(P, T) end || {F, T} <- Files],
+    Current = lyn_state:get_global(project, current),
+    lyn_state:delete_global(project, current),
+    lyn_state:clear_req(),
+    lyn_db:close(),
+    try Fun(Dir) after
+        lyn_db:close(), lyn_state:clear_req(), file:del_dir_r(Dir),
+        case Current of undefined -> lyn_state:delete_global(project, current); _ -> lyn_state:put_global(project, current, Current) end
+    end.
+
+%% What bootstrap.erl writes before anything is connected is in the database that lyn.json names
+bootstrap_uses_the_apps_database_test() ->
+    Boot = <<"-module(lost_boot).\n-export([init/1]).\ninit(_) ->\n    lyn_db:execute(<<\"CREATE TABLE IF NOT EXISTS made (n INTEGER)\">>),\n    lyn_db:execute(<<\"INSERT INTO made VALUES (1)\">>).\n">>,
+    project([{"lyn.json", <<"{\"database\": \"data/own.sqlite\", \"bootstrap\": \"app/start.erl\"}">>}, {"app/start.erl", Boot}], fun(Dir) ->
+        _ = lyn_test:new(Dir),
+        ?assert(filelib:is_regular(filename:join([Dir, "data", "own.sqlite"]))),
+        lyn_db:close(),
+        _ = lyn_test:new(Dir),
+        ?assertEqual([#{<<"n">> => 2}], lyn_db:query(<<"SELECT COUNT(*) AS n FROM made">>)),
+        ?assertEqual(undefined, lyn_state:get_global(project, starting))
+    end).
+
+%% An .env that is there and can't be read: the app would start with other settings
+unreadable_env_test() ->
+    project([{"lyn.json", <<"{}">>}, {".env/not-a-file", <<>>}], fun(Dir) ->
+        try lyn_config:load_file(Dir), ?assert(false)
+        catch error:{lyn_config_error, Why} -> ?assertEqual(match, re:run(Why, <<"^can.t read .*/\\.env: ">>, [{capture, none}]))
+        end
+    end).
+
+%% Which migration failed, and why, without the values of a secret
+failing_migration_test() ->
+    Files = [{"lyn.json", <<"{\"database\": \"app.sqlite\"}">>},
+             {"database/migrations/2026_01_01_000000_good.sql", <<"CREATE TABLE a (n INTEGER);\n-- down\nDROP TABLE gone;">>},
+             {"database/migrations/2026_01_02_000000_bad.erl", <<"-module(lost_bad).\n-export([up/0]).\nup() -> lyn_db:execute(<<\"INSERT INTO a VALUES (1)\">>), error(<<\"password=S3cret\">>).\n">>}],
+    project(Files, fun(Dir) ->
+        _ = lyn_test:new(Dir),
+        Mig = filename:join([Dir, "database", "migrations"]),
+        Said = fun(F) -> try F(), none catch C:R -> lyn_mask:reason(C, R) end end,
+        ?assertEqual(<<"Migration 2026_01_02_000000_bad.erl failed: error:password=••••••••"/utf8>>, Said(fun() -> lyn_migrator:migrate(Mig) end)),
+        %% (what ran before it stays, of it nothing does)
+        ?assertEqual([], lyn_db:query(<<"SELECT * FROM a">>)),
+        ?assertEqual("Migration 2026_01_01_000000_good.sql failed: no such table: gone", unicode:characters_to_list(Said(fun() -> lyn_migrator:rollback(Mig) end))),
+        ?assertMatch([#{<<"name">> := <<"2026_01_01_000000_good.sql">>}], lyn_migrator:ran(default)),
+        ok = file:write_file(filename:join(Mig, "2026_01_02_000000_bad.erl"), <<"-module(lost_bad).\n-export([up/0]).\nup() -> X.\n">>),
+        ?assertEqual("Migration 2026_01_02_000000_bad.erl failed: line 3: variable 'X' is unbound", unicode:characters_to_list(Said(fun() -> lyn_migrator:migrate(Mig) end))),
+        %% New ones come after those there are, whichever command made them
+        ?assertMatch({match, _}, re:run(lyn_migrator:file_name("x"), "^20\\d\\d_\\d\\d_\\d\\d_\\d{6}_x\\.sql$"))
+    end).
+
+%% ---------------------------------------------------------------------------------------------
+%% A database that can't be read isn't an empty one
+
+%% The Admin Console asks for a sign-in when the app has accounts. While nobody can say, nobody gets in; what needs no
+%% accounts goes on
+console_stays_closed_test() ->
+    Files = fun(Db, Boot) -> [{"lyn.json", lyn_json:encode(#{<<"database">> => Db})}, {"ui/a.lyne", <<"-page(\"/\").\na() -> <p>a</p>.\n">>},
+                              {"garbage.sqlite", binary:copy(<<"not a database ">>, 100)}, {"app/bootstrap.erl", Boot}] end,
+    None = <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> ok.\n">>,
+    Local = fun(H) -> #{headers => maps:merge(#{<<"host">> => <<"localhost">>, <<"x-lyn-admin">> => <<"1">>, <<"content-type">> => <<"application/json">>}, H)} end,
+    Call = fun(C, M, Path, Body) -> lyn_test:dispatch(C, M, <<"/_lyn/admin", Path/binary>>, lyn_json:encode(Body), Local(#{})) end,
+    Page = fun(C, Path) -> lyn_test:dispatch(C, <<"GET">>, <<"/_lyn/admin", Path/binary>>, <<>>, #{headers => #{<<"host">> => <<"localhost">>, <<"accept">> => <<"text/html">>}}) end,
+    SignIn = #{<<"email">> => <<"ann@x.example">>, <<"password">> => <<"long-enough">>},
+    [project(Files(Db, None), fun(Dir) ->
+        C = lyn_test:new(Dir),
+        [begin
+             #{status := S, body := B} = Call(C, M, P, SignIn#{<<"id">> => 1}),
+             ?assertEqual({Db, P, 503}, {Db, P, S}),
+             #{<<"ok">> := false, <<"error">> := <<"The database can't be reached", _/binary>> = Why} = lyn_json:decode(B),
+             ?assertEqual(nomatch, re:run(Why, <<"unable|not a database|sqlite">>))
+         end || {M, P} <- [{<<"GET">>, <<"/api/schema">>}, {<<"POST">>, <<"/api/invoke">>}, {<<"GET">>, <<"/api/rbac">>}, {<<"POST">>, <<"/api/login">>}, {<<"POST">>, <<"/api/dev-login">>}]],
+        #{status := 403, body := Html} = Page(C, <<>>),
+        ?assertMatch({_, _}, binary:match(Html, <<"be reached">>)),
+        ?assertEqual(nomatch, re:run(Html, <<"unable to open|not a database">>)),
+        ?assertMatch(#{status := 200}, Page(C, <<"/login">>)),
+        lyn_admin:configure(#{allowed_hosts => [<<"app.test">>]}),
+        ?assertMatch(#{status := 200}, lyn_test:dispatch(C, <<"GET">>, <<"/_lyn/admin/login">>, <<>>, #{headers => #{<<"host">> => <<"app.test">>}})),
+        %% Studio says so too, rather than that there are no accounts
+        Studio = fun(M, P, Body) -> #{status := S, body := B} = lyn_test:dispatch(C, M, <<"/_lyn/studio/api/", P/binary>>, lyn_json:encode(Body), #{headers => #{<<"x-lyn-studio">> => <<"1">>, <<"content-type">> => <<"application/json">>}}), {S, lyn_json:decode(B)} end,
+        ?assertMatch({500, #{<<"error">> := _}}, Studio(<<"GET">>, <<"impersonation">>, #{})),
+        ?assertMatch({500, #{<<"error">> := _}}, Studio(<<"POST">>, <<"impersonation/start">>, #{<<"id">> => 1})),
+        %% The app's choice to ask for no sign-in, and a password of the console's own
+        lyn_admin:configure(#{require_login => false}),
+        ?assertMatch(#{status := 200}, Page(C, <<>>)),
+        #{status := 200, body := Open} = Call(C, <<"GET">>, <<"/api/schema">>, #{}),
+        ?assertMatch(#{<<"loginAvailable">> := false, <<"user">> := null, <<"rbacSummary">> := #{<<"roles">> := 0, <<"groups">> := 0}}, lyn_json:decode(Open)),
+        lyn_admin:configure(#{}),
+        os:putenv("LYN_ADMIN_PASSWORD", "long-enough-password"),
+        try
+            ?assertMatch(#{status := 401}, Call(C, <<"GET">>, <<"/api/schema">>, #{})),
+            #{status := 200, client := C2} = Call(C, <<"POST">>, <<"/api/login">>, #{<<"email">> => <<"admin">>, <<"password">> => <<"long-enough-password">>}),
+            ?assertMatch(#{status := 200}, Call(C2, <<"GET">>, <<"/api/schema">>, #{}))
+        after os:unsetenv("LYN_ADMIN_PASSWORD") end
+    end) || Db <- [<<"ui/a.lyne/app.sqlite">>, <<"garbage.sqlite">>]],
+    %% No database yet, and one without such a table: there are no accounts
+    [project(Files(<<"new.sqlite">>, Boot), fun(Dir) ->
+        ?assertMatch(#{status := 200}, Page(lyn_test:new(Dir), <<>>))
+    end) || Boot <- [None, <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> lyn_db:execute(<<\"CREATE TABLE a (n INTEGER)\">>).\n">>]],
+    %% (SQL knows this table as `users`)
+    project(Files(<<"new.sqlite">>, <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> lyn_db:execute(<<\"CREATE TABLE Users (id INTEGER PRIMARY KEY, role TEXT)\">>).\n">>), fun(Dir) ->
+        C = lyn_test:new(Dir),
+        ?assertMatch(#{status := 401}, Call(C, <<"GET">>, <<"/api/schema">>, #{})),
+        lyn_db:execute(<<"INSERT INTO users VALUES (1, 'admin')">>),
+        ?assertMatch([#{<<"id">> := 1}], lyn_auth:accounts(5)),
+        ?assertEqual(undefined, lyn_auth:find_account(null, <<"ann@x.example">>)),
+        %% One that goes away while somebody is signed in: they stay signed in, for when it is back
+        #{status := 200, client := C2} = Call(C, <<"POST">>, <<"/api/dev-login">>, #{<<"id">> => 1}),
+        ?assertMatch(#{status := 200}, Call(C2, <<"GET">>, <<"/api/schema">>, #{})),
+        lyn_db:close(),
+        [begin ok = file:rename(filename:join(Dir, "new.sqlite" ++ E), filename:join(Dir, "kept" ++ E)) end || E <- ["", "-wal", "-shm"], filelib:is_regular(filename:join(Dir, "new.sqlite" ++ E))],
+        ok = file:make_dir(filename:join(Dir, "new.sqlite")),
+        ?assertMatch(#{status := 503}, Call(C2, <<"GET">>, <<"/api/schema">>, #{})),
+        ok = file:del_dir(filename:join(Dir, "new.sqlite")),
+        ok = file:rename(filename:join(Dir, "kept"), filename:join(Dir, "new.sqlite")),
+        ?assertMatch(#{status := 200}, Call(C2, <<"GET">>, <<"/api/schema">>, #{}))
+    end).
+
+%% A change that comes while a page is made reaches the page: its number is from before its values, those that the page's
+%% own function read and passed on too
+change_while_a_page_is_made_test() ->
+    Page = <<"-page(\"/\").\nhome() ->\n    N = lost_rows(),\n    <main><Rows /><Passed n={N} /></main>.\n\n"
+             "-rpc.\nlost_rows() ->\n    [#{<<\"n\">> := N}] = lyn_db:query(<<\"SELECT COUNT(*) AS n FROM t\">>),\n    lyn_db:execute(<<\"INSERT INTO t VALUES (1)\">>),\n    N.\n\n"
+             "-component.\nrows() ->\n    N = live(lost_rows()),\n    <b>{N}</b>.\n\n"
+             "-component.\npassed(#{<<\"n\">> := First}) ->\n    N = live(<<\"table:t\">>, First),\n    <i>{N}</i>.\n">>,
+    project([{"lyn.json", <<"{\"database\": \"app.sqlite\"}">>}, {"ui/home.lyne", Page}], fun(Dir) ->
+        C = lyn_test:new(Dir),
+        lyn_db:execute(<<"CREATE TABLE t (n INTEGER)">>),
+        Before = lyn_live:latest_cursor(),
+        #{status := 200, body := Html} = lyn_test:get(C, <<"/">>),
+        {match, Cursors} = re:run(Html, <<"\"cursor\":(\\d+)">>, [global, {capture, [1], binary}]),
+        ?assertEqual([integer_to_binary(Before)], lists:usort(lists:append(Cursors))),
+        ?assertEqual(2, length(Cursors)),
+        ?assertEqual(2, length(lyn_live:events_since([<<"table:t">>], Before)))
+    end).

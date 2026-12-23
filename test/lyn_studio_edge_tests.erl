@@ -231,7 +231,7 @@ no_database_test() ->
         ?assertMatch(#{<<"connected">> := false, <<"migrations">> := []}, json(sget(C, <<"migrations">>))),
         ?assertMatch(#{<<"connected">> := false, <<"initialized">> := false, <<"stats">> := null, <<"jobs">> := []}, json(sget(C, <<"queue">>))),
         [?assertEqual({A, 400}, {A, status(spost(C, A, #{<<"all">> => true}))}) || A <- [<<"queue/work">>, <<"queue/retry">>, <<"queue/forget">>, <<"migrations/rollback">>]],
-        ?assertMatch(#{<<"dbConnected">> := false, <<"dbDriver">> := null, <<"tablesCount">> := 0}, json(sget(C, <<"overview">>))),
+        ?assertMatch(#{<<"dbConnected">> := false, <<"dbDriver">> := <<"sqlite">>, <<"tablesCount">> := 0}, json(sget(C, <<"overview">>))),
         ?assertMatch(#{<<"tables">> := []}, json(sget(C, <<"ui/catalog">>))),
         ?assertMatch(#{<<"accounts">> := []}, json(sget(C, <<"impersonation">>)))
     end).
@@ -280,9 +280,9 @@ odd_tables_test() ->
                      json(spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT * FROM ", Quoted/binary>>}))),
         %% An SQL mistake is the database's message, not a crash
         Bad = spost(C, <<"db/query">>, #{<<"sql">> => <<"SELECT * FROM no_such_table">>}),
-        ?assertEqual(400, status(Bad)),
+        ?assertEqual(500, status(Bad)),
         ?assertMatch(<<"no such table", _/binary>>, err(Bad)),
-        ?assertEqual(400, status(spost(C, <<"db/query">>, #{<<"sql">> => <<"DELETE FROM nothing_here">>, <<"allowWrite">> => true}))),
+        ?assertEqual(500, status(spost(C, <<"db/query">>, #{<<"sql">> => <<"DELETE FROM nothing_here">>, <<"allowWrite">> => true}))),
         %% NUL: kept in a value (\u0000 in the JSON); a table name with one is no table; SQL with one isn't run
         ok = lyn_db:exec_raw(<<"CREATE TABLE nul_values (v TEXT)">>),
         _ = lyn_db:execute(<<"INSERT INTO nul_values VALUES (?)">>, [<<"a", 0, "b">>]),
@@ -678,9 +678,10 @@ odds_and_ends_test() ->
                      [Sv || #{<<"name">> := <<"ledger">>} = Sv <- maps:get(<<"services">>, json(sget(C, <<"services">>)))]),
         %% A permission named by an atom
         ?assertMatch([#{<<"attributes">> := [<<"-permission(<<\"staff_area\">>)">>]}], [P || #{<<"path">> := <<"/staff">>} = P <- Pages]),
-        %% Export: a number is text, details of another type are refused by name
-        Exported = json(spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"name">> => <<"Opened">>, <<"version">> => 1.5,
-                                                       <<"author">> => 7, <<"description">> => null})),
+        %% Export: details of another type are refused by name, a number too
+        ?assertMatch(#{status := 422}, spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"version">> => 1.5})),
+        Exported = json(spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"name">> => <<"Opened">>, <<"version">> => <<"1.5">>,
+                                                       <<"author">> => <<"7">>, <<"description">> => null})),
         %% In other letters: found where the system finds it, under the name that it has
         Shouted = spost(C, <<"ui/export">>, #{<<"file">> => <<"UI/pages/OPEN.lyne">>}),
         case file:read_file_info(filename:join(Dir, "UI/pages/OPEN.lyne")) of
@@ -704,7 +705,7 @@ odds_and_ends_test() ->
         ?assertMatch(#{<<"isImpersonating">> := false}, json(spost(C, <<"impersonation/stop">>, #{}))),
         %% Fields of the wrong type
         ?assertEqual(422, status(spost(C, <<"ui/remote/install">>, #{<<"file">> => <<"a.lyne">>, <<"repo">> => 5, <<"branch">> => true}))),
-        ?assertEqual(400, status(spost(C, <<"ui/export">>, #{<<"file">> => null, <<"name">> => 1.5}))),
+        ?assertEqual(400, status(spost(C, <<"ui/export">>, #{<<"file">> => null, <<"name">> => <<"1.5">>}))),
         %% A file that stopped compiling since the app loaded: its error, not a crash
         ok = file:write_file(filename:join(Dir, "ui/pages/open.lyne"), <<"-page(\"/open\").\nopen() -> <p>.\n">>),
         Broken = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),

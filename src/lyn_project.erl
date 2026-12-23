@@ -42,7 +42,9 @@ load_now(Cfg) ->
     lyn_component_registry:clear(),
     lyn_server_registry:clear(),
     ok = load_lib(Cfg),
-    maybe_run_bootstrap(Cfg),
+    %% (what init/1 uses, such as the database, is what this lyn.json names)
+    lyn_state:put_global(project, starting, Cfg),
+    try maybe_run_bootstrap(Cfg) after lyn_state:delete_global(project, starting) end,
     Files = find_lyne_files(Cfg),
     T0 = erlang:monotonic_time(microsecond),
     %% Everything is checked before any of it is loaded
@@ -70,8 +72,15 @@ load_now(Cfg) ->
     end,
     Project.
 
+%% The app as it was last loaded; while bootstrap.erl runs, with the settings it is started with (before the first start
+%% nothing else)
 current() ->
-    lyn_state:get_global(project, current).
+    Project = lyn_state:get_global(project, current),
+    case lyn_state:get_global(project, starting) of
+        undefined -> Project;
+        Cfg when is_map(Project) -> Project#{config => Cfg};
+        Cfg -> #{config => Cfg}
+    end.
 
 %% The project for a request: loaded again when a file has changed. Studio, the Admin Console and the stream that reloads
 %% pages answer from the last version that compiled: they are what shows what is wrong with the new one.

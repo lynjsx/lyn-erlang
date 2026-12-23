@@ -141,6 +141,37 @@ read_all(S, Acc) ->
 status(<<"HTTP/1.1 ", S:3/binary, _/binary>>) -> binary_to_integer(S);
 status(_) -> closed.
 
+%% A redirect's address goes out in ASCII: U+010A and U+012F have the low bytes of a line break and a slash. Over a real
+%% connection, in every way to make one: a page, an endpoint, a header set by hand, the account of another site.
+redirects_in_ascii_test() ->
+    Files = #{
+        "lyn.json" => <<"{}">>,
+        "ui/pages/go.lyne" => <<"-page(\"/go\").\ngo() -> lyn_page:redirect(lyn_page:query_param(<<\"next\">>)).\n">>,
+        "ui/routes.lyne" => <<"-module(ascii_routes).\n"
+                              "-route({get, \"/plain\"}).\nplain(_) -> lyn_response:redirect(lyn_page:query_param(<<\"next\">>)).\n"
+                              "-route({get, \"/hand\"}).\nhand(_) -> lyn_response:new(<<>>, 302, #{<<\"Location\">> => lyn_page:query_param(<<\"next\">>), \"x-name\" => [16#10A, 16#12F]}).\n"
+                              "-route({get, \"/away\"}).\naway(_) -> lyn_response:redirect_external([\" https://other.example/\", 16#10D, \" b\"]).\n">>
+    },
+    with_app(Files, fun(C, _) ->
+        with_server(C, fun(Cfg) -> Cfg end, fun(Port) ->
+            Go = fun(Path) ->
+                A = raw(Port, <<"GET ", Path/binary, " HTTP/1.1\r\nHost: x\r\n\r\n">>),
+                [Head | _] = binary:split(A, <<"\r\n\r\n">>),
+                {status(A), [V || L <- binary:split(Head, <<"\r\n">>, [global]), [N, V] <- [binary:split(L, <<": ">>)], string:lowercase(N) =:= <<"location">>], Head}
+            end,
+            [?assertMatch({P, N, {302, [Want], _}}, {P, N, Go(<<P/binary, "?next=", N/binary>>)})
+             || P <- [<<"/go">>, <<"/plain">>, <<"/hand">>],
+                {N, Want} <- [{<<"/%C4%AF/other.example">>, <<"/%C4%AF/other.example">>}, {<<"%C4%8D%C4%8A">>, <<"%C4%8D%C4%8A">>}, {<<"/a%20b?c=%25C4">>, <<"/a%20b?c=%C4">>}]],
+            {302, _, Hand} = Go(<<"/hand?next=/">>),
+            ?assertMatch({_, _}, binary:match(Hand, <<"x-name: ", 16#C4, 16#8A, 16#C4, 16#AF>>)),
+            ?assertMatch({302, [<<"https://other.example/%C4%8D%20b">>], _}, Go(<<"/away">>)),
+            %% Another site, however a browser would read it as one, and a second line
+            [?assertMatch({N, {500, [], _}}, {N, Go(<<"/plain?next=", N/binary>>)})
+             || N <- [<<"%20//other.example">>, <<"//other.example">>, <<"/%5Cother.example">>, <<"%09//other.example">>, <<"%01//other.example">>, <<"/a%0D%0Ax:%20y">>, <<"javascript:1">>]],
+            ?assertMatch({500, [], _}, Go(<<"/hand?next=/a%0D%0Ax:%20y">>))
+        end)
+    end).
+
 signed_in(Client, User) ->
     #{project := #{config := Cfg}} = Client,
     lyn_state:clear_req(),

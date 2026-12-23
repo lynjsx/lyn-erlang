@@ -287,7 +287,7 @@ bodies_test() ->
         [?assertEqual({A, Raw, Want}, {A, Raw, status(araw(In, <<"DELETE">>, A, Raw))})
          || {A, Raw, Want} <- [{<<"rbac/roles">>, <<"{}">>, 400}, {<<"rbac/roles">>, <<>>, 400}, {<<"rbac/groups">>, <<"{\"id\": \"x\"}">>, 422},
                                {<<"rbac/groups">>, <<"{\"id\": 0}">>, 400}, {<<"rbac/permissions">>, <<"[]">>, 400}, {<<"rbac/permissions">>, <<"{}">>, 400},
-                               {<<"rbac/permissions">>, <<"{\"key\": 5.5}">>, 200}, {<<"rbac/permissions">>, <<"{\"key\": [\"a\"]}">>, 422}]],
+                               {<<"rbac/permissions">>, <<"{\"key\": 5.5}">>, 422}, {<<"rbac/permissions">>, <<"{\"key\": [\"a\"]}">>, 422}]],
         ?assertEqual(400, status(aget(In, <<"rbac/inspect">>))),
         %% Nobody has this id: said, rather than somebody without permissions. "007" is somebody else than 7.
         [?assertEqual({U, 404, <<"No user has the id ", U/binary>>}, {U, status(R), maps:get(<<"error">>, json(R))})

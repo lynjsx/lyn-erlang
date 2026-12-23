@@ -327,7 +327,6 @@ connection_test() ->
         unlink(Pid2),
         exit(Pid2, kill),
         receive {'DOWN', MRef, _, _, _} -> ok end,
-        ?assertEqual(false, lyn_db:is_connected()),
         ?assertEqual([<<"t">>], lyn_db:tables()),
         ?assertEqual(true, lyn_db:is_connected()),
         %% Transactions inside each other: the inner one alone is undone

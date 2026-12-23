@@ -72,6 +72,10 @@ Other options: `title`, `prefix`, `allowed_hosts`, `built_in_login` (`false` sen
 `require_login`, `studio_url`. `prefix` is a path (`/manage`); with anything else the console stays at `/_lyn/admin`.
 `studio_url` is a path of this site or `http(s)://...`, or there is no link to Studio.
 
+While the database can't be reached, Lyn can't tell whether there are accounts, so the console refuses everybody, you too:
+pages with 403, the API with 503. The terminal or log has the error. What needs no accounts goes on: `LYN_ADMIN_PASSWORD`
+(or `_HASH`), a `guard`, an `authenticate` of your own, and `require_login => false`.
+
 Sign-in allows 10 tries a minute per address and 20 per 5 minutes per account from addresses that haven't signed in
 to it lately (then `429` with `Retry-After`). There is no default password. A new password, or a changed role,
 signs the session out.

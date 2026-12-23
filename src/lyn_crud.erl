@@ -124,8 +124,7 @@ label(Name) ->
 
 write_migration(Table, Fields, Cfg) ->
     Dir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
-    {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
-    Name = lists:flatten(io_lib:format("~4..0w~2..0w~2..0w_~2..0w~2..0w~2..0w_create_~ts.sql", [Y, Mo, D, H, Mi, S, Table])),
+    Name = lyn_migrator:file_name(["create_", Table]),
     Path = filename:join(Dir, Name),
     Cols = [[<<"    ">>, N, <<" ">>, sql_type(T), case R of true -> <<" NOT NULL">>; false -> <<>> end, <<",\n">>]
             || #{name := N, type := T, required := R} <- Fields],

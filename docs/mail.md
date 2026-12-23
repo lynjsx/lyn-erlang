@@ -9,7 +9,7 @@
 }).
 ```
 
-`to`, `cc`, `bcc` and `reply_to` are an address or a list of them, with or without a name: `<<"Ann <ann@example.com>">>`. With both `html` and `text`, the reader's mail program chooses. `headers` is a map of further ones (`#{<<"List-Unsubscribe">> => <<"<https://...>">>}`). Attachments aren't supported: such a message is refused with `{error, {not_supported, attachments}}`; link to [a file](storage.md) instead.
+`to`, `cc`, `bcc` and `reply_to` are an address or a list of them, with or without a name: `<<"Ann <ann@example.com>">>`. With both `html` and `text`, the reader's mail program chooses. `headers` is a map of further ones (`#{<<"List-Unsubscribe">> => <<"<https://...>">>}`). Attachments aren't supported: such a message is refused with `{error, {not_supported, attachments}}`; link to [a file](uploads-and-storage.md) instead.
 
 `lyn_mail:queue/1` gives the message to [the job queue](queue-and-schedule.md): `lyne queue:work` sends it, and tries again later when the mail server can't be reached or refuses it.
 

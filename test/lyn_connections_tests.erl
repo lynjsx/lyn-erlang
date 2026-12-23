@@ -100,7 +100,7 @@ tables_and_rows_test() ->
         ?assertMatch(#{<<"rows">> := [#{<<"n">> := 2}], <<"count">> := 1}, json(post(C, <<"db/query">>, #{<<"connection">> => <<"reports">>, <<"sql">> => <<"SELECT COUNT(*) AS n FROM sales">>}))),
         Delete = #{<<"connection">> => <<"reports">>, <<"sql">> => <<"DELETE FROM sales WHERE shop = 'A'">>},
         ?assertMatch({403, <<"Not run, because ", _/binary>>}, refusal(post(C, <<"db/query">>, Delete))),
-        ?assertMatch(#{status := 400}, post(C, <<"db/query">>, #{<<"connection">> => <<"reports">>, <<"sql">> => <<"SELECT * FROM people">>})),
+        ?assertMatch({500, <<"no such table: people">>}, refusal(post(C, <<"db/query">>, #{<<"connection">> => <<"reports">>, <<"sql">> => <<"SELECT * FROM people">>}))),
         ?assertMatch([_, _], lyn_db:query(reports, <<"SELECT * FROM sales">>, [])),
         ?assertMatch(#{<<"affected">> := 1}, json(post(C, <<"db/query">>, Delete#{<<"allowWrite">> => true}))),
         ?assertMatch([#{<<"shop">> := <<"B">>}], lyn_db:query(reports, <<"SELECT shop FROM sales">>, [])),
@@ -199,7 +199,7 @@ broken_test() ->
         {ok, _} = lyn_db:connect(broken, File),
         ?assertMatch({500, <<"file is not a database">>}, refusal(get(C, <<"db/tables?connection=broken">>))),
         ?assertMatch({500, _}, refusal(get(C, <<"db/rows?connection=broken&table=x">>))),
-        ?assertMatch(#{status := 400}, post(C, <<"db/query">>, #{<<"connection">> => <<"broken">>, <<"sql">> => <<"SELECT * FROM x">>})),
+        ?assertMatch(#{status := 500}, post(C, <<"db/query">>, #{<<"connection">> => <<"broken">>, <<"sql">> => <<"SELECT * FROM x">>})),
         %% One table of many: the others are listed
         ok = lyn_db:exec_raw(<<"CREATE VIEW ok_view AS SELECT 1 AS n">>),
         ok = lyn_db:exec_raw(<<"CREATE TABLE gone (n INTEGER); CREATE VIEW of_gone AS SELECT n FROM gone; PRAGMA legacy_alter_table = ON; DROP TABLE gone">>),
@@ -213,13 +213,52 @@ broken_default_test() ->
         File = filename:join(Dir, "broken.sqlite"),
         ok = file:write_file(File, binary:copy(<<"not a database ">>, 300)),
         {ok, _} = lyn_db:connect(File),
-        [?assertEqual({A, {500, <<"file is not a database">>}}, {A, refusal(get(C, A))}) || A <- [<<"db/tables">>, <<"db/rows?table=x">>, <<"migrations">>, <<"queue">>]],
-        [?assertEqual({A, 200}, {A, maps:get(status, get(C, A))}) || A <- [<<"overview">>, <<"routes">>, <<"graph">>, <<"services">>, <<"middlewares">>, <<"impersonation">>, <<"cache">>, <<"live">>,
+        [?assertEqual({A, {500, <<"file is not a database">>}}, {A, refusal(get(C, A))}) || A <- [<<"db/tables">>, <<"db/rows?table=x">>, <<"migrations">>, <<"queue">>, <<"impersonation">>]],
+        ?assertMatch(#{<<"dbConnected">> := false, <<"dbDriver">> := <<"sqlite">>, <<"tablesCount">> := 0}, json(get(C, <<"overview">>))),
+        ?assertEqual({500, <<"file is not a database">>}, refusal(post(C, <<"db/query">>, #{<<"sql">> => <<"SELECT 1 FROM x">>}))),
+        ?assertEqual({500, <<"file is not a database">>}, refusal(post(C, <<"impersonation/start">>, #{<<"id">> => 1}))),
+        [?assertEqual({A, 200}, {A, maps:get(status, get(C, A))}) || A <- [<<"overview">>, <<"routes">>, <<"graph">>, <<"services">>, <<"middlewares">>, <<"cache">>, <<"live">>,
                                                                              <<"schedules">>, <<"mail">>, <<"profiler">>, <<"diagnostics">>, <<"ui/catalog">>, <<"db/connections">>]],
         [?assertMatch({A, #{status := 500}}, {A, post(C, A, #{<<"all">> => true})}) || A <- [<<"queue/work">>, <<"queue/retry">>, <<"queue/forget">>, <<"migrations/run">>, <<"migrations/rollback">>]],
         Admin = fun(A) -> lyn_test:get(C, <<"/_lyn/admin/api/", A/binary>>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}) end,
-        [?assertEqual({A, 200}, {A, maps:get(status, Admin(A))}) || A <- [<<"schema">>, <<"docs">>]],
-        [?assertMatch({A, #{status := 500, json := #{<<"error">> := <<"file is not a database">>}}}, {A, Admin(A)}) || A <- [<<"rbac">>, <<"rbac/inspect?userId=1">>]]
+        %% (the console can't know who may use it: it stays closed, and says nothing of the database)
+        [?assertMatch({A, #{status := 503}}, {A, Admin(A)}) || A <- [<<"schema">>, <<"docs">>, <<"rbac">>, <<"rbac/inspect?userId=1">>]],
+        [?assertEqual({A, nomatch}, {A, binary:match(maps:get(body, Admin(A)), <<"file is not">>)}) || A <- [<<"schema">>, <<"rbac">>]]
+    end).
+
+%% An app that never chose a database: nothing makes one for it, and what needs one says so before it looks at the rest.
+%% One that names it in lyn.json has one, although its file comes with the first query.
+no_database_test() ->
+    with_app([], fun(C, Dir) ->
+        Needs = [{<<"db/query">>, #{}}, {<<"db/query">>, #{<<"sql">> => <<"SELECT 1">>}}, {<<"migrations/run">>, #{}}, {<<"migrations/rollback">>, #{}},
+                 {<<"queue/work">>, #{}}, {<<"queue/retry">>, #{}}, {<<"queue/forget">>, #{}}],
+        close_all(),
+        ok = file:delete(filename:join(Dir, "app.sqlite")),
+        ?assertMatch(#{status := 200}, post(C, <<"db/query">>, #{<<"sql">> => <<"SELECT 1">>})),
+        ok = lyn_db:close(),
+        ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
+        lyn_state:clear_req(),
+        Bare = lyn_test:new(Dir),
+        [?assertEqual({A, {400, <<"Database is not connected">>}}, {A, refusal(post(Bare, A, B))}) || {A, B} <- Needs],
+        ?assertEqual({400, <<"Database is not connected">>}, refusal(get(Bare, <<"db/rows?table=x">>))),
+        ?assertMatch(#{<<"dbConnected">> := false, <<"dbDriver">> := null, <<"tablesCount">> := 0}, json(get(Bare, <<"overview">>))),
+        ?assertNot(filelib:is_file(filename:join([Dir, "database", "app.sqlite"])))
+    end).
+
+%% A page number that SQLite can't count to is a page behind the last one
+page_number_test() ->
+    with_app([], fun(C, _) ->
+        [?assertMatch({P, #{<<"items">> := [], <<"total">> := 1, <<"hasMore">> := false}}, {P, json(get(C, <<"db/rows?table=people&page=", P/binary>>))})
+         || P <- [<<"99999999999999999999">>, <<"9223372036854775807">>, <<"2">>]],
+        ?assertMatch(#{<<"items">> := [_], <<"page">> := 1}, json(get(C, <<"db/rows?table=people&page=-5">>)))
+    end).
+
+%% A number isn't text
+text_fields_test() ->
+    with_app([], fun(C, _) ->
+        [?assertMatch({A, #{status := 422, json := #{<<"error">> := <<"\"", _/binary>>}}}, {A, post(C, A, B)})
+         || {A, B} <- [{<<"live/send">>, #{<<"channel">> => 5}}, {<<"live/send">>, #{<<"channel">> => <<"a">>, <<"payload">> => 5}}, {<<"schedules/run">>, #{<<"id">> => 5}},
+                       {<<"cache/forget">>, #{<<"key">> => 1.5}}, {<<"impersonation/start">>, #{<<"email">> => 7}}, {<<"db/query">>, #{<<"sql">> => 1}}]]
     end).
 
 %% Migrations given as functions: one without a way back is only forgotten

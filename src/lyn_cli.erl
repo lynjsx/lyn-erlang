@@ -26,7 +26,10 @@ main(Args) ->
         io:format(standard_error, "lyne: ~p error(s); nothing was started.~n", [length(Errors)]),
         halt(1);
     error:{lyn_config_error, Why} ->
-        stop("~ts", [Why])
+        stop("~ts", [Why]);
+    %% (one line: Erlang's own report of it is a long one, with a crash dump beside it)
+    Class:Reason ->
+        stop("~ts", [lyn_mask:reason(Class, Reason)])
     end.
 
 run(["help" | _]) ->
@@ -121,7 +124,7 @@ cmd_new(Dir0, Opts) ->
         <<"# LYN_DB_PATH=database/app.sqlite\n">>
     ]), [exclusive]),
     _ = file:write_file(filename:join(Dir, ".gitignore"),
-                        <<".env\n/.lyn-cache/\n/dist/\n/storage/\n/database/*.sqlite\n/database/*.sqlite-*\n">>, [exclusive]),
+                        <<".env\n/.lyn-cache/\n/dist/\n/storage/\n/database/*.sqlite\n/database/*.sqlite-*\nerl_crash.dump\n">>, [exclusive]),
     _ = file:write_file(filename:join([Dir, "database", "migrations", ".gitkeep"]), <<>>, [exclusive]),
     ok = write_new(filename:join([Dir, "app", "bootstrap.erl"]),
         <<"-module(bootstrap).\n\n"
@@ -375,9 +378,7 @@ table_columns(Table, Dir) ->
     end.
 
 cmd_make_migration(Name, Opts) ->
-    {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
-    Ts = io_lib:format("~4..0B_~2..0B_~2..0B_~2..0B~2..0B~2..0B", [Y, Mo, D, H, Mi, S]),
-    File = lists:flatten(Ts) ++ "_" ++ scaffold_name(Name) ++ ".sql",
+    File = lyn_migrator:file_name(scaffold_name(Name)),
     Path = filename:join(app_folder(#lyn_config.migrations_dir, Opts), File),
     ok = filelib:ensure_dir(Path),
     ok = write_new(Path, <<"-- up\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  name TEXT NOT NULL,\n  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE IF EXISTS items;\n">>),

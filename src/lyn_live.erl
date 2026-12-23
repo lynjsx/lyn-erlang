@@ -14,7 +14,7 @@
 -export([
     start_link/0,
     publish/2,
-    latest_cursor/0,
+    latest_cursor/0, page_starts/0, page_cursor/0,
     events_since/2,
     subscribe/2,
     unsubscribe/1,
@@ -45,6 +45,13 @@ publish(Channel0, Payload) ->
 latest_cursor() ->
     ensure_started(),
     gen_server:call(?MODULE, latest_cursor).
+
+%% The number that all live values of a page start from is taken before any of its code runs. Taken after a value was read,
+%% it would leave out a change in between, and nothing would ever tell the page of it.
+page_starts() -> lyn_state:put_req(live_from, latest_cursor()), ok.
+
+page_cursor() ->
+    case lyn_state:get_req(live_from) of undefined -> latest_cursor(); Cursor -> Cursor end.
 
 events_since(Channels, Since) ->
     ensure_started(),
@@ -182,7 +189,9 @@ handle_http(#lyn_req{query = Q, user = User} = Req, Cfg) ->
 sse_loop(Sock, Channels, Since) ->
     subscribe(self(), Channels),
     try
-        %% Flush missed events since cursor immediately
+        %% Flush missed events since cursor immediately. (The number before them: what comes while they are read is sent
+        %% after it, and a browser that has lost the connection by then asks for it again.)
+        Latest = latest_cursor(),
         Missed = events_since(Channels, Since),
         lists:foreach(
             fun(Ev) ->
@@ -190,7 +199,7 @@ sse_loop(Sock, Channels, Since) ->
             end,
             Missed
         ),
-        _ = lyn_http_server:sse_send(Sock, <<"connected">>, lyn_json:encode(#{<<"cursor">> => latest_cursor()})),
+        _ = lyn_http_server:sse_send(Sock, <<"connected">>, lyn_json:encode(#{<<"cursor">> => Latest})),
         sse_wait(Sock)
     after
         unsubscribe(self())

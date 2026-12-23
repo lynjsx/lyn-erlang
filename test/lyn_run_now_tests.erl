@@ -142,9 +142,9 @@ not_there(C, _, Dir) ->
     ?assertMatch({<<"failed">>, false, <<"The task isn't there when the app is started for it", _/binary>>}, run(C, <<"only here">>)),
     Unknown = fun(Body) -> maps:with([status, json], lyn_test:post_json(C, <<"/_lyn/studio/api/schedules/run">>, Body, ?STUDIO)) end,
     [?assertEqual({Id, #{status => 404, json => #{<<"error">> => <<"No task has this id">>}}}, {Id, Unknown(#{<<"id">> => Id})})
-     || Id <- [<<"nothing">>, <<"works\n">>, <<"../works">>, 7]],
+     || Id <- [<<"nothing">>, <<"works\n">>, <<"../works">>, <<"7">>]],
     [?assertEqual({Body, #{status => 400, json => #{<<"error">> => <<"An id is required">>}}}, {Body, Unknown(Body)}) || Body <- [#{}, #{<<"id">> => <<>>}]],
-    ?assertMatch(#{status := 422, json := #{<<"error">> := <<"\"id\" must be an id", _/binary>>}}, Unknown(#{<<"id">> => [1]})),
+    ?assertMatch(#{status := 422, json := #{<<"error">> := <<"\"id\" must be text", _/binary>>}}, Unknown(#{<<"id">> => [1]})),
     Bootstrap = filename:join(Dir, "app/bootstrap.erl"),
     ok = file:write_file(Bootstrap, <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> error({no_server, <<\"amqp://a:b/c@d@host\">>}).\n">>),
     {<<"failed">>, false, Why} = run(C, <<"works">>),
@@ -201,3 +201,13 @@ printer_test() ->
          ?assertEqual(ok, io:put_chars(P, [])),
          exit(P, kill)
      end || To <- [none, {fd, 2, 2}]].
+
+%% Nowhere to write what the program has to know: the run failed, and it says why
+no_temporary_folder_test() -> with_app(fun(C, Cfg, Dir) ->
+    Before = os:getenv("TMPDIR"),
+    os:putenv("TMPDIR", filename:join(Dir, "not there")),
+    try
+        ?assertEqual(#{status => failed, ms => null, error => <<"The temporary folder can't be written: no such file or directory">>}, lyn_run_now:run(Cfg, <<"other">>)),
+        ?assertMatch({<<"failed">>, _, <<"The temporary folder", _/binary>>}, run(C, <<"other">>))
+    after case Before of false -> os:unsetenv("TMPDIR"); _ -> os:putenv("TMPDIR", Before) end end
+end).

@@ -111,7 +111,8 @@ init(Opts) ->
             {ok, #{port => Port, path => Path, owner => undefined, waiting => queue:new(), query_ms => maps:get(query_ms, Opts, ?QUERY_MS)}};
         {error, Reason} ->
             safe_close_port(Port),
-            {stop, Reason}
+            %% (no crash: whoever connects gets the reason)
+            {error, Reason}
     end.
 
 handle_call(close, _From, #{port := Port} = State) ->

@@ -36,6 +36,9 @@ settings_test() ->
         {<<"passwd = 'two words' next">>, <<"passwd = ", ?M/utf8, " next">>},
         {<<"#{<<\"password\">> => <<\"two words\">>,x => 1}">>, <<"#{<<\"password\">> => ", ?M/utf8, ",x => 1}">>},
         {<<"{\"password\": \"abc\", \"n\": 1}">>, <<"{\"password\": ", ?M/utf8, ", \"n\": 1}">>},
+        %% The query of an address, and an address in that
+        {<<"GET /reset?token=abc: 404">>, <<"GET /reset?token=", ?M/utf8, " 404">>},
+        {<<"{redirect,<<\"/login?next=%2Freset%3Ftoken%3Dabc&a=1\">>}">>, <<"{redirect,<<\"/login?next=", ?M/utf8, "&a=1\">>}">>},
         {<<"no password here">>, <<"no password here">>}
     ]).
 
@@ -45,13 +48,17 @@ own_secrets_test() ->
     Dir = lyn_test:tmp_dir("mask"),
     ok = filelib:ensure_dir(filename:join(Dir, "x")),
     ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{\"secret\": \"0123456789abcdef0123456789abcdef\", \"mail\": {\"password\": \"mail pass phrase\"}}">>),
-    ok = file:write_file(filename:join(Dir, ".env"), <<"PAY_KEY=pay-key-1234\nPLAIN=plain-value\nOLDPWD=/some/folder\nPIN_TOKEN=abc\n">>),
+    ok = file:write_file(filename:join(Dir, ".env"), <<"PAY_KEY=pay-key-1234\nPLAIN=plain-value\nOLDPWD=/some/folder\nPIN_TOKEN=abc\nSSH_AUTH_SOCK=/some/agent.sock\n"
+                                                        "SECRET_DIR=", (list_to_binary(Dir))/binary, "\nSECRET_FILE=/no/such/folder\n">>),
     try
         _ = lyn_project:load(Dir),
         ?assertEqual(<<"401 for ", ?M/utf8, " and ", ?M/utf8, ", not plain-value or abc in /some/folder, ", ?M/utf8>>,
-                     lyn_mask:message(<<"401 for pay-key-1234 and mail pass phrase, not plain-value or abc in /some/folder, 0123456789abcdef0123456789abcdef">>))
+                     lyn_mask:message(<<"401 for pay-key-1234 and mail pass phrase, not plain-value or abc in /some/folder, 0123456789abcdef0123456789abcdef">>)),
+        %% The app's own folder is in the message of each error in its files; a path that isn't a folder may be anything
+        ?assertEqual(<<"in ", (list_to_binary(Dir))/binary, "/a.erl and /some/agent.sock, ", ?M/utf8>>,
+                     lyn_mask:message(<<"in ", (list_to_binary(Dir))/binary, "/a.erl and /some/agent.sock, /no/such/folder">>))
     after
-        [os:unsetenv(N) || N <- ["PAY_KEY", "PLAIN", "PIN_TOKEN", "OLDPWD"]],
+        [os:unsetenv(N) || N <- ["PAY_KEY", "PLAIN", "PIN_TOKEN", "OLDPWD", "SSH_AUTH_SOCK", "SECRET_DIR", "SECRET_FILE"]],
         file:del_dir_r(Dir)
     end.
 

@@ -16,7 +16,7 @@
 %% The largest whole number that JavaScript keeps exactly: 2^53 - 1
 -define(MAX_NUMBER, 9007199254740991).
 
--spec refuse(400..499, binary()) -> no_return().
+-spec refuse(400..500, binary()) -> no_return().
 refuse(Status, Message) -> throw({bad_request, Status, Message}).
 
 %% The request's body; an empty one has no fields (`required`: then it is refused too)
@@ -45,14 +45,12 @@ address(Url) ->
 
 has(Key, Body) -> maps:get(Key, Body, null) =/= null.
 
-%% Text (or a number, as text); <<>> when it is missing or null
+%% Text; <<>> when it is missing or null
 -spec text(binary(), map()) -> binary().
 text(Key, Body) ->
     case maps:get(Key, Body, null) of
         null -> <<>>;
         V when is_binary(V) -> V;
-        V when is_integer(V) -> integer_to_binary(V);
-        V when is_float(V) -> float_to_binary(V, [short]);
         _ -> refuse(422, <<"\"", Key/binary, "\" must be text">>)
     end.
 

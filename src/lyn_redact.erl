@@ -7,7 +7,7 @@
 %% (JSON that is cut off, a form, a page) is searched for such names. A secret found in one place is also taken out
 %% wherever else the request repeats it: its URL, a header, an SQL statement, an error message.
 
--export([mask/0, sensitive/1, secrets/1, secrets/2, value/2, text/2, forget/2, headers/2, statement/2, bindings/3, cut/2]).
+-export([mask/0, sensitive/1, secrets/1, secrets/2, value/2, text/2, forget/2, headers/2, statement/2, bindings/3, cut/2, queries/1]).
 
 -define(MASK, <<"••••••••"/utf8>>).
 -define(HEADERS, [<<"cookie">>, <<"set-cookie">>, <<"authorization">>, <<"x-csrf-token">>, <<"x-api-key">>, <<"proxy-authorization">>]).
@@ -15,10 +15,16 @@
 -define(NAMES, [<<"password">>, <<"passwd">>, <<"pwd">>, <<"passphrase">>, <<"secret">>, <<"token">>, <<"apikey">>, <<"privatekey">>,
                 <<"credential">>, <<"authorization">>, <<"creditcard">>, <<"cardnumber">>, <<"cvv">>]).
 -define(MAX_DEPTH, 6).
+%% A name and its value in the query of an address, wherever this stands in a text
+-define(QUERY, <<"[?&;]([^=&;?#\\s\"'<>]{1,200})=([^&;#\\s\"'<>]+)">>).
+%% ...and all of them, also those in a value of another: /login?next=/reset?token=
+-define(QUERIES, <<"[?&;]([^=&;?#\\s\"'<>]{1,200})=(?=([^&;#\\s\"'<>]{1,1024}))">>).
+%% How often an address in an address is encoded, at most
+-define(MAX_ENCODED, 4).
 %% (the patterns below take time that grows with the square of a text's length)
 -define(MAX_SEARCHED, 16384).
 -define(MAX_ENTRIES, 100).
--define(MAX_STATEMENT, 65536).
+-define(MAX_STATEMENT, 100000).
 -define(MAX_TEXT, 1024).
 %% A shorter secret is in every text, so only its own place is masked
 -define(MIN_SECRET, 4).
@@ -56,6 +62,8 @@ collect(L, Secret, Depth, Acc) when is_list(L) ->
 collect(V, true, _, Acc) when is_binary(V), V =/= <<>> -> [V | Acc];
 collect(V, true, _, Acc) when is_number(V) ->
     case number(V) of T when byte_size(T) >= ?MIN_SECRET -> [T | Acc]; _ -> Acc end;
+%% (an address in a field may have a secret of its own: next=/reset?token=)
+collect(V, false, _, Acc) when is_binary(V), byte_size(V) =< ?MAX_SEARCHED -> try nested(V, 0, Acc) catch throw:gave_up -> Acc end;
 collect(_, _, _, Acc) -> Acc.
 
 %% ---------------------------------------------------------------------------------------------
@@ -83,7 +91,7 @@ value(B, Secrets, _) when is_binary(B) ->
     case is_utf8(B) of
         false -> <<"(", (integer_to_binary(byte_size(B)))/binary, " bytes)">>;
         true ->
-            Text = forget(B, Secrets),
+            Text = address(forget(cut(B, ?MAX_SEARCHED), Secrets)),
             case byte_size(Text) > ?MAX_TEXT of
                 true -> <<(cut(Text, ?MAX_TEXT))/binary, "…"/utf8>>;
                 false -> Text
@@ -140,7 +148,8 @@ masked(Text) ->
         T1 = mask_named(Text, <<"(\"((?:[^\"\\\\]|\\\\.)*+)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*+\"?|[^\\s,}\\]\"\\[{]+)">>),
         T2 = mask_open_list(T1),
         T3 = mask_named(T2, <<"((?:^|[?&;\\s])([^=&?;\\s\"<>]{1,200})=)[^&;\\s\"<>]+">>),
-        T4 = mask_named(T3, <<"(\\bname=\"([^\"]*)\"[^\\r\\n]*(?:\\r?\\n[^\\r\\n]+)*\\r?\\n\\r?\\n)(?:(?!\\r?\\n--).)+">>),
+        T31 = mask_queries(T3),
+        T4 = mask_named(T31, <<"(\\bname=\"([^\"]*)\"[^\\r\\n]*(?:\\r?\\n[^\\r\\n]+)*\\r?\\n\\r?\\n)(?:(?!\\r?\\n--).)+">>),
         T5 = mask_named(T4, <<"(\\bname=\"([^\"]*)\"[^<>]*?\\s(?:value|content)=\")[^\"]+">>),
         T6 = lyn_mask:urls(T5),
         mask_matches(T6, <<"\\$(?:2[abxy]|argon2id?)\\$[^\\s\"'<>&]+|pbkdf2_sha256\\$[^\\s\"'<>&]+|\\beyJ[\\w-]+\\.[\\w-]+\\.[\\w-]*">>)
@@ -162,6 +171,77 @@ mask_named(Text, Pattern) ->
                                                  sensitive(uri_decoded(binary:part(Text, NS, NL)))]).
 
 mask_matches(Text, Pattern) -> replace(Text, [At || [At] <- find(Text, Pattern, [0])]).
+
+%% The text without the values that the queries of the addresses in it have under a secret name (`/reset?token=`), and
+%% those that are an address with such a query themselves (`/login?next=/reset?token=`, encoded once or several times)
+-spec queries(binary()) -> binary().
+queries(Text) ->
+    try mask_queries(Text) catch throw:gave_up -> ?MASK end.
+
+mask_queries(Text) ->
+    case binary:match(Text, <<"=">>) of
+        nomatch -> Text;
+        _ -> replace(Text, [{S, L} || [{NS, NL}, {S, L}] <- find(Text, ?QUERY, [1, 2]),
+                                      sensitive(uri_decoded(binary:part(Text, NS, NL))) orelse holds_secret(binary:part(Text, S, L))])
+    end.
+
+%% A value that may be an address as a whole, encoded or not
+address(Text) ->
+    try
+        Plain = mask_queries(Text),
+        case holds_secret(Plain) of
+            true -> ?MASK;
+            false -> Plain
+        end
+    catch throw:gave_up -> ?MASK
+    end.
+
+%% Is this an address with a secret in its query, however often it is encoded? (More often than any program encodes it:
+%% what it says isn't known.)
+holds_secret(Value) -> holds_secret(Value, 0).
+
+holds_secret(_, ?MAX_ENCODED) -> true;
+holds_secret(Value, Times) ->
+    secret_in_query(Value) =/= [] orelse
+        case unescaped(Value) of
+            Value -> false;
+            Plain -> holds_secret(Plain, Times + 1)
+        end.
+
+%% The values under secret names in the queries of an address, and of those encoded in it
+nested(_, ?MAX_ENCODED, Acc) -> Acc;
+nested(Value, Times, Acc) ->
+    Found = [uri_decoded(V) || V <- secret_in_query(Value)] ++ Acc,
+    case unescaped(Value) of
+        Value -> Found;
+        Plain -> nested(Plain, Times + 1, Found)
+    end.
+
+secret_in_query(Text) ->
+    case binary:match(Text, <<"=">>) of
+        nomatch -> [];
+        _ ->
+            [V || [N, V] <- find_texts(Text, ?QUERIES), V =/= ?MASK, sensitive(uri_decoded(N))]
+    end.
+
+%% (one escape that isn't one doesn't hide the others)
+unescaped(Text) ->
+    case binary:match(Text, <<"%">>) of nomatch -> Text; _ -> unescaped(Text, <<>>) end.
+
+unescaped(<<$%, A, B, Rest/binary>>, Acc) ->
+    case hex(A) =/= none andalso hex(B) =/= none of
+        true -> unescaped(Rest, <<Acc/binary, (hex(A) * 16 + hex(B))>>);
+        false -> unescaped(<<A, B, Rest/binary>>, <<Acc/binary, $%>>)
+    end;
+unescaped(<<C, Rest/binary>>, Acc) -> unescaped(Rest, <<Acc/binary, C>>);
+unescaped(<<>>, Acc) -> Acc.
+
+hex(C) when C >= $0, C =< $9 -> C - $0;
+hex(C) when C >= $a, C =< $f -> C - $a + 10;
+hex(C) when C >= $A, C =< $F -> C - $A + 10;
+hex(_) -> none.
+
+find_texts(Text, Pattern) -> [[binary:part(Text, At) || At <- Groups] || Groups <- find(Text, Pattern, [1, 2])].
 
 %% "tokens": [... or "args": [...: where it ends isn't known here, and arguments go by position. All that follows goes.
 mask_open_list(Text) ->
@@ -214,9 +294,12 @@ cut(Text, Bytes) ->
 %% (of a statement with a file in it, the start; a secret that the end of that cuts in two is gone before)
 -spec statement(binary(), secrets()) -> binary().
 statement(Sql, Secrets) ->
-    case forget(utf8(cut(Sql, ?MAX_STATEMENT + 4096)), Secrets) of
-        Long when byte_size(Sql) > ?MAX_STATEMENT -> <<(cut(Long, ?MAX_STATEMENT))/binary, "… (truncated)"/utf8>>;
-        Whole -> Whole
+    %% (a character has at most four bytes)
+    Whole = forget(utf8(cut(Sql, 4 * ?MAX_STATEMENT + 4096)), Secrets),
+    case lyn_mask:cut(Whole, ?MAX_STATEMENT) of
+        Whole when byte_size(Sql) =< 4 * ?MAX_STATEMENT + 4096 -> Whole;
+        Whole -> <<Whole/binary, "… (cut at 100,000 characters)"/utf8>>;
+        Start -> <<Start/binary, " (cut at 100,000 characters)">>
     end.
 
 %% The bindings of a statement: masked when they are stored in or compared with a sensitive column, repeat a secret of

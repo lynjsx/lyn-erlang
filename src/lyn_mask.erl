@@ -25,6 +25,8 @@ message(Text) ->
 -spec reason(term()) -> binary().
 reason({sql_error, _Code, Message, _Sql}) when is_binary(Message) -> message(Message);
 reason({tx_begin_failed, {_Code, Message}}) when is_binary(Message) -> message(Message);
+reason({migration_failed, Name, compile, Text}) -> message([<<"Migration ">>, Name, <<" failed: ">>, Text]);
+reason({migration_failed, Name, Class, Reason}) -> message([<<"Migration ">>, Name, <<" failed: ">>, reason(Class, Reason)]);
 reason(Text) when is_binary(Text), Text =/= <<>> -> message(Text);
 %% (`~P`: a term of many megabytes isn't written out whole)
 reason(Term) -> message(unicode:characters_to_binary(io_lib:format("~0tP", [without_arguments(Term, 6), 200]))).
@@ -34,6 +36,7 @@ reason(Term) -> message(unicode:characters_to_binary(io_lib:format("~0tP", [with
 reason(_, {sql_error, _, _, _} = Reason) -> reason(Reason);
 reason(_, {tx_begin_failed, _} = Reason) -> reason(Reason);
 reason(_, {invalid_schedule, Why}) -> message(Why);
+reason(_, {migration_failed, _, _, _} = Reason) -> reason(Reason);
 %% (the class is no user and what follows no password, so it comes after the masking)
 reason(Class, Reason) -> cut(<<(atom_to_binary(Class))/binary, $:, (reason(Reason))/binary>>, ?MESSAGE_CHARS).
 
@@ -56,7 +59,7 @@ length_of(A) -> try length(A) catch error:badarg -> A end.
 -spec secrets(binary()) -> binary().
 secrets(Text0) ->
     Text1 = lyn_redact:forget(lyn_json:sanitize_utf8(Text0), known()),
-    Text2 = addresses(Text1),
+    Text2 = addresses(lyn_redact:queries(Text1)),
     re:replace(Text2,
                <<"\\b(password|passwd|pwd)(\"?(?:>>)?\\s*=>?\\s*|\"?(?:>>)?\\s*[,:]\\s*(?=<<\"|\"))"
                  "(?:<<\"[^\"]*\"?(?:/utf8)?(?:>>)?|\"[^\"]*\"?|'[^']*'?|[^\\s;,&)}\\]]+)">>,
@@ -64,7 +67,7 @@ secrets(Text0) ->
 
 %% The secrets this app was given: those of .env by their names, and those in lyn.json
 known() ->
-    Env = [V || K <- lyn_config:dotenv_keys(), secret_name(K), V <- [lyn_config:dotenv_value(K)], is_binary(V)],
+    Env = [V || K <- lyn_config:dotenv_keys(), secret_name(K), V <- [lyn_config:dotenv_value(K)], is_binary(V), not is_folder(V)],
     Config = case lyn_project:current() of
         #{config := #lyn_config{secret = S, service_secret = Service, mercure_jwt = Jwt, mail = Mail, storage = Storage, oauth = OAuth}} ->
             [V || V <- [S, Service, Jwt], is_binary(V)]
@@ -73,8 +76,13 @@ known() ->
     end,
     [V || V <- lists:usort(Env ++ Config), byte_size(V) >= ?MIN_SECRET].
 
-%% (PWD is the shell's folder, not a password)
-secret_name(Name) when Name =:= <<"PWD">>; Name =:= <<"OLDPWD">> -> false;
+%% A folder is no secret, whatever the name of the setting: the app's own is in the message of each error in its files
+is_folder(<<C, _/binary>> = Value) when C =:= $/; C =:= $\\ -> filelib:is_dir(Value);
+is_folder(<<_, $:, C, _/binary>> = Value) when C =:= $/; C =:= $\\ -> filelib:is_dir(Value);
+is_folder(_) -> false.
+
+%% (what a shell sets to a path)
+secret_name(Name) when Name =:= <<"PWD">>; Name =:= <<"OLDPWD">>; Name =:= <<"SSH_AUTH_SOCK">> -> false;
 secret_name(Name) ->
     lyn_redact:sensitive(Name)
         orelse re:run(Name, <<"(?:^|_)(?:KEY|SALT|PASS|PW|AUTH|PRIVATE|SIGNATURE)(?:_|$)">>, [caseless, {capture, none}]) =:= match.

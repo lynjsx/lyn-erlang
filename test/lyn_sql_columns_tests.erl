@@ -188,5 +188,11 @@ long_statement_test() ->
     ?assertEqual([<<"n">>, Hidden], lyn_redact:bindings(<<"INSERT INTO t (note, token) VALUES (?, ?)">>, [<<"n">>, <<"t">>], [])),
     ?assertEqual([Hidden, 5], lyn_redact:bindings(<<"INSERT INTO t VALUES (?, ?)">>, [<<"n">>, 5], [])),
     Kept = lyn_redact:statement(Long, []),
-    ?assert(byte_size(Kept) < 70000),
-    ?assertEqual(<<"INSERT INTO t (note, token)">>, binary:part(Kept, 0, 27)).
+    ?assertEqual(<<(binary:part(Long, 0, 100000))/binary, "… (cut at 100,000 characters)"/utf8>>, Kept),
+    %% Characters, not bytes; a statement of just as many is whole
+    Wide = unicode:characters_to_binary(lists:duplicate(100000, 16#1F600)),
+    ?assertEqual(Wide, lyn_redact:statement(Wide, [])),
+    ?assertEqual(<<Wide/binary, "… (cut at 100,000 characters)"/utf8>>, lyn_redact:statement(<<Wide/binary, "x">>, [])),
+    %% (what the masking makes shorter was cut all the same)
+    Secret = binary:copy(<<"s3">>, 210000),
+    ?assertEqual(<<Hidden/binary, "… (cut at 100,000 characters)"/utf8>>, lyn_redact:statement(Secret, [binary:part(Secret, 0, 404096)])).

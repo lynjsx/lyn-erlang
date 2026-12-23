@@ -63,7 +63,7 @@ render(Component, Demo, Title, Limits0) ->
     %% (tries again after a random time, at most 8 seconds later than the one before)
     global:set_lock(Lock, [node()], 5) orelse fail(<<"This demo is still running. Try again in a moment.">>),
     try
-        Dir = own_folder(),
+        Dir = case lyn_temp:folder("demo") of {ok, D} -> D; {error, Why} -> fail(Why) end,
         try
             ok = file:write_file(filename:join(Dir, "demo.lyne"), source(Component, Demo)),
             ok = file:write_file(filename:join(Dir, "title.txt"), Title),
@@ -84,14 +84,6 @@ fail(Message) -> error({ui_kit, unicode:characters_to_binary(Message)}).
 source(Component, Demo) ->
     Body = fun(S) -> re:replace(S, <<"^\\s*-module\\([^)]*\\)\\.[ \\t]*\\R?">>, <<>>, [multiline, global, {return, binary}]) end,
     <<"-module(", ?MODULE_NAME/binary, ").\n\n", (Body(Component))/binary, "\n\n", (Body(Demo))/binary, "\n">>.
-
-%% A new folder that only this user can read
-own_folder() ->
-    Base = case os:getenv("TMPDIR") of T when is_list(T), T =/= "" -> T; _ -> "/tmp" end,
-    Dir = filename:join(filename:absname(Base), "lyn-demo-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12), lowercase))),
-    ok = file:make_dir(Dir),
-    ok = file:change_mode(Dir, 8#700),
-    Dir.
 
 run(Dir, #{time := Time} = Limits) ->
     Mark = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(16), lowercase)),

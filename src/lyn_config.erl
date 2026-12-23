@@ -7,7 +7,7 @@
     load_file/1,
     load_dotenv/1,
     env/1, env/2,
-    resolve_path/2,
+    resolve_path/2, names_database/1,
     is_prod/1,
     secret_for/1,
     key_for/2,
@@ -184,6 +184,10 @@ load_file(Dir0) ->
         problems = [<<"lyn.json: ", Problem/binary>> || Problem <- Wrong]
     }.
 
+%% Does the app say where its database is: "database" in lyn.json, or LYN_DB_PATH?
+-spec names_database(#lyn_config{}) -> boolean().
+names_database(#lyn_config{extra = Raw}) -> maps:is_key(<<"database">>, Raw) orelse env(<<"LYN_DB_PATH">>) =/= undefined.
+
 %% Keys that are nearly one of Lyn's, and that one. (Any other key is the app's own; it may be near, too: only said.)
 misspelled(Keys) ->
     Known = [<<"name">>, <<"title">>, <<"env">>, <<"debug">>, <<"hotReload">>, <<"hot_reload">>, <<"studio">>, <<"admin">>, <<"sources">>,
@@ -286,8 +290,11 @@ load_dotenv(Path) ->
             Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global]),
             lists:foreach(fun parse_env_line/1, Lines),
             ok;
-        _ ->
-            ok
+        {error, enoent} ->
+            ok;
+        %% (without its settings an app may be another one: in development instead of production)
+        {error, Why} ->
+            error({lyn_config_error, iolist_to_binary([<<"can't read ">>, unicode:characters_to_binary(Path), <<": ">>, file:format_error(Why)])})
     end.
 
 parse_env_line(Line0) ->

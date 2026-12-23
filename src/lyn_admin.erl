@@ -191,11 +191,16 @@ route2(<<"/api/", Action/binary>>, _, Req, Project) when Action =:= <<"login">>;
                     <<"logout">> -> api_logout(Req);
                     <<"dev-login">> -> api_dev_login(Req)
                 end
-            catch throw:{bad_request, Status, Msg} -> fail(Status, Msg)
+            catch
+                throw:{bad_request, Status, Msg} -> fail(Status, Msg);
+                throw:{accounts_unreadable, Class, Reason} -> accounts_unreadable(false, Class, Reason)
             end
     end;
 route2(Sub, IsApi, #lyn_req{method = M} = Req, Project) ->
-    case access_error(Req, IsApi, Project) of
+    Access = try access_error(Req, IsApi, Project)
+    catch throw:{accounts_unreadable, Class, Reason} -> accounts_unreadable(wants_page(IsApi, Req), Class, Reason)
+    end,
+    case Access of
         #lyn_res{} = Refused -> Refused;
         ok ->
             case Sub of
@@ -231,6 +236,24 @@ admin_call_problem(Req) ->
 
 wants_page(IsApi, Req) -> not IsApi andalso not lyn_request:wants_json(Req).
 
+%% "Does the app have accounts?" decides whether the console asks for a sign-in. When the database can't say, the answer
+%% isn't "no": nobody gets in, the developer neither.
+accounts_unreadable(IsPage, Class, Reason) ->
+    logger:error("Lyn Admin: the accounts can't be read: ~ts", [lyn_mask:reason(Class, Reason)]),
+    Why = <<"The database can't be reached, so Lyn can't check whether this console asks for a sign-in. The server's terminal or log has the details.">>,
+    case IsPage of
+        true -> forbidden_page(Why);
+        false -> fail(503, Why)
+    end.
+
+%% What reads the accounts, for access: only a database without a table for them has none
+accounts_from(Fun) ->
+    try Fun() catch Class:Reason -> throw({accounts_unreadable, Class, Reason}) end.
+
+%% ...and for what is only shown
+unless_unreadable(Fun, Default) ->
+    try Fun() catch throw:{accounts_unreadable, _, _} -> Default end.
+
 access_error(Req, IsApi, Project) ->
     case guard() of
         G when is_function(G, 1) ->
@@ -240,13 +263,10 @@ access_error(Req, IsApi, Project) ->
                 _ -> forbidden_page(<<"Your request was rejected by the configured admin guard.">>)
             end;
         _ ->
-            AdminSession = admin_session_user(),
-            AppUser = normalize_user(lyn_auth:user()),
             case ability() of
                 undefined ->
                     case should_require_login() of
-                        true when AdminSession =:= undefined -> login_needed(IsApi, Req, Project);
-                        true -> ok;
+                        true -> case admin_session_user() of undefined -> login_needed(IsApi, Req, Project); _ -> ok end;
                         false ->
                             case allow_loopback_dev() of
                                 true ->
@@ -258,7 +278,7 @@ access_error(Req, IsApi, Project) ->
                             end
                     end;
                 Ability ->
-                    case AdminSession =/= undefined orelse AppUser =/= undefined of
+                    case admin_session_user() =/= undefined orelse lyn_auth:user() =/= undefined of
                         false -> login_needed(IsApi, Req, Project);
                         true ->
                             case can(Ability) of
@@ -298,7 +318,7 @@ has_auth_backend() ->
     authenticate_fun() =/= undefined orelse has_env_credentials() orelse has_users_table().
 
 has_users_table() ->
-    try lyn_db:is_connected() andalso lists:member(<<"users">>, lyn_db:tables()) catch _:_ -> false end.
+    accounts_from(fun() -> lyn_db:is_connected() andalso lists:any(fun(T) -> string:lowercase(T) =:= <<"users">> end, lyn_db:tables()) end).
 
 %% The user whose permissions count: the app's signed-in user, else the console's own session
 current_user() ->
@@ -359,7 +379,7 @@ current_mark(User, _Mark) ->
     case has_users_table() of
         false -> undefined;
         true ->
-            case users_row(User) of
+            case accounts_from(fun() -> users_row(User) end) of
                 #{} = Row ->
                     case needs_administrator() andalso not is_administrator(Row) of
                         true -> undefined;
@@ -470,7 +490,7 @@ login_with(Identity, Password, Req, Account, AccountKey, Address) ->
                     end;
                 false ->
                     case has_users_table() of
-                        true -> users_table_login(Identity, Password);
+                        true -> accounts_from(fun() -> users_table_login(Identity, Password) end);
                         false -> no_backend
                     end
             end
@@ -584,12 +604,12 @@ is_developer(Req) -> loopback_dev_mode() andalso local_peer(Req).
 dev_accounts(Req) ->
     case dev_login_allowed(Req) of
         false -> [];
-        true -> admin_accounts()
+        true -> unless_unreadable(fun admin_accounts/0, [])
     end.
 
 %% The app's accounts with an administrator's role (lyn_auth:accounts/1 leaves out every secret)
 admin_accounts() ->
-    [A || A <- (try lyn_auth:accounts(50) catch _:_ -> [] end), has_admin_role(A)].
+    [A || A <- accounts_from(fun() -> lyn_auth:accounts(50) end), has_admin_role(A)].
 
 has_admin_role(User) ->
     lists:member(lyn_bytes:lowercase(lyn_bytes:trim(text(maps:get(<<"role">>, User, maps:get(role, User, <<>>))))), ?ADMIN_ROLES).
@@ -640,6 +660,7 @@ api(Action, #lyn_req{method = M} = Req, Project) ->
                 error:{rbac, Msg} -> fail(422, Msg);
                 throw:{bad_request, Status, Msg} -> fail(Status, Msg);
                 throw:{admin_error, Status, Msg} -> fail(Status, Msg);
+                throw:{accounts_unreadable, Class, Reason} -> accounts_unreadable(false, Class, Reason);
                 throw:{lyn_rpc_error, Status, Msg, _} -> fail(Status, Msg);
                 Class:Reason:Stack ->
                     logger:error("Lyn Admin ~ts failed: ~ts~n~p", [Action, lyn_mask:reason(Class, Reason), lyn_mask:stack(Stack)]),
@@ -690,7 +711,7 @@ login_html(Req, _Project) ->
 
 %% The developer, at a name such as myapp.test: the quick sign-in works for them at localhost, and the page says so
 open_at_localhost(Req, Login) ->
-    case is_developer(Req) andalso not lyn_devguard:asks_for_this_computer(Req) andalso has_users_table() of
+    case is_developer(Req) andalso not lyn_devguard:asks_for_this_computer(Req) andalso unless_unreadable(fun has_users_table/0, false) of
         true -> Login#{<<"openAtLocalhost">> => true};
         false -> Login
     end.
@@ -700,8 +721,10 @@ api_schema(_Req, Project) ->
     #{items := Items, groups := Groups} = discover(Project, Filter),
     Count = fun(K) -> length([I || #{<<"kind">> := Kind} = I <- Items, Kind =:= K]) end,
     ByType = lists:foldl(fun(#{<<"type">> := T}, A) -> maps:update_with(T, fun(N) -> N + 1 end, 1, A) end, #{}, Items),
-    User = active_admin_user(),
-    Perms = try length(lyn_rbac:discover(Project)) catch _:_ -> 0 end,
+    User = unless_unreadable(fun active_admin_user/0, undefined),
+    %% (the overview is there without a database too)
+    Shown = fun(Fun) -> try length(Fun()) catch _:_ -> 0 end end,
+    Perms = Shown(fun() -> lyn_rbac:discover(Project) end),
     ok_json(#{
         <<"title">> => title(),
         <<"prefix">> => prefix(),
@@ -712,9 +735,9 @@ api_schema(_Req, Project) ->
         <<"studioUrl">> => studio_url(),
         <<"mode">> => case guarded() of true -> <<"guarded">>; false -> <<"dev-loopback">> end,
         <<"loggedIn">> => User =/= undefined,
-        <<"loginAvailable">> => has_auth_backend(),
+        <<"loginAvailable">> => unless_unreadable(fun has_auth_backend/0, false),
         <<"user">> => case User of undefined -> null; _ -> lyn_dev_json:row(User) end,
-        <<"rbacSummary">> => #{<<"permissions">> => Perms, <<"roles">> => length(lyn_rbac:list_roles()), <<"groups">> => length(lyn_rbac:list_groups())},
+        <<"rbacSummary">> => #{<<"permissions">> => Perms, <<"roles">> => Shown(fun lyn_rbac:list_roles/0), <<"groups">> => Shown(fun lyn_rbac:list_groups/0)},
         <<"counts">> => #{<<"total">> => length(Items), <<"groups">> => length(Groups), <<"endpoints">> => Count(<<"endpoint">>),
                           <<"rpcs">> => Count(<<"rpc">>), <<"adminRpcs">> => length(Items) - Count(<<"endpoint">>) - Count(<<"rpc">>),
                           <<"byType">> => ByType},
@@ -1335,7 +1358,8 @@ readable_db() ->
     lyn_db:is_connected() andalso is_list(lyn_db:tables()).
 
 rbac_users() ->
-    case has_users_table() of
+    %% (without an id column: nobody a group could have as its member)
+    case has_users_table() andalso lists:any(fun(#{<<"name">> := N}) -> N =:= <<"id">> end, lyn_db:columns(<<"users">>)) of
         false -> [];
         true ->
             [#{<<"id">> => text(maps:get(<<"id">>, R, <<>>)),
@@ -1343,8 +1367,7 @@ rbac_users() ->
                                       T <- [text(V)], T =/= <<>>]),
                <<"email">> => text(maps:get(<<"email">>, R, <<>>)),
                <<"role">> => text(maps:get(<<"role">>, R, <<>>))}
-             %% (a users table without an id column: nobody a group could have as its member)
-             || R <- (try lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT 200">>, []) catch _:_ -> [] end), is_map_key(<<"id">>, R)]
+             || R <- lyn_db:query(<<"SELECT * FROM users ORDER BY id LIMIT 200">>, [])]
     end.
 
 api_rbac_permissions(#lyn_req{method = <<"POST">>} = Req) ->

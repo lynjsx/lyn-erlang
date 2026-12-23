@@ -290,7 +290,7 @@ schedules_refused_test() ->
         lyn_schedule:register(<<"7">>, <<"0 3 * * *">>, fun() -> ok end),
         [?assertEqual({B, Want}, {B, refusal(raw(C, <<"schedules/run">>, B))}) || {B, Want} <- [
             {<<"{}">>, {400, <<"An id is required">>}}, {<<"{\"id\": \"\"}">>, {400, <<"An id is required">>}}, {<<"{\"id\": null}">>, {400, <<"An id is required">>}},
-            {<<"{\"id\": \"nobody\"}">>, {404, <<"No task has this id">>}}, {<<"{\"id\": 8}">>, {404, <<"No task has this id">>}},
+            {<<"{\"id\": \"nobody\"}">>, {404, <<"No task has this id">>}}, {<<"{\"id\": 8}">>, {422, <<"\"id\" must be text">>}},
             {<<"{\"id\": \"7 \"}">>, {404, <<"No task has this id">>}}]],
         ?assertMatch({422, _}, refusal(raw(C, <<"schedules/run">>, <<"{\"id\": [7]}">>))),
         ?assertMatch({400, _}, refusal(raw(C, <<"schedules/run">>, <<"7">>))),
@@ -348,7 +348,7 @@ one_bad_task_test() ->
             {<<"a">>, <<"* * * * */x">>, fun() -> Me ! a end}, {<<"b">>, <<"* * * * *">>, fun() -> exit(self(), kill) end},
             {<<"c">>, <<"* * * * *">>, fun() -> error(<<"password=S3cret">>) end}, {<<"d">>, <<"* * * * *">>, fun() -> Me ! d end}]],
         ?assertMatch([{error, <<"a">>, {error, {invalid_schedule, _}}}, {error, <<"b">>, {exit, killed}}, {error, <<"c">>, {error, _}}, {ok, <<"d">>}], lyn_schedule:run_due()),
-        ?assertEqual(d, receive X -> X after 0 -> none end),
+        ?assertEqual({d, none}, {receive d -> d after 0 -> none end, receive a -> a after 0 -> none end}),
         #{<<"tasks">> := [A, B, Cc, D]} = json(get(C, <<"schedules">>)),
         ?assertMatch({#{<<"problem">> := <<"\"*/x\" isn't", _/binary>>, <<"nextRun">> := null, <<"lastRun">> := null}, #{<<"lastRun">> := #{<<"status">> := <<"failed">>}},
                       #{<<"lastRun">> := #{<<"error">> := <<"error:", _/binary>>}}, #{<<"lastRun">> := #{<<"status">> := <<"ran">>}}}, {A, B, Cc, D}),

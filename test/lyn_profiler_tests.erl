@@ -184,6 +184,34 @@ text_bodies_test() ->
     Hard = <<"name=\"", (binary:copy(<<"a\r\n">>, 3000))/binary>>,
     ?assert(is_binary(lyn_redact:text(Hard, []))).
 
+%% /login?next=/reset?token=...: the secret of an address inside an address, encoded or not (lyn-php's table)
+address_in_an_address_test() ->
+    M = ?MASK,
+    [?assertEqual({N, <<"/login?next=", M/binary, "&b=2">>}, {N, lyn_redact:queries(<<"/login?next=", N/binary, "&b=2">>)})
+     || N <- [<<"/x?token=abc">>, <<"%2Fx%3Ftoken%3Dabc">>, <<"%252Fx%253Fa%253D1%2526token%253Dabc">>, <<"/x?a=1%26token=abc">>, <<"/x?next=/y?token=abc">>, <<"%2Fx%3Fnext%3D%252Fy%253Ftoken%253Dabc">>, <<"%2Fx%zz%3Ftoken%3dabc">>,
+              <<"%25252525252Fx">>]],
+    [?assertEqual(<<"/login?next=", N/binary, "&b=2">>, lyn_redact:queries(<<"/login?next=", N/binary, "&b=2">>))
+     || N <- [<<"/x?page=2">>, <<"%2Fx%3Fpage%3D2">>, <<"100%25">>, <<"a%">>, <<"%2Ftoken%3Dabc">>, <<"/x?token=">>]],
+    ?assertEqual(<<"/a?page=1#token=x">>, lyn_redact:queries(<<"/a?page=1#token=x">>)),
+    ?assertEqual(<<"/a?api_key=", M/binary, "&x=1&reset%5Ftoken=", M/binary>>, lyn_redact:queries(<<"/a?api_key=1&x=1&reset%5Ftoken=2">>)),
+    %% (a text made to be slow)
+    {Us, _} = timer:tc(fun() -> [lyn_redact:value(binary:copy(T, 16384 div byte_size(T)), []) || T <- [<<"?a=">>, <<"?a=%3F">>, <<"%253F">>, <<"?">>, <<"&a">>]] end),
+    ?assert(Us < 3000000),
+    %% Wherever a request says it: its own query, a header, a field of a form or of JSON, where it goes on to, its page
+    Secret = <<"n3sted+s3cret">>,
+    Once = uri_string:quote(<<"/reset?token=", (uri_string:quote(Secret))/binary>>),
+    Twice = uri_string:quote(<<"/login?next=", Once/binary>>),
+    Form = #{<<"content-type">> => <<"application/x-www-form-urlencoded">>},
+    [begin
+         E = profile(Req, lyn_response:with_header(lyn_response:html(<<"<a href=\"/login?next=", Once/binary, "\">">>), <<"location">>, <<"/login?next=", Next/binary>>)),
+         [no_secret(E, S) || S <- [Secret, uri_string:quote(Secret), uri_string:quote(uri_string:quote(Secret)), <<"n3sted">>]],
+         ?assertMatch({_, _}, binary:match(lyn_json:encode(E), <<"/login">>))
+     end || Next <- [Once, Twice],
+            Req <- [#{path => <<"/login">>, query_string => <<"next=", Next/binary>>},
+                    #{path => <<"/login">>, headers => #{<<"referer">> => <<"http://localhost/login?next=", Next/binary>>}},
+                    #{path => <<"/login">>, method => <<"POST">>, headers => Form, body => <<"a=1&next=", Next/binary>>},
+                    json_req(<<"/login">>, lyn_json:encode(#{<<"next">> => uri_string:percent_decode(Next)}))]].
+
 names_test() ->
     [?assertEqual({N, true}, {N, lyn_redact:sensitive(N)})
      || N <- [<<"password">>, <<"PassWord2">>, <<"user_pwd">>, <<"api-key">>, <<"apiKey">>, <<"X-Private-Key">>, <<"resetToken">>, <<"client.secret">>,
