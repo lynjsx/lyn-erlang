@@ -2,6 +2,8 @@
 -include_lib("eunit/include/eunit.hrl").
 -include("lyn.hrl").
 -compile(nowarn_update_literal).
+%% (called by logger)
+-export([log/2]).
 
 %% Studio on the edges: bodies that aren't what they should be, names and values that aren't plain ASCII, no
 %% database, big tables, the same action twice, paths that try to leave the project, production.
@@ -517,9 +519,21 @@ impersonation_test() ->
         try
             Down = spost(C, <<"impersonation/start">>, #{<<"id">> => 1}),
             ?assertEqual(500, status(Down)),
-            ?assertMatch(<<"resolver_down">>, err(Down))
-        after lyn_auth:set_accounts_resolver(undefined) end
+            ?assertMatch(<<"resolver_down">>, err(Down)),
+            %% (a stack has the arguments of the call that failed; the log gets how many there were)
+            lyn_auth:set_accounts_resolver(fun(N) when N < 0 -> [] end),
+            ok = logger:add_handler(?MODULE, ?MODULE, #{config => self()}),
+            ?assertEqual(500, status(spost(C, <<"impersonation/start">>, #{<<"id">> => 1}))),
+            Logged = receive {logged, L} -> L after 5000 -> none end,
+            ?assertMatch({_, _}, binary:match(Logged, <<"Lyn Studio impersonation/start failed: ">>)),
+            ?assertMatch({match, _}, re:run(Logged, <<"impersonation_test/0-fun-\\d+-',\\s*1,">>)),
+            ?assertEqual(nomatch, binary:match(Logged, <<"1000000">>))
+        after _ = logger:remove_handler(?MODULE), lyn_auth:set_accounts_resolver(undefined) end
     end).
+
+%% A handler of Erlang's logger that gives each event to the test
+log(#{msg := {Format, Args}}, #{config := Pid}) when is_list(Format) -> Pid ! {logged, unicode:characters_to_binary(io_lib:format(Format, Args))};
+log(_, _) -> ok.
 
 signed_in(Client, User) ->
     #{project := #{config := Cfg}} = Client,
@@ -667,6 +681,12 @@ odds_and_ends_test() ->
         %% Export: a number is text, details of another type are refused by name
         Exported = json(spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"name">> => <<"Opened">>, <<"version">> => 1.5,
                                                        <<"author">> => 7, <<"description">> => null})),
+        %% In other letters: found where the system finds it, under the name that it has
+        Shouted = spost(C, <<"ui/export">>, #{<<"file">> => <<"UI/pages/OPEN.lyne">>}),
+        case file:read_file_info(filename:join(Dir, "UI/pages/OPEN.lyne")) of
+            {ok, _} -> ?assertMatch(#{<<"bundle">> := #{<<"source">> := _}}, json(Shouted));
+            {error, enoent} -> ?assertEqual(404, status(Shouted))
+        end,
         WrongAuthor = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>, <<"author">> => true}),
         ?assertEqual({422, <<"\"author\" must be text">>}, {status(WrongAuthor), err(WrongAuthor)}),
         ?assertMatch(#{<<"bundle">> := #{<<"name">> := <<"opened">>, <<"version">> := <<"1.5">>, <<"author">> := <<"7">>,

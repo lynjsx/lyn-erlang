@@ -7,7 +7,7 @@
 %% The app has one connection. query_only is on for this one statement only: a write of the app never meets it, and it
 %% can't stay on when the request that asked for the read is stopped (see lyn_sqlite_port).
 
--export([problem/1, read/1, read/2, read/3]).
+-export([problem/1, read/1, read/2]).
 
 %% As many rows as the page shows, and as long as a read may keep the app's own queries waiting
 -define(ROWS, 200).
@@ -115,7 +115,6 @@ pragma_problem(Tokens0) ->
 read(Sql) -> read(default, Sql).
 %% ...on this connection of the app
 read(Conn, Sql) -> lyn_db:read(Conn, Sql, ?ROWS, ?READ_MS).
-read(Sql, Keep, Ms) -> lyn_db:read(Sql, Keep, Ms).
 
 tokens(Sql) ->
     case {binary:match(Sql, <<0>>), unicode:characters_to_binary(Sql)} of

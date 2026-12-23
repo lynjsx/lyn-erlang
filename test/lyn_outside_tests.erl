@@ -357,9 +357,13 @@ redis_login_test() ->
     {ok, L} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
     {ok, Closed} = inet:port(L),
     gen_tcp:close(L),
+    Cache = fun() -> maps:get(json, lyn_test:get(C, <<"/_lyn/studio/api/cache">>, Opts)) end,
     try
+        redis(fun(_) -> ?assertMatch(#{<<"store">> := <<"RedisStore">>, <<"listed">> := false, <<"entries">> := [], <<"error">> := null}, Cache()) end),
         [begin
              lyn_cache:use_driver({redis, Url}),
+             #{<<"listed">> := false, <<"error">> := Listing} = Cache(),
+             ?assertEqual({Url, nomatch}, {Url, binary:match(Listing, <<"S3cr">>)}),
              [begin
                   ?assertEqual({Url, A, 500, nomatch}, {Url, A, maps:get(status, R), binary:match(maps:get(body, R), <<"S3cr">>)}),
                   ?assertMatch(#{<<"error">> := <<_, _/binary>>}, maps:get(json, R))

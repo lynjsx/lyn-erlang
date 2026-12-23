@@ -19,15 +19,15 @@
 %%   - a limit on its time, output and memory; the whole process group is killed when it goes over;
 %%   - one run at a time per demo.
 %%
-%% This is not a container: the program runs as the same user, on the same system. So Studio asks before it runs code from a repository other than the default
-%% one, and the browser gets the page in a sandboxed frame (headers/0, and `<iframe sandbox="allow-scripts">`) with no
+%% This is not a container: the program runs as the same user, on the same system. So Studio asks before it runs code
+%% from a repository other than the default one, and the browser gets the page in a sandboxed frame (headers/0, and `<iframe sandbox="allow-scripts">`) with no
 %% access to Studio or the app.
 
 -include("lyn.hrl").
 
 -export([render/3, render/4, headers/0]).
 %% What the other Erlang does
--export([child/0, document/2, check/1, environment/2, profile/3, command/3]).
+-export([child/0, made/2, document/2, check/1, environment/2, profile/3, command/3]).
 
 %% Milliseconds, and bytes of output
 -define(LIMITS, #{time => 10000, output => 5000000}).
@@ -129,6 +129,7 @@ run(Dir, #{time := Time} = Limits) ->
 %% The program to start and its arguments. (The shell sets what Erlang can't: processor time, no file that has anything
 %% in it, no core dump.) Always in a sandbox: there is no way around it for a system without one.
 -spec command({atom(), atom()}, file:filename(), pos_integer()) -> {string(), [string()]}.
+command({win32, _}, _, _) -> fail(<<"Demos run on macOS and Linux only: this system has no sandbox for them">>);
 command(System, Dir, Time) ->
     Script = "ulimit -t " ++ integer_to_list(Time div 1000 + 5) ++ "; ulimit -f 0; ulimit -c 0; exec \"$0\" \"$@\"",
     Erlang = [lyn_erl:program() | arguments()],
@@ -245,7 +246,15 @@ child() ->
     os:unsetenv(?MARK),
     {ok, Source} = file:read_file("demo.lyne"),
     {ok, Title} = file:read_file("title.txt"),
-    %% What the demo prints goes nowhere
+    {Kind, Text} = made(Source, Title),
+    Out = open_port({fd, 1, 1}, [out, binary]),
+    port_command(Out, [Mark, Kind, <<(byte_size(Text)):64>>, Text]),
+    %% (waits until all of it is out)
+    halt(0, [{flush, true}]).
+
+%% The page ($p) or why there is none ($e). What the demo prints goes nowhere.
+-spec made(binary(), binary()) -> {$p | $e, binary()}.
+made(Source, Title) ->
     Nowhere = lyn_erl:printer(none),
     {_, Ref} = spawn_monitor(fun() ->
         group_leader(Nowhere, self()),
@@ -257,15 +266,11 @@ child() ->
             Class:Reason -> {$e, unicode:characters_to_binary(io_lib:format("~p: ~0tP", [Class, Reason, 30]))}
         end})
     end),
-    {Kind, Text} = receive
+    receive
         {'DOWN', Ref, process, _, {made, Made}} -> Made;
         {'DOWN', Ref, process, _, killed} -> {$e, <<"it needs too much memory">>};
         {'DOWN', Ref, process, _, Why} -> {$e, unicode:characters_to_binary(io_lib:format("~0tP", [Why, 30]))}
-    end,
-    Out = open_port({fd, 1, 1}, [out, binary]),
-    port_command(Out, [Mark, Kind, <<(byte_size(Text)):64>>, Text]),
-    %% (waits until all of it is out)
-    halt(0, [{flush, true}]).
+    end.
 
 %% Compiles, checks what it would call, and renders its component `demo` (or its last one)
 -spec document(binary(), binary()) -> binary().

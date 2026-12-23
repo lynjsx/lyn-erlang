@@ -197,3 +197,14 @@ broken_test() ->
         #{<<"tables">> := Tables} = json(get(C, <<"db/tables">>)),
         ?assertMatch([#{<<"rows">> := 1}], [T || #{<<"name">> := <<"people">>} = T <- Tables])
     end).
+
+%% Migrations given as functions: one without a way back is only forgotten
+functions_test() ->
+    with_app([], fun(_, _) ->
+        ok = lyn_migrator:ensure_table(),
+        List = [#{name => <<"1">>, up => fun() -> lyn_db:exec_raw(<<"CREATE TABLE one (n INTEGER)">>) end}],
+        ?assertMatch(#{applied := [<<"1">>]}, lyn_migrator:migrate(List)),
+        ?assertMatch(#{rolled_back := [<<"1">>]}, lyn_migrator:rollback(List)),
+        ?assertMatch([#{ran := false}], lyn_migrator:status(List)),
+        ?assertMatch(#{rows := [#{<<"n">> := 1}], count := 1}, lyn_db:read(<<"SELECT 1 AS n">>, 10, 1000))
+    end).

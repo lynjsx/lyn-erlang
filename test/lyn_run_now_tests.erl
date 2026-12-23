@@ -152,3 +152,52 @@ not_there(C, _, Dir) ->
     ok = file:write_file(Bootstrap, <<"-module(bootstrap).\ninit( -> ok.\n">>),
     ?assertMatch({<<"failed">>, false, <<"The app doesn't ", _/binary>>}, run(C, <<"works">>)),
     ?assertEqual([], effects(Dir)).
+
+%% What the other Erlang makes of it, seen from inside
+outcome_test_() -> {timeout, 60, fun() -> with_app(fun outcome/3) end}.
+outcome(_, _, Dir) ->
+    File = filename:join(Dir, "note.json"),
+    Do = fun(Task) -> lyn_run_now:outcome(unicode:characters_to_binary(Dir), Task, File) end,
+    ?assertMatch(#{<<"status">> := <<"ran">>, <<"error">> := null}, Do(<<"works">>)),
+    %% (the lock it had, for the server to give back if this program had ended there)
+    {ok, Note} = file:read_file(File),
+    ?assertMatch(#{<<"lock">> := Until} when is_integer(Until), lyn_json:decode(Note)),
+    ?assertMatch(#{<<"status">> := <<"failed">>, <<"error">> := <<"error:", _/binary>>}, Do(<<"throws">>)),
+    ?assertMatch(#{<<"status">> := <<"failed">>, <<"ms">> := null, <<"error">> := <<"The task isn't there", _/binary>>}, Do(<<"nobody's">>)),
+    %% Another server of this folder has the task, or the scheduler
+    Studio = filename:join(Dir, ".lyn-cache/studio"),
+    {ok, Release} = lyn_activity:once(Studio, lyn_activity:task_key(<<"works">>)),
+    ?assertEqual(#{<<"status">> => <<"skipped">>}, Do(<<"works">>)),
+    ok = Release(),
+    _ = lyn_db:execute(<<"INSERT INTO lyn_schedule_locks (name, expires_at) VALUES ('works', 9999999999)">>),
+    ?assertEqual(#{<<"status">> => <<"skipped">>}, Do(<<"works">>)),
+    %% The folder for its note is gone: the task runs all the same
+    _ = lyn_db:execute(<<"DELETE FROM lyn_schedule_locks">>),
+    ?assertMatch(#{<<"status">> := <<"ran">>}, lyn_run_now:outcome(unicode:characters_to_binary(Dir), <<"works">>, filename:join(Dir, "gone/note.json"))),
+    %% An app that doesn't compile, doesn't start, or has no settings that can be read
+    Page = filename:join(Dir, "ui/pages/index.lyne"),
+    ok = file:write_file(Page, <<"-page(\"/\").\nindex() -> <p>.\n">>),
+    ?assertMatch(#{<<"error">> := <<"The app doesn't compile: ", _/binary>>}, Do(<<"works">>)),
+    ok = file:write_file(Page, <<"-page(\"/\").\nindex() -> <p>x</p>.\n">>),
+    ok = file:write_file(filename:join(Dir, "app/bootstrap.erl"), <<"-module(bootstrap).\n-export([init/1]).\ninit(_) -> error({down, <<\"app:S3cr/et@1@host\">>}).\n">>),
+    #{<<"error">> := <<"The app doesn't start: ", Why/binary>>} = Do(<<"works">>),
+    ?assertEqual(nomatch, binary:match(Why, <<"S3cr">>)),
+    ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{">>),
+    ?assertMatch(#{<<"status">> := <<"failed">>, <<"error">> := <<_, _/binary>>}, Do(<<"works">>)).
+
+%% Where a task's prints go when the server that reads them may be gone: every way to print is answered
+printer_test() ->
+    {ok, L} = gen_tcp:listen(0, []),
+    gen_tcp:close(L),
+    [begin
+         P = lyn_erl:printer(To),
+         Ask = fun(Request) -> Ref = make_ref(), P ! {io_request, self(), Ref, Request}, receive {io_reply, Ref, R} -> R after 5000 -> timeout end end,
+         ?assertEqual([ok, ok, ok, ok, {error, put_chars}, {error, nope}, {error, enotsup}, {error, enotsup}],
+                      [ok = io:put_chars(P, []), io:format(P, "", []), Ask({put_chars, unicode, []}), Ask({requests, [{setopts, []}, {put_chars, unicode, ""}]}),
+                       Ask({put_chars, unicode, [16#110000]}), Ask({put_chars, unicode, lyn_erl, nope, []}), Ask({requests, [{get_line, unicode, ""}, {setopts, []}]}),
+                       Ask({get_line, unicode, ""})]),
+         ?assertMatch([{binary, true} | _], io:getopts(P)),
+         P ! something_else,
+         ?assertEqual(ok, io:put_chars(P, [])),
+         exit(P, kill)
+     end || To <- [none, {fd, 2, 2}]].

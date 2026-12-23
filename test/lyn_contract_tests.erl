@@ -24,7 +24,7 @@ files() ->
         "ui/pages/staff.lyne" => <<"-module(contract_staff).\n-page(\"/staff/:id\").\n-permission(<<\"staff.view\">>).\n-middleware(contract_mw).\nstaff(P) -> <p>{maps:get(<<\"id\">>, P)}</p>.\n">>,
         "ui/components/shop.lyne" => <<"-module(contract_shop).\n-component.\nbuy_button(#{<<\"sku\">> := Sku}) ->\n    Cart = context(<<\"cart\">>, #{}),\n"
             "    <button onClick={fun() -> Cart := maps:put(Sku, 1, Cart) end}>Buy</button>.\n\n-component.\ncart_badge() ->\n    Cart = context(<<\"cart\">>, #{}),\n    <span>{maps:size(Cart)}</span>.\n\n"
-            "-component.\ncard(#{<<\"title\">> := Title} = Props) ->\n    Count = maps:get(<<\"count\">>, Props, 0),\n    <div permission=\"cards.see\">{Title} {Count}</div>.\n">>,
+            "-component.\ncard(#{<<\"title\">> := Title} = Props) ->\n    Count = maps:get(<<\"count\">>, Props, 0),\n    <div permission=\"cards.view\">{Title} {Count}</div>.\n">>,
         "ui/components/caller.lyne" => <<"-module(contract_caller).\n-component.\ncaller() ->\n    N = state(0),\n    <button onClick={fun() -> N := contract_api:hello(<<\"x\">>, 1) end}>{N}</button>.\n">>,
         "ui/api/api.lyne" => <<"-module(contract_api).\n\n-rpc.\nhello(Name, N) when is_binary(Name), is_integer(N) -> #{<<\"hello\">> => Name}.\n\n"
             "-rpc.\n-service(<<\"billing\">>).\ncharge(Id) -> Id.\n\n"
@@ -32,7 +32,15 @@ files() ->
             "%% Counts\n-admin(#{title => \"Counts\", group => \"Notes\", type => \"stats\", icon => \"star\", order => 5, group_order => 2, ability => \"notes.count\"}).\ncounts() -> #{<<\"notes\">> => 3}.\n\n"
             "-admin(#{title => \"Find\", group => \"Notes\", type => \"table\", columns => [\"id\"], confirm => \"Sure?\", fields => #{\n"
             "    q => #{placeholder => \"text\", help => \"Part of it\"}, kind => #{options => [{\"a\", \"A\"}], min => 1, max => 5, step => 1, default => 2}}}).\n"
-            "-route({get, \"/api/admin/find/:team\"}).\nfind(P) -> P.\n">>
+            "-route({get, \"/api/admin/find/:team\"}).\nfind(P) -> P.\n">>,
+        "ui/api/cards.lyne" => <<"-module(contract_cards).\n\n"
+            "-admin(#{title => \"All cards\", group => \"Cards\", type => \"table\", columns => [\"title\", \"n\"], order => 1, group_order => 1}).\n"
+            "-route({get, \"/api/cards\"}).\ncards() -> #{<<\"items\">> => []}.\n\n"
+            "-admin(#{title => \"Import cards\", group => \"Cards\", type => \"import\", columns => [\"title\", \"n\"]}).\n"
+            "-route({post, \"/api/cards/import\"}).\nimport_cards(P) -> P.\n\n"
+            "-admin(#{title => \"Save a card\", group => \"Cards\", type => \"action\", confirm => \"Sure?\", danger => true, order => 2, fields => [\"title\", {\"copies\", #{input => \"number\"}}]}).\n"
+            "save_card(_Title, _Copies) -> #{<<\"ok\">> => true}.\n\n"
+            "-admin(#{title => \"Numbers\", group => \"Reports\", type => \"stats\", group_order => 3}).\nnumbers() -> #{<<\"cards\">> => 2}.\n">>
     }.
 
 with_app(Files, Fun) ->
@@ -48,6 +56,8 @@ with_app(Files, Fun) ->
     Env = ["LYN_ENV", "LYN_ADMIN_PASSWORD", "LYN_ADMIN_PASSWORD_HASH", "CONTRACT_MODE", "CONTRACT_TOKEN"],
     Saved = [{N, os:getenv(N)} || N <- Env],
     [os:unsetenv(N) || N <- Env],
+    %% (what the .env files of other tests' apps named)
+    _ = persistent_term:erase({lyn_config, dotenv_keys}),
     lyn_admin:configure(#{}),
     lyn_studio:configure(#{}),
     lyn_auth:set_user_loader(undefined),
@@ -72,14 +82,14 @@ with_app(Files, Fun) ->
 
 github(Url0) ->
     Url = iolist_to_binary(Url0),
-    Component = <<"-component.\nbadge(#{<<\"label\">> := L}) -> <span class=\"badge\">{L}</span>.\n">>,
+    Component = <<"-component.\nstatus_badge(#{<<\"label\">> := L}) -> <span class=\"badge\">{L}</span>.\n">>,
     Files = #{
         <<"registry.json">> => lyn_json:encode(#{<<"components">> => [
-            #{<<"name">> => <<"Badge">>, <<"file">> => <<"badge.lyne">>, <<"version">> => <<"1.0.0">>, <<"category">> => <<"Display">>, <<"author">> => <<"someone">>,
-              <<"website">> => <<"https://example.com">>, <<"tags">> => [<<"label">>], <<"demo">> => <<"badge.demo.lyne">>, <<"docs">> => <<"badge.md">>,
-              <<"faq">> => <<"badge.faq.md">>, <<"image">> => <<"badge.png">>, <<"contributedAt">> => <<"2026-01-01">>}]}),
-        <<"badge.lyne">> => Component,
-        <<"badge.md">> => <<"# Badge\n">>,
+            #{<<"name">> => <<"StatusBadge">>, <<"file">> => <<"status_badge.lyne">>, <<"version">> => <<"1.0.0">>, <<"category">> => <<"Display">>, <<"author">> => <<"someone">>,
+              <<"website">> => <<"https://example.com">>, <<"tags">> => [<<"label">>], <<"demo">> => <<"status_badge.demo.lyne">>, <<"docs">> => <<"status_badge.md">>,
+              <<"faq">> => <<"status_badge.faq.md">>, <<"image">> => <<"badge.png">>, <<"contributedAt">> => <<"2026-01-01">>}]}),
+        <<"status_badge.lyne">> => Component,
+        <<"status_badge.md">> => <<"# Badge\n">>,
         <<"kit.lyn-ui.json">> => lyn_json:encode(#{<<"schema">> => <<"lyn-ui/v1">>, <<"name">> => <<"kit">>, <<"source">> => Component})
     },
     case binary:match(Url, <<"/commits/">>) of
@@ -127,13 +137,18 @@ open_pages(Dir, Pages) ->
             ?assertEqual(false, os:getenv("CI")),
             io:format(user, "~nStudio's and the Admin Console's views were NOT opened: node isn't installed~n", []);
         Node ->
-            Port = erlang:open_port({spawn_executable, Node}, [{args, ["test/pages.mjs", File]}, exit_status, stderr_to_stdout, binary]),
-            {Status, Out} = finished(Port, <<>>),
-            [io:format(user, "~nThe pages with these answers:~n~ts~n", [Out]) || Status =/= 0],
-            ?assertEqual(0, Status),
-            io:format(user, "~nStudio and the Admin Console: ~ts", [Out]),
+            said_well(Node, ["test/pages.mjs", File], "Studio and the Admin Console"),
             smoke(Node, Dir, Pages)
-    end.
+    end,
+    Pages.
+
+%% A script of Node's that has nothing to complain about
+said_well(Node, Args, What) ->
+    Port = erlang:open_port({spawn_executable, Node}, [{args, Args}, exit_status, stderr_to_stdout, binary]),
+    {Status, Out} = finished(Port, <<>>),
+    [io:format(user, "~n~ts, with these answers:~n~ts~n", [What, Out]) || Status =/= 0],
+    ?assertEqual({What, 0}, {What, Status}),
+    io:format(user, "~n~ts: ~ts", [What, Out]).
 
 open_smoke(Dir, Pages) ->
     case os:find_executable("node") of
@@ -145,11 +160,7 @@ open_smoke(Dir, Pages) ->
 smoke(Node, Dir, Pages) ->
     File = filename:join(Dir, "smoke.json"),
     ok = file:write_file(File, lyn_json:encode(maps:map(fun(_, #{<<"answers">> := A}) -> A end, Pages))),
-    Port = erlang:open_port({spawn_executable, Node}, [{args, ["test/smoke.js", File, "priv/ui"]}, exit_status, stderr_to_stdout, binary]),
-    {Status, Out} = finished(Port, <<>>),
-    [io:format(user, "~nThe smoke test:~n~ts~n", [Out]) || Status =/= 0],
-    ?assertEqual(0, Status),
-    io:format(user, "The smoke test: ~ts", [Out]).
+    said_well(Node, ["test/smoke.js", File, "priv/ui"], "The smoke test").
 
 finished(Port, Out) ->
     receive
@@ -187,7 +198,24 @@ the_checker_test() ->
     ?assertEqual(46, map_size(maps:get(<<"studio">>, lyn_contract:load()))),
     ?assertEqual(6, map_size(maps:get(<<"admin">>, lyn_contract:load()))).
 
-studio_test_() -> {timeout, 60, fun studio_answers/0}.
+%% Both sides, and then the keyboard and screen reader tests (test/access.js) with what both answered
+both_test_() ->
+    {timeout, 180, fun() ->
+        Pages = maps:merge(studio_answers(), admin_answers()),
+        case os:find_executable("node") of
+            false -> ?assertEqual(false, os:getenv("CI"));
+            Node ->
+                Dir = lyn_test:tmp_dir("access"),
+                try
+                    File = filename:join(Dir, "answers.json"),
+                    ok = filelib:ensure_dir(File),
+                    ok = file:write_file(File, lyn_json:encode(Pages)),
+                    said_well(Node, ["test/access.mjs", File, "priv/ui"], "The keyboard and screen readers")
+                after file:del_dir_r(Dir)
+                end
+        end
+    end}.
+
 studio_answers() ->
     with_app(files(), fun(C, Dir) ->
         {ok, _} = lyn_db:connect(filename:join(Dir, "database/app.sqlite")),
@@ -220,7 +248,7 @@ studio_answers() ->
         #{<<"entries">> := [_, _, _, _]} = studio(C, <<"profiler">>),
 
         O = studio(C, <<"overview">>),
-        ?assertMatch(#{<<"pagesCount">> := 2, <<"endpointsCount">> := 2, <<"recentRequests">> := 4, <<"recentErrors">> := 1, <<"env">> := [_, _]}, O),
+        ?assertMatch(#{<<"pagesCount">> := 2, <<"endpointsCount">> := 4, <<"recentRequests">> := 4, <<"recentErrors">> := 1, <<"env">> := [_, _]}, O),
         [?assertEqual({K, true}, {K, is_integer(maps:get(K, O))}) || K <- [<<"componentsCount">>, <<"tablesCount">>]],
         studio(C, <<"routes">>),
         studio(C, <<"graph">>),
@@ -289,8 +317,8 @@ studio_answers() ->
         %% The UI kit
         Q = <<"&repo=someone/kit&branch=main">>,
         #{<<"items">> := [_]} = studio(C, <<"ui/remote?repo=someone/kit&branch=main">>),
-        [#{<<"kind">> := Kind} = studio(C, <<"ui/remote/preview?file=", F/binary, Q/binary>>) || {F, Kind} <- [{<<"badge.lyne">>, <<"lyn">>}, {<<"badge.md">>, <<"markdown">>}, {<<"kit.lyn-ui.json">>, <<"bundle">>}]],
-        studio(C, <<"ui/remote/install">>, #{<<"file">> => <<"badge.lyne">>, <<"repo">> => <<"someone/kit">>, <<"branch">> => <<"main">>}),
+        [#{<<"kind">> := Kind} = studio(C, <<"ui/remote/preview?file=", F/binary, Q/binary>>) || {F, Kind} <- [{<<"status_badge.lyne">>, <<"lyn">>}, {<<"status_badge.md">>, <<"markdown">>}, {<<"kit.lyn-ui.json">>, <<"bundle">>}]],
+        studio(C, <<"ui/remote/install">>, #{<<"file">> => <<"status_badge.lyne">>, <<"repo">> => <<"someone/kit">>, <<"branch">> => <<"main">>}),
         #{<<"items">> := [#{<<"installed">> := true}]} = studio(C, <<"ui/remote?repo=someone/kit&branch=main">>),
         #{<<"catalog">> := [_ | _], <<"tables">> := [_ | _], <<"files">> := [_ | _]} = studio(C, <<"ui/catalog">>),
         studio(C, <<"ui/add">>, #{<<"name">> => <<"Pagination">>}),
@@ -326,27 +354,27 @@ studio_answers() ->
             <<"auth/impersonation">> => ?EVIL, <<"auth/matrix">> => <<"/staff/:id">>, <<"auth/builtin">> => <<"-permission">>,
             <<"db/tables">> => <<"notes">>, <<"db/table:notes">> => ?EVIL, <<"db/migrations">> => <<"create_notes">>, <<"db/queue">> => <<"c_fails">>,
             <<"activity/live">> => ?EVIL, <<"activity/schedules">> => <<"contract:nightly">>, <<"activity/mail">> => ?EVIL,
-            <<"ui/catalog">> => <<"Pagination">>, <<"ui/remote">> => <<"Badge">>, <<"ui/export">> => <<"shop.lyne">>,
+            <<"ui/catalog">> => <<"Pagination">>, <<"ui/remote">> => <<"StatusBadge">>, <<"ui/export">> => <<"shop.lyne">>,
             <<"profiler/all">> => <<"/api/items/5">>, <<"diagnostics">> => <<"broken.lyne">>
         })})
     end).
 
-admin_test_() -> {timeout, 60, fun admin_answers/0}.
 admin_answers() ->
     with_app(files(), fun(C0, Dir) ->
         {ok, _} = lyn_db:connect(filename:join(Dir, "database/app.sqlite")),
         ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT, role TEXT)">>),
         _ = lyn_db:execute(<<"INSERT INTO users VALUES (1, 'Al', 'al@example.com', 'h', 'admin'), (9007199254740993, NULL, NULL, NULL, NULL), (3, ?, NULL, NULL, NULL)">>, [?EVIL]),
         lyn_permissions:define(<<"reports.view">>, #{label => <<"View reports ", ?EVIL/binary>>, description => <<"See them">>}),
+        lyn_admin:register(<<"rebuild">>, fun() -> #{<<"ok">> => true} end, #{title => "Rebuild the index", group => "Maintenance"}),
         lyn_admin:register(<<"contract-item">>, fun(_) -> ok end, #{title => "Registered", fields => [{"a", #{}}]}),
         C = maps:get(client, lyn_test:post_json(C0, <<"/_lyn/admin/api/dev-login">>, #{<<"id">> => 1}, #{headers => #{<<"x-lyn-admin">> => <<"1">>}})),
         admin(C, <<"rbac/permissions">>, #{<<"key">> => <<"custom.key">>, <<"label">> => <<"Custom">>}),
-        #{<<"role">> := #{<<"id">> := Role}} = admin(C, <<"rbac/roles">>, #{<<"name">> => <<"Editor">>, <<"permissions">> => [<<"custom.key">>, <<"cards.see">>], <<"description">> => <<"d">>}),
+        #{<<"role">> := #{<<"id">> := Role}} = admin(C, <<"rbac/roles">>, #{<<"name">> => <<"Editor">>, <<"permissions">> => [<<"custom.key">>, <<"cards.view">>], <<"description">> => <<"d">>}),
         admin(C, <<"rbac/groups">>, #{<<"name">> => <<"Staff ", ?EVIL/binary>>, <<"roleIds">> => [Role], <<"memberIds">> => [1, <<"9007199254740993">>]}),
-        #{<<"role">> := #{<<"groupIds">> := [_]}} = admin(C, <<"rbac/roles">>, #{<<"id">> => Role, <<"name">> => <<"Editor">>, <<"permissions">> => [<<"cards.see">>]}),
+        #{<<"role">> := #{<<"groupIds">> := [_]}} = admin(C, <<"rbac/roles">>, #{<<"id">> => Role, <<"name">> => <<"Editor">>, <<"permissions">> => [<<"cards.view">>]}),
         admin(C, <<"schema">>),
         #{<<"roles">> := [#{<<"id">> := R1, <<"groupCount">> := 1}], <<"groups">> := [#{<<"id">> := G1}]} = admin(C, <<"rbac">>),
-        admin(C, <<"rbac/inspect?userId=1&check=cards.see">>),
+        admin(C, <<"rbac/inspect?userId=1&check=cards.view">>),
         admin(C, <<"rbac/inspect?userId=9007199254740993">>),
         ?assertEqual([], unseen(<<"admin">>) -- [<<"schema.phpVersion">>, <<"schema.items[].params[].phpType">>,
                                                  <<"rbac/roles.deleted">>, <<"rbac/groups.deleted">>, <<"rbac/permissions.deleted">>]),
@@ -356,14 +384,16 @@ admin_answers() ->
         #{json := #{<<"ok">> := true} = Ran} = lyn_test:post_json(C, <<"/_lyn/admin/api/invoke">>, #{<<"id">> => Counts, <<"args">> => []}, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
         #{json := #{<<"sections">> := [_ | _]} = Docs} = lyn_test:get(C, <<"/_lyn/admin/api/docs">>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
         put(said, maps:merge(get(said), #{{<<"admin">>, <<"docs">>} => Docs, {<<"admin">>, <<"invoke">>} => Ran})),
-        open_pages(Dir, #{<<"admin">> => page(C, <<"admin">>, #{
+        Opened = open_pages(Dir, #{<<"admin">> => page(C, <<"admin">>, #{
             <<"overview">> => <<"Counts">>, <<"notes">> => <<"Counts">>, <<"rbac/roles">> => <<"Editor">>, <<"rbac/groups">> => <<"Staff ", ?EVIL/binary>>,
             <<"rbac/permissions">> => <<"reports.view">>, <<"rbac/inspect">> => <<"al@example.com">>
         })}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/groups">>, {delete, #{<<"id">> => G1}}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/roles">>, {delete, #{<<"id">> => R1}}),
         #{<<"deleted">> := true} = admin(C, <<"rbac/permissions">>, {delete, #{<<"key">> => <<"custom.key">>}}),
-        lyn_admin:unregister(<<"contract-item">>)
+        lyn_admin:unregister(<<"contract-item">>),
+        lyn_admin:unregister(<<"rebuild">>),
+        Opened
     end).
 
 %% Nothing there: no database, queue, cache entries, .env, pages, components
@@ -379,7 +409,7 @@ nothing_there() ->
         ?assertMatch(#{<<"dbAvailable">> := false}, admin(C, <<"rbac">>)),
         %% The pages of an app with nothing in it
         #{<<"commit">> := Commit} = studio(C, <<"ui/remote?repo=lynjsx/erlang-components&branch=main">>),
-        studio(C, <<"ui/remote/preview?file=badge.lyne&repo=lynjsx/erlang-components&branch=", Commit/binary>>),
+        studio(C, <<"ui/remote/preview?file=status_badge.lyne&repo=lynjsx/erlang-components&branch=", Commit/binary>>),
         #{json := Docs} = lyn_test:get(C, <<"/_lyn/admin/api/docs">>, #{headers => #{<<"x-lyn-admin">> => <<"1">>}}),
         put(said, maps:merge(get(said), #{{<<"admin">>, <<"docs">>} => Docs})),
         open_smoke(Dir, #{A => #{<<"answers">> => maps:from_list([{Action, Json} || {{A1, Action}, Json} <- maps:to_list(get(said)), A1 =:= A])}

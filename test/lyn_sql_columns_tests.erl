@@ -43,7 +43,11 @@ insert_test() ->
         {<<"INSERT INTO t SELECT ?, ? FROM u WHERE id = ?">>, [[unknown], [unknown], [<<"id">>]]},
         {<<"INSERT INTO t (a) VALUES (?, ?)">>, [[<<"a">>], [unknown]]},
         {<<"SELECT * FROM (VALUES (?, ?)) v">>, [[unknown], [unknown]]},
-        {<<"INSERT INTO t DEFAULT VALUES">>, []}, {<<"INSERT INTO t">>, []}, {<<"INSERT">>, []}, {<<"INSERT INTO t (a">>, []}, {<<>>, []}
+        {<<"INSERT INTO t DEFAULT VALUES">>, []}, {<<"INSERT INTO t">>, []}, {<<"INSERT">>, []}, {<<"INSERT INTO t (a">>, []}, {<<>>, []},
+        %% MySQL's VALUE, names with $, brackets where a name should be, and a CASE without its END
+        {<<"INSERT INTO t (a, secret) VALUE (1, ?)">>, [[<<"secret">>]]}, {<<"INSERT INTO t (a, my$secret) VALUES (1, ?)">>, [[<<"my$secret">>]]},
+        {<<"INSERT INTO t (a, = secret) VALUES (1, ?)">>, [[<<"secret">>]]},
+        {<<"INSERT INTO t (a, secret) VALUES (CASE WHEN a THEN 1, ?)">>, [[<<"a">>]]}
     ]),
     %% A query inside a value belongs to both
     ?assertEqual([[<<"a">>], [<<"owner">>, <<"token">>]], columns(<<"INSERT INTO t (a, owner) VALUES (?, (SELECT id FROM u WHERE token = ?))">>)).
@@ -59,6 +63,7 @@ compared_test() ->
         {<<"SELECT * FROM t WHERE (a, secret) IN ((?, ?), (?, ?)) AND b = ?">>, [[<<"a">>], [<<"secret">>], [<<"a">>], [<<"secret">>], [<<"b">>]]},
         {<<"SELECT * FROM t WHERE (a, secret) IN (VALUES (?, ?))">>, [[unknown], [unknown]]},
         {<<"SELECT * FROM t WHERE data->>'token' = ?">>, [[<<"data">>, <<"token">>]]},
+        {<<"SELECT * FROM t WHERE data->'token' = ?">>, [[<<"data">>, <<"token">>]]},
         {<<"UPDATE t SET a = a + ?, secret = COALESCE(?, secret) WHERE LOWER(d) = ?">>, [[<<"a">>], [<<"secret">>], [<<"d">>]]},
         {<<"UPDATE t SET a = REPLACE(a, ?, ?), secret = ?">>, [[<<"a">>], [<<"a">>], [<<"secret">>]]},
         {<<"SELECT * FROM t LIMIT ? OFFSET ?">>, [[], []]},

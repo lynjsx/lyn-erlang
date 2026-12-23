@@ -12,7 +12,7 @@
 
 -export([run/2, run/3]).
 %% What the other Erlang does
--export([child/0]).
+-export([child/0, outcome/3]).
 
 %% How long Studio waits for the end of a task
 -define(WAIT_MS, 30000).
@@ -125,7 +125,13 @@ child() ->
     group_leader(whereis(user), self()),
     {ok, Json} = file:read_file(File),
     #{<<"root">> := Root, <<"task">> := Task} = lyn_json:decode(Json),
-    Result = try
+    note(File, outcome(Root, Task, File)),
+    halt(0).
+
+%% What becomes of the task in the app that is in this folder
+-spec outcome(binary(), binary(), file:filename()) -> map().
+outcome(Root, Task, File) ->
+    try
         {ok, _} = application:ensure_all_started(lyn),
         Cfg = (lyn_config:load_file(unicode:characters_to_list(Root)))#lyn_config{hot_reload = false, studio = false},
         _ = lyn_project:load(Cfg),
@@ -134,9 +140,7 @@ child() ->
         throw:{lyn_compile_error, Err} -> failed([<<"The app doesn't compile: ">>, lyn_compile_error:format(Err)]);
         error:{lyn_config_error, Why} -> failed(Why);
         Class:Why -> failed([<<"The app doesn't start: ">>, lyn_mask:reason(Class, Why)])
-    end,
-    note(File, Result),
-    halt(0).
+    end.
 
 %% (written whole before it has its name: a program that is killed leaves the note before it)
 note(File, Note) ->

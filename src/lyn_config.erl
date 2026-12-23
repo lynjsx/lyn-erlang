@@ -141,6 +141,8 @@ load_file(Dir0) ->
     Csp = opt_key(<<"csp">>, Raw, undefined),
     Wrong = lists:reverse(case erase(?WRONG_KEYS) of undefined -> []; W -> W end),
     [notice(<<"lyn.json: ", Problem/binary, " (the default is used)">>) || Problem <- Wrong],
+    [notice(<<"lyn.json: \"", K/binary, "\" isn't one of Lyn's settings: did you mean \"", Meant/binary, "\"?">>)
+     || {K, Meant} <- misspelled(maps:keys(Raw))],
     #lyn_config{
         root = RootBin,
         sources = Sources,
@@ -181,6 +183,18 @@ load_file(Dir0) ->
         components = Components,
         problems = [<<"lyn.json: ", Problem/binary>> || Problem <- Wrong]
     }.
+
+%% Keys that are nearly one of Lyn's, and that one. (Any other key is the app's own; it may be near, too: only said.)
+misspelled(Keys) ->
+    Known = [<<"name">>, <<"title">>, <<"env">>, <<"debug">>, <<"hotReload">>, <<"hot_reload">>, <<"studio">>, <<"admin">>, <<"sources">>,
+             <<"components">>, <<"pages">>, <<"public">>, <<"cache">>, <<"storageDir">>, <<"storage_dir">>, <<"migrations">>, <<"database">>,
+             <<"navigation">>, <<"bootstrap">>, <<"host">>, <<"port">>, <<"secret">>, <<"serviceSecret">>, <<"sessionDriver">>,
+             <<"sessionDir">>, <<"sessionCookie">>, <<"sessionTtl">>, <<"sessionSecure">>, <<"cacheDriver">>, <<"cacheFileDir">>,
+             <<"redisUrl">>, <<"mercureUrl">>, <<"mercureJwt">>, <<"mail">>, <<"storage">>, <<"oauth">>, <<"services">>, <<"limits">>,
+             <<"trustedProxies">>, <<"csp">>],
+    Letters = fun(K) -> lists:sort(string:to_graphemes(string:lowercase(K))) end,
+    lists:append([lists:sublist([{K, N} || N <- Known, Letters(K) =:= Letters(N) orelse string:jaro_similarity(string:lowercase(K), string:lowercase(N)) > 0.9], 1)
+                  || K <- Keys, not lists:member(K, Known)]).
 
 %% Says once (per Erlang node) that a project uses an older key or folder
 notice(Text) ->

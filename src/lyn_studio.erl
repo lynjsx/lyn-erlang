@@ -16,6 +16,7 @@
 %% (POST and a studio call) or a frame (Sec-Fetch-Site: same-origin).
 
 -include("lyn.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -export([handle/2, configure/1, page/0, describe/1]).
 
@@ -854,16 +855,18 @@ ui_export(Req, #{config := Cfg} = Project) ->
     Root = filename:absname(unicode:characters_to_list(Cfg#lyn_config.root)),
     Abs = filename:absname(filename:join(Root, unicode:characters_to_list(RelFile))),
     Known = [filename:absname(unicode:characters_to_list(to_bin(F))) || F <- project_files(Project)],
-    case lists:member(Abs, Known) andalso lists:suffix(".lyne", Abs) andalso plain_file(Abs) of
-        false -> error_json(<<"Only .lyne files inside configured project sources can be exported">>, 404);
-        true -> json(#{<<"ok">> => true, <<"bundle">> => lyn_ui_kit:export(Abs, Meta)})
+    %% (the name as the project has it, when the system takes small and capital letters, or both ways to write an accent,
+    %% for the same)
+    case [F || F <- Known, lists:suffix(".lyne", F), F =:= Abs orelse string:equal(F, Abs, true, nfc), {ok, This} <- [plain_file(F)], F =:= Abs orelse {ok, This} =:= plain_file(Abs)] of
+        [] -> error_json(<<"Only .lyne files inside configured project sources can be exported">>, 404);
+        [Found | _] -> json(#{<<"ok">> => true, <<"bundle">> => lyn_ui_kit:export(Found, Meta)})
     end.
 
-%% A file of its own: not a link (to a file outside the project), and still there
+%% A file of its own, not a link (to a file outside the project), and still there: which one it is
 plain_file(Path) ->
     case file:read_link_info(Path) of
-        {ok, Info} -> element(3, Info) =:= regular;
-        _ -> false
+        {ok, #file_info{type = regular, major_device = Disk, inode = N}} -> {ok, {Disk, N}};
+        _ -> none
     end.
 
 ui_install(Req, #{config := Cfg}) ->

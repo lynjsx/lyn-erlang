@@ -94,6 +94,22 @@ failures_test_() ->
         end)
     end}.
 
+%% What the other Erlang does with a source, seen from inside
+made_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Made = fun(Source) -> {Kind, Text} = lyn_remote_demo:made(Source, <<"T">>), {Kind, Text} end,
+    try
+        {$p, Page} = Made(demo(<<"io:format(\"printed\"), <p>made</p>">>)),
+        ?assertMatch({_, _}, binary:match(Page, <<"<p>made</p>">>)),
+        ?assertEqual(nomatch, binary:match(Page, <<"printed">>)),
+        ?assertMatch({$e, <<"demo.lyne:", _/binary>>}, Made(demo(<<"<p>">>))),
+        ?assertMatch({$e, <<"The demo calls os:cmd/1. ", _/binary>>}, Made(demo(<<"<p>{os:cmd(\"id\")}</p>">>))),
+        ?assertEqual({$e, <<"error: badarg">>}, Made(demo(<<"X = hd(tl([1])), <p>{X}</p>">>)))
+    after
+        [begin code:purge(M), code:delete(M), code:purge(M) end || {M, _} <- code:all_loaded(), lists:prefix("lyn_studio_demo", atom_to_list(M))],
+        lyn_component_registry:clear()
+    end.
+
 %% The same demo twice at once: one after the other, and the second says so when the first takes too long
 one_at_a_time_test_() ->
     {timeout, 60, fun() ->
@@ -184,6 +200,21 @@ sandbox_test_() ->
             file:del_dir_r(Dir)
         end
     end}.
+
+%% The command of each system, on every system: both name the sandbox before Erlang, and the folders it may read
+commands_test() ->
+    {_, ["-c", Script | Mac]} = lyn_remote_demo:command({unix, darwin}, "/some/wh\"ere", 10000),
+    ?assertMatch({match, _}, re:run(Script, "^ulimit -t 15; ulimit -f 0; ulimit -c 0; exec")),
+    ["/usr/bin/sandbox-exec", "-p", Profile, Erlang | _] = Mac,
+    ?assertEqual(lyn_erl:program(), Erlang),
+    ?assertMatch("(version 1)\n(deny default)\n" ++ _, Profile),
+    [?assertNotEqual({P, nomatch}, {P, string:find(Profile, P)}) || P <- ["(subpath \"/some/wh\\\"ere\")", "(literal \"/some\")", "(literal \"" ++ Erlang ++ "\")"]],
+    [?assertEqual({P, nomatch}, {P, string:find(Profile, P)}) || P <- ["network", "mach", "file-write*", "(allow default)", "(subpath \"/\")"]],
+    {_, ["-c", Script, _ | Linux]} = lyn_remote_demo:command({unix, linux}, "/some/where", 10000),
+    {Before, ["--", Erlang | _]} = lists:splitwith(fun(A) -> A =/= "--" end, Linux),
+    ?assert(lists:member("/some/where", Before)),
+    ?assertNot(lists:member("/", Before)),
+    ?assertEqual(<<"Demos run on macOS and Linux only: this system has no sandbox for them">>, err(fun() -> lyn_remote_demo:command({win32, nt}, "C:/x", 10000) end)).
 
 %% A system that has no sandbox: the demo isn't started
 no_sandbox_test() ->

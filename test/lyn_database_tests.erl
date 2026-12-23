@@ -239,6 +239,9 @@ accounts_test() ->
         ?assertMatch({#{<<"id">> := 3}, #{<<"id">> := 2}, undefined}, {lyn_auth:find_account(<<"3">>, null), lyn_auth:find_account(null, <<"B@x.y">>), lyn_auth:find_account(4, null)}),
         ?assertEqual([#{<<"id">> => 1}, #{<<"id">> => 2}, #{<<"id">> => 3, <<"sub">> => 3}, #{}],
                      [lyn_auth:with_id(U) || U <- [#{<<"id">> => 1}, #{id => 2}, #{<<"sub">> => 3}, #{}]]),
+        %% No key and no `id`: found by the email address, and nobody by an id
+        ok = lyn_db:exec_raw(<<"DROP TABLE users; CREATE TABLE users (email TEXT); INSERT INTO users VALUES ('d@x.y')">>),
+        ?assertEqual({[], #{<<"email">> => <<"d@x.y">>}, undefined}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"D@x.y">>), lyn_auth:find_account(<<"1">>, null)}),
         %% A table that can't be read: nobody
         ok = lyn_db:exec_raw(<<"DROP TABLE users; CREATE TABLE users (x TEXT)">>),
         ?assertEqual({[], undefined}, {lyn_auth:accounts(10), lyn_auth:find_account(null, <<"a@x.y">>)})

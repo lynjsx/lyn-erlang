@@ -193,6 +193,15 @@ unknown_keys_test() ->
     ?assertEqual([1, #{<<"x">> => null}], maps:get(<<"frobnicate">>, Cfg#lyn_config.extra)),
     ?assertEqual(8080, Cfg#lyn_config.port).
 
+%% Nearly one of Lyn's: said, for "env" misspelled would leave Studio open on a server
+misspelled_keys_test() ->
+    Notice = fun(K, Meant) -> {lyn_config, notice, <<"lyn.json: \"", K/binary, "\" isn't one of Lyn's settings: did you mean \"", Meant/binary, "\"?">>} end,
+    Wrong = [Notice(<<"evn">>, <<"env">>), Notice(<<"databse">>, <<"database">>), Notice(<<"trustedproxies">>, <<"trustedProxies">>)],
+    [persistent_term:erase(N) || N <- Wrong],
+    Before = [K || {{lyn_config, notice, _} = K, _} <- persistent_term:get()],
+    _ = load(<<"{\"evn\": \"production\", \"databse\": \"x\", \"trustedproxies\": [], \"namespace\": \"App\", \"tests\": 1, \"\": 1, \"port\": 8080}">>),
+    ?assertEqual(lists:sort(Wrong), lists:sort([K || {{lyn_config, notice, _} = K, _} <- persistent_term:get()] -- Before)).
+
 %% Old and new keys together: the new one wins, and nothing is said about the old one
 old_and_new_keys_test() ->
     Notice = {lyn_config, notice, <<"lyn.json: \"title\" is now \"name\"">>},

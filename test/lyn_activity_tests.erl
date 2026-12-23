@@ -150,7 +150,11 @@ mails_test() ->
         [?assertEqual({400, <<"An id is required">>}, refusal(get(C, <<"mail/message", Q/binary>>))) || Q <- [<<>>, <<"?id=">>]],
         ?assertEqual(405, maps:get(status, get(C, <<"mail/clear">>))),
         ?assertEqual(#{<<"ok">> => true}, json(post(C, <<"mail/clear">>, #{}))),
-        ?assertEqual({[], []}, {messages(C), kept(Dir)})
+        ?assertEqual({[], []}, {messages(C), kept(Dir)}),
+        %% A transport that crashes: noted, and the app gets the same error as without Studio
+        ?assertError(function_clause, lyn_mail:send(#{to => <<"ann@x.example">>, subject => <<"Never">>, text => <<"T">>},
+                                                    #{driver => <<"http">>, url => <<"http://127.0.0.1:1/">>, api_key => 5})),
+        ?assertMatch([#{<<"subject">> := <<"Never">>, <<"status">> := <<"failed">>, <<"error">> := <<"function_clause">>}], messages(C))
     end).
 
 %% Large, many-sided and odd: what is kept is short and valid, and the mail itself isn't changed
@@ -345,6 +349,25 @@ one_bad_task_test() ->
         %% In production nothing notes that a task runs, and nothing is said about it
         ?assertEqual(not_found, lyn_schedule:run_now(<<"nobody">>)),
         ?assertMatch({ran, _, null}, lyn_schedule:run_now(<<"d">>))
+    end).
+
+%% The scheduler's own loop: what is due runs once in its minute, and a task that fails doesn't end it
+loop_test() ->
+    with_app(fun(_, _, _) ->
+        Me = self(),
+        [lyn_schedule:register(N, E, F, #{without_overlapping => false}) || {N, E, F} <- [
+            {<<"a">>, <<"every day">>, fun() -> Me ! a end}, {<<"b">>, <<"* * * * *">>, fun() -> error(on_purpose) end},
+            {<<"c">>, <<"* * * * *">>, fun() -> Me ! {c, erlang:system_time(second) div 60} end}]],
+        {Pid, Ref} = spawn_monitor(fun() -> lyn_schedule:work() end),
+        try
+            {c, Minute} = receive {c, _} = M -> M after 5000 -> none end,
+            timer:sleep(300),
+            ?assertEqual([], [Again || {messages, L} <- [process_info(self(), messages)], {c, Minute1} = Again <- L, Minute1 =:= Minute]),
+            ?assert(is_process_alive(Pid))
+        after
+            exit(Pid, kill),
+            receive {'DOWN', Ref, process, Pid, _} -> ok end
+        end
     end).
 
 %% A lock that ran out while its task went on belongs to the next run
