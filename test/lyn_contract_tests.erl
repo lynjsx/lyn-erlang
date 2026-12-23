@@ -198,6 +198,15 @@ the_checker_test() ->
     ?assertEqual(46, map_size(maps:get(<<"studio">>, lyn_contract:load()))),
     ?assertEqual(6, map_size(maps:get(<<"admin">>, lyn_contract:load()))).
 
+%% Cases of test/pages.js that look for the tables, mails, tasks and roles of the app that Lyn for PHP tests them with
+-define(OF_ANOTHER_APP, [
+    <<"everyStudioView">>, <<"sectionsAPortDoesNotHave">>, <<"adminSaysWhatWentWrong">>,
+    <<"roleAndGroupIdsComeBackAsTheyWere">>, <<"membersWhoAreNotListedStay">>,
+    <<"bigNumbersKeepTheirDigits">>, <<"pagesOfATable">>, <<"linksAreOnlyWebLinks">>,
+    <<"aDemoRunsSomeonesCode">>, <<"activityWithData">>, <<"liveHub">>, <<"runNow">>,
+    <<"runNowAndGoingElsewhere">>, <<"runsOfATask">>, <<"aMail">>, <<"aMailThatNeverSettles">>,
+    <<"aConnectionThatHangsOrFails">>, <<"thePreviewHasTheFocus">>]).
+
 %% Both sides, and then the keyboard and screen reader tests (test/access.js) with what both answered
 both_test_() ->
     {timeout, 180, fun() ->
@@ -210,11 +219,30 @@ both_test_() ->
                     File = filename:join(Dir, "answers.json"),
                     ok = filelib:ensure_dir(File),
                     ok = file:write_file(File, lyn_json:encode(Pages)),
-                    said_well(Node, ["test/access.mjs", File, "priv/ui"], "The keyboard and screen readers")
+                    said_well(Node, ["test/access.mjs", File, "priv/ui"], "The keyboard and screen readers"),
+                    page_cases(Node, Dir, maps:map(fun(_, #{<<"answers">> := A}) -> A end, Pages))
                 after file:del_dir_r(Dir)
                 end
         end
     end}.
+
+%% The checks of the shared pages that every port has (test/pages.js and activity.js, lyn-php's, unchanged), clicked
+%% through with this app's answers. test/access.mjs runs the ones of access.js again, with every view of this port.
+page_cases(Node, Dir, #{<<"studio">> := Studio} = Answers) ->
+    %% They know a library by lyn-php's address and a component by a name that Erlang writes small, and ask for a mail
+    %% that is kept in memory, which isn't a transport of this port
+    #{<<"mail">> := #{<<"messages">> := [Mail | Mails]} = Kept, <<"graph">> := #{<<"components">> := Components} = Graph} = Studio,
+    [Library | _] = [V || {<<"ui/remote?", _/binary>>, V} <- maps:to_list(Studio)],
+    Named = Studio#{<<"mail">> := Kept#{<<"messages">> := [Mail#{<<"transport">> := <<"memory">>} | Mails]},
+                    <<"ui/remote?repo=lynjsx/php-components&branch=main">> => Library,
+                    <<"graph">> := Graph#{<<"components">> := [case C of #{<<"name">> := <<"card">>} -> C#{<<"name">> := <<"Card">>}; _ -> C end || C <- Components]}},
+    File = filename:join(Dir, "cases.json"),
+    ok = file:write_file(File, lyn_json:encode(Answers#{<<"studio">> := Named})),
+    Port = erlang:open_port({spawn_executable, Node}, [{args, ["test/pages.js", "priv/ui", File]}, exit_status, binary]),
+    {_, Out} = finished(Port, <<>>),
+    Cases = [lyn_json:decode(L) || L <- binary:split(Out, <<"\n">>, [global]), L =/= <<>>],
+    ?assert(length(Cases) > 70),
+    ?assertEqual([], [{N, maps:get(<<"message">>, Case, null)} || #{<<"name">> := N, <<"ok">> := false} = Case <- Cases, not lists:member(N, ?OF_ANOTHER_APP)]).
 
 studio_answers() ->
     with_app(files(), fun(C, Dir) ->
