@@ -164,6 +164,15 @@ at_once_test() ->
         %% A process that dies in a transaction on it leaves neither the transaction nor the connection behind
         {Pid, Ref} = spawn_monitor(fun() -> lyn_db:transaction(reports, fun() -> lyn_db:execute(reports, <<"DELETE FROM sales">>, []), exit(self(), kill), timer:sleep(1000) end) end),
         receive {'DOWN', Ref, process, Pid, killed} -> ok end,
+        ?assertMatch({2, 2}, Ask(2)),
+        %% Its program ends, and many need it at the same moment: it is opened once (the second would close it under the first)
+        [begin
+             exit(lyn_db:connection(reports), kill),
+             timer:sleep(20),
+             Me = self(),
+             [spawn_link(fun() -> Me ! {opened, lyn_db:connection(reports)} end) || _ <- lists:seq(1, 20)],
+             ?assertMatch([_], lists:usort([receive {opened, P} -> P after 10000 -> error(timeout) end || _ <- lists:seq(1, 20)]))
+         end || _ <- [1, 2, 3]],
         ?assertMatch({2, 2}, Ask(2))
     end).
 

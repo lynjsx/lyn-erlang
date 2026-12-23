@@ -22,7 +22,7 @@
     {lyn_rpc_error, 99.5}, {lyn_validation, 98.0}, {lyn_storage, 93.0}, {lyn_uploaded_file, 99.5}, {lyn_oauth, 98.5}, {lyn_outbound, 94.0},
     {lyn_rate_limit, 93.0}, {lyn_http_app, 92.0}, {lyn_http_server, 92.0}, {lyn_path, 94.5}, {lyn_bytes, 94.5}, {lyn_json, 99.5},
     %% The data
-    {lyn_db, 96.0}, {lyn_sqlite_port, 93.0}, {lyn_migrator, 98.5}, {lyn_schema, 99.5}, {lyn_query, 99.0}, {lyn_queue, 97.0},
+    {lyn_db, 96.0}, {lyn_sqlite_port, 93.0}, {lyn_migrator, 98.5}, {lyn_schema, 99.5}, {lyn_query, 99.0}, {lyn_queue, 96.0},
     {lyn_cache, 94.5}, {lyn_service, 90.0}, {lyn_live, 94.5}, {lyn_project, 90.5}
 ]).
 

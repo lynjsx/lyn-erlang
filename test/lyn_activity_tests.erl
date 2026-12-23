@@ -363,7 +363,9 @@ loop_test() ->
             {c, Minute} = receive {c, _} = M -> M after 5000 -> none end,
             timer:sleep(300),
             ?assertEqual([], [Again || {messages, L} <- [process_info(self(), messages)], {c, Minute1} = Again <- L, Minute1 =:= Minute]),
-            ?assert(is_process_alive(Pid))
+            ?assert(is_process_alive(Pid)),
+            ?assertEqual([], lyn_schedule:run_minute(Minute, Minute)),
+            ?assertMatch([{error, <<"b">>, _}, {ok, <<"c">>}], lyn_schedule:run_minute(Minute + 1, Minute))
         after
             exit(Pid, kill),
             receive {'DOWN', Ref, process, Pid, _} -> ok end

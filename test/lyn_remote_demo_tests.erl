@@ -99,7 +99,11 @@ made_test() ->
     {ok, _} = application:ensure_all_started(lyn),
     Made = fun(Source) -> {Kind, Text} = lyn_remote_demo:made(Source, <<"T">>), {Kind, Text} end,
     try
-        {$p, Page} = Made(demo(<<"io:format(\"printed\"), <p>made</p>">>)),
+        %% (what it prints goes nowhere: not to this process's own output)
+        Usual = group_leader(),
+        group_leader(self(), self()),
+        {$p, Page} = try Made(demo(<<"io:format(\"printed\"), <p>made</p>">>)) after group_leader(Usual, self()) end,
+        ?assertEqual(nothing, receive {io_request, _, _, _} -> printed after 0 -> nothing end),
         ?assertMatch({_, _}, binary:match(Page, <<"<p>made</p>">>)),
         ?assertEqual(nomatch, binary:match(Page, <<"printed">>)),
         ?assertMatch({$e, <<"demo.lyne:", _/binary>>}, Made(demo(<<"<p>">>))),
@@ -275,6 +279,9 @@ refused_test() ->
         {demo(<<"<p>{a()}</p>">>, <<"a() -> b().\nb() -> os:cmd(\"id\").\n">>), Calls(<<"os:cmd/1">>)},
         {demo(<<"<p>{cmd(\"id\")}</p>">>, <<"-import(os, [cmd/1]).\n">>), Calls(<<"os:cmd/1">>)},
         {demo(<<"<p>x</p>">>, <<"-component.\nother() -> <p>{os:cmd(\"id\")}</p>.\n">>), Calls(<<"os:cmd/1">>)},
+        %% The defaults of a record's fields stand in no function
+        {<<"-record(item, {a = os:cmd(\"id\")}).\n", (demo(<<"R = #item{}, <p>{R#item.a}</p>">>))/binary>>, Calls(<<"os:cmd/1">>)},
+        {<<"-record(item, {a = own()}).\n", (demo(<<"R = #item{}, <p>{R#item.a}</p>">>, <<"own() -> os:cmd(\"id\").\n">>))/binary>>, Calls(<<"os:cmd/1">>)},
         {demo(<<"<p>x</p>">>, <<"-compile({parse_transform, ms_transform}).\n">>), <<"A demo can't change how it is compiled">>},
         {demo(<<"<p>x</p>">>, <<"-compile(export_all).\n">>), <<"A demo can't change how it is compiled">>}
     ]],

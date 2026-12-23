@@ -10,7 +10,7 @@
     clear/0,
     tasks/0,
     matches_cron/2, problem/1, next_run/2,
-    run_due/0, run_due/1,
+    run_due/0, run_due/1, run_minute/2,
     run_now/1, run_now/2, release_lock/2,
     work/0
 ]).
@@ -115,11 +115,14 @@ work() ->
 %% Once in each minute: the pause ends when the next one starts, however long the tasks took
 work_loop(Last) ->
     Minute = erlang:system_time(second) div 60,
-    %% (the clock may be a little behind the timer: never twice in the same minute)
     [io:format(standard_error, "[lyn-schedule] ~ts failed: ~ts~n", [Name, lyn_mask:reason(C, R)])
-     || Minute =/= Last, {error, Name, {C, R}} <- run_due()],
+     || {error, Name, {C, R}} <- run_minute(Minute, Last)],
     timer:sleep(max(20, (Minute + 1) * 60000 - erlang:system_time(millisecond))),
     work_loop(Minute).
+
+%% (the clock may be a little behind the timer: never twice in the same minute)
+run_minute(Minute, Minute) -> [];
+run_minute(_, _) -> run_due().
 
 %% ---------------------------------------------------------------------------------------------
 %% Cron expressions: Min Hour Dom Month Dow, all in UTC. A day matches when the day of the month and the weekday both do.
