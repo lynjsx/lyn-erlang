@@ -142,7 +142,7 @@ answer(Service, {ok, #{status := S, body := RBody}}) ->
             {error, 502, <<"Service call failed">>, #{}}
     end;
 answer(Service, {error, Reason}) ->
-    logger:error("Lyn: calling the service ~s failed: ~p", [Service, Reason]),
+    logger:error("Lyn: calling the service ~s failed: ~ts", [Service, lyn_mask:reason(Reason)]),
     {error, 502, <<"Service call failed">>, #{}}.
 
 %% Launch all configured services as supervised local Erlang HTTP listeners!

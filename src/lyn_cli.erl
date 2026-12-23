@@ -266,11 +266,9 @@ cmd_build(Opts) ->
     ok = file:write_file(filename:join([OutDir, "assets", "components.js"]), lyn_browser_runtime:with_components(AllJs, #{})),
     %% 2. Compile every .lyne file to `.beam` inside `dist/ebin/`
     lists:foreach(
-        fun(#{module := Mod, erl_code := ErlCode}) ->
-            ErlPath = filename:join([OutDir, "ebin", atom_to_list(Mod) ++ ".erl"]),
-            ok = file:write_file(ErlPath, ErlCode),
-            {ok, _} = compile:file(ErlPath, [{outdir, filename:join(OutDir, "ebin")}, nowarn_unused_vars, nowarn_unused_function, nowarn_shadow_vars]),
-            _ = file:delete(ErlPath)
+        fun(Compiled) ->
+            {Mod, Beam} = lyn_file_compiler:beam(Compiled),
+            ok = file:write_file(filename:join([OutDir, "ebin", atom_to_list(Mod) ++ ".beam"]), Beam)
         end,
         maps:get(compiled, Project)
     ),

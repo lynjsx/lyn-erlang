@@ -194,7 +194,7 @@ handle(Rest, #lyn_req{query = Q}, #lyn_config{oauth = OAuthCfg}) ->
                                             lyn_response:redirect(<<"/">>, 302)
                                     end;
                                 {error, Reason} ->
-                                    logger:error("Lyn: OAuth sign-in with ~s failed: ~p", [Provider, Reason]),
+                                    logger:error("Lyn: OAuth sign-in with ~s failed: ~ts", [Provider, lyn_mask:reason(Reason)]),
                                     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Sign-in with this provider failed">>}, 502)
                             end
                     end;

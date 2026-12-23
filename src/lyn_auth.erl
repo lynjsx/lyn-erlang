@@ -394,7 +394,7 @@ load_user(Who) ->
                 _ -> undefined
             catch
                 Class:Reason ->
-                    logger:error("lyn_auth: the user loader failed, so the request has no user: ~p:~p", [Class, Reason]),
+                    logger:error("lyn_auth: the user loader failed, so the request has no user: ~ts", [lyn_mask:reason(Class, Reason)]),
                     undefined
             end;
         _ -> Who

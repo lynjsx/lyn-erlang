@@ -250,11 +250,11 @@ exports(File, Root) ->
             unknown
     end.
 
-write_cache_artifacts(CachePath, #{module := Mod, erl_code := ErlCode, js_code := JsCode}) ->
+write_cache_artifacts(CachePath, #{module := Mod, js_code := JsCode} = Compiled) ->
     ModStr = atom_to_list(Mod),
     ErlFile = filename:join([unicode:characters_to_list(CachePath), "erl", ModStr ++ ".erl"]),
     _ = filelib:ensure_dir(ErlFile),
-    _ = file:write_file(ErlFile, ErlCode),
+    _ = file:write_file(ErlFile, lyn_file_compiler:erlang_code(Compiled)),
     case JsCode of
         <<>> -> ok;
         _ ->

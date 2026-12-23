@@ -40,7 +40,7 @@
 answer(#lyn_req{path = Path} = Req, #{config := Cfg} = Project0) ->
     try lyn_project:for_request(Path, Project0) of
         Project -> handle(Req, Project)
-    catch throw:{lyn_compile_error, Err} -> lyn_error_page:render_compile_error(Err, Cfg)
+    catch throw:{lyn_compile_error, Err} -> lyn_error_page:compile_error(Err, Req, Cfg)
     end.
 
 handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
@@ -74,20 +74,10 @@ guarded(Req, Cfg, Fun) ->
         throw:{lyn_rpc_error, Status, Msg, Errors} ->
             lyn_response:json(#{<<"ok">> => false, <<"error">> => Msg, <<"errors">> => Errors}, Status);
         throw:{lyn_compile_error, Err} ->
-            lyn_error_page:render_compile_error(Err, Cfg);
+            lyn_error_page:compile_error(Err, Req, Cfg);
         Class:Reason:Stack ->
             lyn_profiler:record_error(Class, Reason, Stack),
-            logger:error("~s ~s failed: ~p:~p~n~p", [Req#lyn_req.method, Req#lyn_req.path, Class, Reason, Stack]),
-            case lyn_request:wants_json(Req) of
-                true ->
-                    Msg = case Cfg#lyn_config.debug of
-                        true -> iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]));
-                        false -> <<"Internal server error">>
-                    end,
-                    lyn_response:json(#{<<"ok">> => false, <<"error">> => Msg}, 500);
-                false ->
-                    lyn_error_page:render_exception(Class, Reason, Stack, Req, Cfg)
-            end
+            lyn_error_page:exception(Class, Reason, Stack, Req, Cfg)
     end.
 
 handle_hmr(Req, Cfg) ->

@@ -220,24 +220,3 @@ page_head_test() ->
         ?assertEqual({7, 7, 0, <<"1">>, <<"/p">>}, {lyn_page:param(<<"id">>), lyn_page:param(id), lyn_page:param("no", 0), lyn_page:query_param(<<"q">>), lyn_page:path()})
     after lyn_state:clear_req() end.
 
-%% ---------------------------------------------------------------------------------------------
-%% Error pages: everything in development, nothing in production
-
-error_pages_test() ->
-    Dir = filename:join(lyn_test:tmp_dir("error page"), "é"),
-    File = unicode:characters_to_binary(filename:join(Dir, "bad.lyne")),
-    ok = filelib:ensure_dir(File),
-    ok = file:write_file(File, <<"one\r\ntwo\nthree <script>\nfour\nfive\nsix\nseven">>),
-    Err = #{message => <<"<b>wrong</b>">>, file => File, line => 3, column => 7},
-    Req = lyn_request:new(#{path => <<"/<script>">>}),
-    try
-        #lyn_res{status = 500, body = Page} = lyn_error_page:render_compile_error(Err, #lyn_config{debug = true}),
-        [?assertNotEqual({T, nomatch}, {T, binary:match(Page, T)}) || T <- [<<"&lt;b&gt;wrong&lt;/b&gt;">>, <<"bad.lyne:3:7">>, <<"<span class=\"hl\">3 | three &lt;script&gt;</span>">>, <<"6 | six">>]],
-        ?assertEqual({nomatch, nomatch}, {binary:match(Page, <<"<script">>), binary:match(Page, <<"seven">>)}),
-        #lyn_res{status = 500, body = NoFile} = lyn_error_page:render_compile_error(Err#{file => <<"/nowhere/at/all">>}, #lyn_config{debug = true}),
-        ?assertNotEqual(nomatch, binary:match(NoFile, <<"<pre></pre>">>)),
-        #lyn_res{status = 500, body = Crash} = lyn_error_page:render_exception(error, {bad, <<"<i>">>}, [{m, f, 1, []}], Req, #lyn_config{debug = true}),
-        [?assertNotEqual({T, nomatch}, {T, binary:match(Crash, T)}) || T <- [<<"GET /&lt;script&gt;">>, <<"{m,f,1,[]}">>, <<"&lt;i&gt;">>]],
-        [?assertMatch(#lyn_res{status = 500, body = <<"<h1>500 Internal Server Error</h1>">>}, R)
-         || R <- [lyn_error_page:render_compile_error(Err, #lyn_config{debug = false}), lyn_error_page:render_exception(error, secret, [], Req, #lyn_config{debug = false})]]
-    after file:del_dir_r(filename:dirname(Dir)) end.

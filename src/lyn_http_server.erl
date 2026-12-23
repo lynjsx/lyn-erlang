@@ -173,7 +173,7 @@ handle_conn(Sock, RemoteIp, #{config := Cfg} = Project, Port) ->
         end
     catch
         Class:Reason:Stack ->
-            logger:error("Lyn: the request failed outside the app: ~p:~p ~p", [Class, Reason, Stack]),
+            logger:error("Lyn: the request failed outside the app: ~ts ~p", [lyn_mask:reason(Class, Reason), lyn_mask:stack(Stack)]),
             try send_response(Sock, <<"GET">>, lyn_response:text(<<"Internal Server Error">>, 500)) catch _:_ -> ok end
     after
         lyn_state:clear_req(),

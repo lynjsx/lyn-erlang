@@ -15,6 +15,7 @@
     load_compiled/1,
     beam/1,
     forms/1,
+    erlang_code/1,
     derive_module_name/2
 ]).
 
@@ -84,7 +85,9 @@ compile_source(Source, Opts) when is_binary(Source) ->
     ErlCode = emit_erlang_module(ModName, PreambleForms, CompiledFns, Meta),
     #{
         file => File,
+        source => source_name(to_bin(maps:get(root, Opts, <<".">>)), File),
         module => ModName,
+        %% (with the marks of lyn_lines in it; erlang_code/1 gives it without)
         erl_code => ErlCode,
         js_code => JsCode,
         debug_js => DebugJs,
@@ -134,12 +137,31 @@ beam(#{file := File} = Compiled) ->
         {ok, Mod, Bin, _Warns} ->
             {Mod, Bin};
         {error, Errors, _Warns} ->
-            Msg = format_compile_errors(Errors),
-            lyn_compile_error:raise(Msg, File, 1, 1)
+            Lines = [case L of {N, _} -> N; N when is_integer(N) -> N; _ -> 1 end || {_, Es} <- Errors, {L, _, _} <- Es],
+            lyn_compile_error:raise(format_compile_errors(Errors), File, hd(Lines ++ [1]), 1)
     end.
 
-%% The compiled file as Erlang's abstract code
-forms(#{erl_code := ErlCode, file := File}) ->
+%% How errors name a file: from the app's folder on
+source_name(Root, File) ->
+    case string:prefix(File, <<(string:trim(Root, trailing, "/"))/binary, "/">>) of
+        nomatch -> File;
+        Rel -> Rel
+    end.
+
+%% The module in Erlang, to read (.lyn-cache/erl)
+erlang_code(Compiled) ->
+    unicode:characters_to_binary([erl_pp:form(F, [{encoding, unicode}]) || F <- forms(Compiled)]).
+
+%% The compiled file as Erlang's abstract code, each expression on its line of the .lyne file
+forms(#{file := File, meta := #{components := Components, server_functions := Functions}} = Compiled) ->
+    Lines = maps:from_list(lists:append([[{{N, A}, L}, {{render_name(Name), 1}, L}] || #{fun_atom := N, name := Name, arity := A, line := L} <- Components])
+                           ++ [{{N, A}, L} || #{fun_atom := N, arity := A, line := L} <- Functions]),
+    lyn_lines:place(written(Compiled), unicode:characters_to_list(maps:get(source, Compiled, File)), fun(N, A) -> maps:get({N, A}, Lines, 1) end).
+
+render_name(NameBin) -> binary_to_atom(<<"__lyn_render_", NameBin/binary>>, utf8).
+
+%% The module as it was written, with the marks
+written(#{erl_code := ErlCode, file := File}) ->
     Str = unicode:characters_to_list(ErlCode, utf8),
     case erl_scan:string(Str, 1) of
         {ok, Tokens, _} ->
@@ -731,10 +753,14 @@ emit_reactive_binding(Ast, #{scope := Scope, ce_env := CeEnv, guard := Guard, js
             {<<"lyn_component_context:reactive_text(LynPe, ", TidBin/binary, ", (", ServerVal/binary, "))">>, St1}
     end.
 
-emit_interactive_jsx(#{is_fragment := true, children := Children}, St) ->
+emit_interactive_jsx(#{line := Line} = El, St) ->
+    {Code, St1} = interactive_jsx(El, St),
+    {lyn_lines:at(Line, Code), St1}.
+
+interactive_jsx(#{is_fragment := true, children := Children}, St) ->
     {ChCodes, St1} = emit_interactive_children(Children, St),
     {<<"lyn_html:fragment(lyn_html:each([", (iolist_to_binary(lists:join(<<", ">>, ChCodes)))/binary, "]))">>, St1};
-emit_interactive_jsx(#{is_component := true, tag := Tag, attrs := Attrs, children := Children} = El, #{scope := Scope, comp_map := CompMap, ce_env := CeEnv, guard := Guard, jsx_nodes := JsxNodes} = St) ->
+interactive_jsx(#{is_component := true, tag := Tag, attrs := Attrs, children := Children} = El, #{scope := Scope, comp_map := CompMap, ce_env := CeEnv, guard := Guard, jsx_nodes := JsxNodes} = St) ->
     HasReactiveProp = lists:any(
         fun(#{name := N, kind := expr, value := #{ast := E}}) ->
             (not lyn_jsx_parser:is_event_attr(N)) andalso lyn_flow:is_browser(E, Scope);
@@ -795,7 +821,7 @@ emit_interactive_jsx(#{is_component := true, tag := Tag, attrs := Attrs, childre
             CallCode = <<"lyn_component_registry:render(", (io_lib_bin(Fqn))/binary, ", #{", (iolist_to_binary(lists:join(<<", ">>, AllProps)))/binary, "})">>,
             {CallCode, St2}
     end;
-emit_interactive_jsx(#{tag := Tag, attrs := Attrs, children := Children}, #{scope := Scope, ce_env := CeEnv, jsx_nodes := JsxNodes, comp_map := CompMap, guard := OuterGuard} = St0) ->
+interactive_jsx(#{tag := Tag, attrs := Attrs, children := Children}, #{scope := Scope, ce_env := CeEnv, jsx_nodes := JsxNodes, comp_map := CompMap, guard := OuterGuard} = St0) ->
     PermAttr = find_attr(<<"permission">>, Attrs),
     NonPermAttrs = [A || #{name := N} = A <- Attrs, N =/= <<"permission">>],
     InnerGuard = case PermAttr of
@@ -993,8 +1019,7 @@ guard_type(_, _) -> <<"mixed">>.
 
 %% Emit pure server-side Erlang code for an AST node (substituting `'__lyn_jsx_N__'` atoms!)
 emit_server_ast(Ast, JsxNodes, CompMap) ->
-    Transformed = transform_server_ast(Ast, JsxNodes, CompMap),
-    format_ast(Transformed).
+    format_ast(lyn_lines:mark(transform_server_ast(Ast, JsxNodes, CompMap))).
 
 transform_server_ast({bin_element, L, {string, L2, S}, default, default}, _JsxNodes, _CompMap) ->
     HasUnicode = lists:any(fun(C) -> C > 255 end, S),
@@ -1007,7 +1032,7 @@ transform_server_ast({atom, Line, _} = AtomAst, JsxNodes, CompMap) ->
         {ok, Id} ->
             El = maps:get(Id, JsxNodes),
             Code = emit_static_jsx(El, JsxNodes, CompMap),
-            lyn_token_rewrite:parse_expr(Code, <<"<jsx>">>, Line);
+            lyn_lines:settle(lyn_token_rewrite:parse_expr(Code, <<"<jsx>">>, Line), maps:get(line, El));
         none ->
             AtomAst
     end;
@@ -1058,10 +1083,13 @@ transform_server_ast(List, JsxNodes, CompMap) when is_list(List) ->
 transform_server_ast(Other, _JsxNodes, _CompMap) ->
     Other.
 
-emit_static_jsx(#{is_fragment := true, children := Children}, JsxNodes, CompMap) ->
+emit_static_jsx(#{line := Line} = El, JsxNodes, CompMap) ->
+    lyn_lines:at(Line, static_jsx(El, JsxNodes, CompMap)).
+
+static_jsx(#{is_fragment := true, children := Children}, JsxNodes, CompMap) ->
     ChCodes = [emit_static_child(C, JsxNodes, CompMap) || C <- Children],
     <<"lyn_html:fragment(lyn_html:each([", (iolist_to_binary(lists:join(<<", ">>, ChCodes)))/binary, "]))">>;
-emit_static_jsx(#{is_component := true, tag := Tag, attrs := Attrs, children := Children}, JsxNodes, CompMap) ->
+static_jsx(#{is_component := true, tag := Tag, attrs := Attrs, children := Children}, JsxNodes, CompMap) ->
     Fqn = maps:get(Tag, CompMap, Tag),
     PermAttr = find_attr(<<"permission">>, Attrs),
     PropPairs = lists:filtermap(
@@ -1084,7 +1112,7 @@ emit_static_jsx(#{is_component := true, tag := Tag, attrs := Attrs, children := 
     end,
     Call = <<"lyn_component_registry:render(", (io_lib_bin(Fqn))/binary, ", #{", (iolist_to_binary(lists:join(<<", ">>, AllProps)))/binary, "})">>,
     wrap_server_permission(PermAttr, Call, JsxNodes, CompMap);
-emit_static_jsx(#{tag := Tag, attrs := Attrs, children := Children}, JsxNodes, CompMap) ->
+static_jsx(#{tag := Tag, attrs := Attrs, children := Children}, JsxNodes, CompMap) ->
     PermAttr = find_attr(<<"permission">>, Attrs),
     AttrTuples = lists:filtermap(
         fun(#{name := <<"permission">>}) -> false;

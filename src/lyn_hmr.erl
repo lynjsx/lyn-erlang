@@ -95,7 +95,7 @@ handle_info(tick, #{project := #{config := Cfg}, mtimes := OldMtimes, subs := Su
                         State#{project => NewProj, mtimes => NewMtimes}
                     catch
                         throw:{lyn_compile_error, Err} ->
-                            notify_subs(Subs, #{<<"type">> => <<"error">>, <<"error">> => Err}),
+                            notify_subs(Subs, #{<<"type">> => <<"error">>, <<"error">> => maps:map(fun(message, M) -> lyn_mask:message(M); (_, V) -> V end, maps:remove(others, Err))}),
                             State#{mtimes => NewMtimes};
                         _:_ ->
                             State#{mtimes => NewMtimes}

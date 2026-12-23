@@ -27,7 +27,7 @@ reason({sql_error, _Code, Message, _Sql}) when is_binary(Message) -> message(Mes
 reason({tx_begin_failed, {_Code, Message}}) when is_binary(Message) -> message(Message);
 reason(Text) when is_binary(Text), Text =/= <<>> -> message(Text);
 %% (`~P`: a term of many megabytes isn't written out whole)
-reason(Term) -> message(unicode:characters_to_binary(io_lib:format("~0tP", [Term, 200]))).
+reason(Term) -> message(unicode:characters_to_binary(io_lib:format("~0tP", [without_arguments(Term, 6), 200]))).
 
 %% ...with the class of an exception before it: `error:badarg`
 -spec reason(error | exit | throw, term()) -> binary().
@@ -40,6 +40,15 @@ reason(Class, Reason) -> cut(<<(atom_to_binary(Class))/binary, $:, (reason(Reaso
 %% them. How many there were is enough.
 -spec stack([tuple()]) -> [tuple()].
 stack(Stack) -> [{M, F, case A of _ when is_list(A) -> length(A); _ -> A end, L} || {M, F, A, L} <- Stack].
+
+%% The reason of a process that ended may have a stack in it, or the call that failed: {noproc, {gen_server, call, [...]}}
+without_arguments({M, F, A}, _) when is_atom(M), is_atom(F), is_list(A) -> {M, F, length_of(A)};
+without_arguments({M, F, A, L}, _) when is_atom(M), is_atom(F), is_list(A), is_list(L) -> {M, F, length_of(A), L};
+without_arguments(T, Depth) when is_tuple(T), Depth > 0 -> list_to_tuple([without_arguments(E, Depth - 1) || E <- tuple_to_list(T)]);
+without_arguments([{M, F, _, _} | _] = Stack, _) when is_atom(M), is_atom(F) -> [without_arguments(E, 0) || E <- Stack];
+without_arguments(Term, _) -> Term.
+
+length_of(A) -> try length(A) catch error:badarg -> A end.
 
 %% The text without the values of secret settings, the user and password of an address (also of one that can't be parsed,
 %% or has no scheme), and the values of `password=` and the like

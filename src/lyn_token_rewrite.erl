@@ -30,11 +30,14 @@ parse_forms(CodeBin, File) ->
     end.
 
 parse_expr(CodeBin0, File, BaseLine) ->
-    CodeBin = preprocess_arrows(string:trim(CodeBin0)),
+    Trimmed = string:trim(CodeBin0, leading),
+    CodeBin = preprocess_arrows(string:trim(Trimmed, trailing)),
     Str = unicode:characters_to_list(CodeBin, utf8) ++ ".",
+    %% (the expression may start on a later line than its `{`)
+    Skipped = length(binary:matches(binary:part(CodeBin0, 0, byte_size(CodeBin0) - byte_size(Trimmed)), <<"\n">>)),
     StartLoc = case BaseLine of
-        {L0, C0} when is_integer(L0), is_integer(C0) -> {L0, C0};
-        L0 when is_integer(L0) -> {L0, 1};
+        {L0, C0} when is_integer(L0), is_integer(C0) -> {L0 + Skipped, C0};
+        L0 when is_integer(L0) -> {L0 + Skipped, 1};
         _ -> {1, 1}
     end,
     case erl_scan:string(Str, StartLoc) of
