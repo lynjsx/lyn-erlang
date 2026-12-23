@@ -97,8 +97,7 @@ finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload
         rpc_url => <<"/_lyn/rpc">>,
         hmr_url => case Hot of true -> <<"/_lyn/hmr">>; false -> undefined end
     }),
-    HasJs = CompJs =/= <<>>,
-    MetaTags = build_meta_tags(Nav, Csrf, User, HasJs),
+    MetaTags = build_meta_tags(Nav, Csrf, User, CompJs),
     HeadTags = lyn_page:render_head_tags(),
     Scripts = build_scripts(Ver, CompJs, Nav, Hot),
     HasDoc = binary:match(string:lowercase(Html), <<"<html">>) =/= nomatch,
@@ -118,7 +117,8 @@ finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload
               "\n</body>\n</html>">>
     end.
 
-build_meta_tags(Nav, Csrf, User, HasJs) ->
+build_meta_tags(Nav, Csrf, User, CompJs) ->
+    HasJs = CompJs =/= <<>>,
     Parts0 = [],
     Parts1 = case Nav of
         <<"spa">> -> Parts0 ++ [<<"<meta name=\"lyn-navigation\" content=\"spa\">">>];
@@ -128,10 +128,13 @@ build_meta_tags(Nav, Csrf, User, HasJs) ->
         <<>> -> Parts1;
         _ -> Parts1 ++ [<<"<meta name=\"lyn-csrf\" content=\"", (lyn_html:escape(Csrf))/binary, "\">">>]
     end,
-    Perms = lyn_permissions:grants_for(User),
-    Parts3 = case Perms of
-        [] -> Parts2;
-        _ -> Parts2 ++ [<<"<meta name=\"lyn-permissions\" content=\"", (lyn_html:escape(lyn_json:encode(Perms)))/binary, "\">">>]
+    %% Only for browser code that asks (is_allowed, can, permission=""): the roles of the Admin Console are in the database.
+    %% An empty list goes out too: after a sign-out it takes the place of the one before
+    Parts3 = case binary:match(CompJs, <<"is_allowed(">>) of
+        nomatch -> Parts2;
+        _ ->
+            Perms = lyn_permissions:grants_for(User),
+            Parts2 ++ [<<"<meta name=\"lyn-permissions\" content=\"", (lyn_html:escape(lyn_json:encode(Perms)))/binary, "\">">>]
     end,
     CtxPayload = lyn_context:client_payload(),
     Parts4 = case HasJs andalso maps:size(CtxPayload) > 0 of

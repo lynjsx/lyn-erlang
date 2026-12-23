@@ -159,7 +159,11 @@ What behaves differently from version 0.2:
   start says so. It was development, with Studio open. A developer's computer says `local`, `development` (`dev`) or `test`.
 - **CRUD pages** that `lyne make:crud` or Studio made send every column of the table to the browser, a password's hash too.
   Make them again (`lyne make:crud user --force`), or put `lyn_query:select(Q, [<<"id">> | fields()])` in `list_rows`. New ones
-  leave out the columns that hold secrets or rights by their names; a comment in the page names them.
+  leave out the columns that hold secrets or rights by their names; a comment in the page names them. New ones also keep
+  ids and values past 9007199254740991 exact, and say when a row wasn't saved or deleted.
+- **`<meta name="lyn-permissions">`** is only in pages whose code in the browser asks for a permission (`is_allowed`, `can`,
+  or `permission=""` in what the browser draws). Other pages no longer ask the database for a signed-in user's roles.
+- **Tables and columns named like a word of SQL** (`order`, `group`) work in `lyn_query`; they were a syntax error.
 - **`lyne schedule:run`** exits with 1 when a task failed. A cron step of 0 (`*/0`) is refused.
 - **Text typed before the page's script starts** stays, and the component gets it. A `<textarea>` that starts with an empty
   line keeps that line.
