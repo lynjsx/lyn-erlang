@@ -67,8 +67,7 @@ handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
 guarded(Req, Cfg, Fun) ->
     try Fun() of
         #lyn_res{} = Res ->
-            ok = lyn_response:valid_headers(Res),
-            Res;
+            lyn_response:sendable(Res);
         Other ->
             error({not_a_response, Other})
     catch
