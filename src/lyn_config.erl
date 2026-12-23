@@ -92,7 +92,7 @@ load_file(Dir0) ->
     CacheDir = text_key(<<"cache">>, Raw, <<".lyn-cache">>),
     StorageDir = text_key(<<"storageDir">>, Raw, text_key(<<"storage_dir">>, Raw, <<"storage">>)),
     MigDir = text_key(<<"migrations">>, Raw, <<"database/migrations">>),
-    DbPath = env(<<"LYN_DB_PATH">>, text_key(<<"database">>, Raw, <<"database/app.sqlite">>)),
+    DbPath = database_file(Dir, env(<<"LYN_DB_PATH">>, text_key(<<"database">>, Raw, <<"database/app.sqlite">>))),
     Nav = case text_key(<<"navigation">>, Raw, <<"spa">>) of
         Mode when Mode =:= <<"spa">>; Mode =:= <<"mpa">>; Mode =:= <<"ssr">> -> Mode;
         _ -> wrong_key(<<"navigation">>, <<"\"spa\" or \"mpa\"">>, <<"spa">>)
@@ -197,6 +197,17 @@ load_file(Dir0) ->
 -spec names_database(#lyn_config{}) -> boolean().
 names_database(#lyn_config{extra = Raw}) -> maps:is_key(<<"database">>, Raw) orelse env(<<"LYN_DB_PATH">>) =/= undefined.
 
+%% The file of "database", which may be written as an address: sqlite:database/app.sqlite, sqlite:///var/app.sqlite. A new,
+%% empty file with that name would look like an app without data and accounts. (Version 0.2 made one: it stays in use.)
+database_file(Dir, Given) ->
+    Pattern = <<"^(?:(?:sqlite3?|file):(?://)?([^?]+)(?:\\?.*)?|(?:sqlite3?|file):.*|[a-z][a-z0-9+.-]+://.*)\\z">>,
+    case filelib:is_regular(filename:join(Dir, unicode:characters_to_list(Given)))
+        orelse re:run(Given, Pattern, [caseless, dotall, {capture, all_but_first, binary}]) of
+        {match, [File]} -> File;
+        {match, []} -> stop_key(<<"database">>, <<"no path of an SQLite file, such as \"database/app.sqlite\" (LYN_DB_PATH counts before it)">>);
+        _ -> Given
+    end.
+
 %% Keys that are nearly one of Lyn's, and that one. (Any other key is the app's own; it may be near, too: only said.)
 misspelled(Keys) ->
     Known = [<<"name">>, <<"title">>, <<"env">>, <<"debug">>, <<"hotReload">>, <<"hot_reload">>, <<"studio">>, <<"admin">>, <<"sources">>,
@@ -295,9 +306,13 @@ stop_key(Key, What) ->
 
 load_dotenv(Path) ->
     case file:read_file(Path) of
+        %% (UTF-16, as some Windows editors save it: no line of it would count)
+        {ok, <<A, B, _/binary>>} when A =:= 16#FF, B =:= 16#FE; A =:= 16#FE, B =:= 16#FF ->
+            error({lyn_config_error, <<"can't read ", (unicode:characters_to_binary(Path))/binary, ": it isn't saved as UTF-8 text">>});
         {ok, Bin} ->
-            Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global]),
-            lists:foreach(fun parse_env_line/1, Lines),
+            %% (a byte order mark isn't part of the first name)
+            Text = case Bin of <<16#EF, 16#BB, 16#BF, Rest/binary>> -> Rest; _ -> Bin end,
+            lists:foreach(fun parse_env_line/1, binary:split(Text, [<<"\r\n">>, <<"\n">>, <<"\r">>], [global])),
             ok;
         {error, enoent} ->
             ok;
@@ -317,13 +332,13 @@ parse_env_line(Line0) ->
         <<"#", _/binary>> -> ok;
         _ ->
             Line1 = case Line of
-                <<"export ", Rest/binary>> -> string:trim(Rest);
+                <<"export", C, Rest/binary>> when C =:= $\s; C =:= $\t -> string:trim(Rest);
                 _ -> Line
             end,
             case binary:split(Line1, <<"=">>) of
                 [K0, V0] ->
                     Name = string:trim(K0),
-                    Value = unquote(string:trim(V0)),
+                    Value = env_value(V0),
                     %% (a variable can't be called "" or "A B", nor have a NUL in it)
                     case re:run(Name, <<"^[A-Za-z_][A-Za-z0-9_.]*\\z">>, [{capture, none}]) =:= match andalso binary:match(Value, <<0>>) =:= nomatch of
                         true -> set_dotenv(Name, Value);
@@ -340,18 +355,12 @@ set_dotenv(Name, Value) ->
     os:getenv(K) =/= false orelse os:putenv(K, unicode:characters_to_list(Value)),
     persistent_term:put({?MODULE, dotenv_keys}, lists:usort([Name | persistent_term:get({?MODULE, dotenv_keys}, [])])).
 
-unquote(Bin) ->
-    Sz = byte_size(Bin),
-    if
-        Sz >= 2 ->
-            First = binary:first(Bin),
-            Last = binary:last(Bin),
-            if
-                (First =:= $" andalso Last =:= $") orelse (First =:= $' andalso Last =:= $') ->
-                    binary:part(Bin, 1, Sz - 2);
-                true -> Bin
-            end;
-        true -> Bin
+%% What stands in the quotes, else everything up to a comment, which has a blank before it: `a#b` and `#fff` are values.
+%% (A quote that isn't closed is a part of the value.)
+env_value(Given) ->
+    case re:run(Given, <<"^[ \\t]*([\"'])(.*?)\\1[ \\t]*(?:#.*)?\\z">>, [dotall, {capture, [2], binary}]) of
+        {match, [Inner]} -> Inner;
+        nomatch -> string:trim(hd(binary:split(Given, [<<" #">>, <<"\t#">>])))
     end.
 
 %% The variables that .env files set (Studio's Environment section)

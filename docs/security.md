@@ -22,7 +22,7 @@ Production doesn't start without a `LYN_SECRET` (or the `APP_KEY` that `lyne new
 | `LYN_SESSION_SECURE=0` | production without HTTPS |
 | `HOST`, `PORT`, `LYN_DB_PATH`, `REDIS_URL`, `MERCURE_URL`, `MERCURE_JWT` | addresses |
 
-They may stand in `.env` beside `lyn.json`. Keep that file out of git.
+They may stand in `.env` beside `lyn.json`. Keep that file out of git. A value ends at its closing quote, or at a `#` with a blank before it: `APP_ENV=production # live` is production. What has such a `#` in it goes in quotes.
 
 ## What a browser can call
 

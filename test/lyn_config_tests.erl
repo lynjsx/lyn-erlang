@@ -140,6 +140,11 @@ app_env_test() ->
         ?assertEqual({false, true, true}, Prod(#{}, <<"APP_ENV=local\n">>)),
         [?assertEqual({E, {true, false, false}}, {E, Prod(#{}, <<"APP_ENV=", E/binary, "\n">>)}) || E <- [<<"production">>, <<"prod">>, <<" PRODUCTION ">>]],
         ?assertEqual({true, false, false}, Prod(#{<<"env">> => <<"production">>}, <<"APP_ENV=dev\n">>)),
+        %% With a comment behind it, after a byte order mark, beside a letter that isn't UTF-8: still production
+        [?assertEqual({E, {true, false, false}}, {E, Prod(#{}, E)})
+         || E <- [<<"APP_ENV=\"production\" # live\n">>, <<"APP_ENV='production'# live\n">>, <<"APP_ENV=production # live\n">>, <<"APP_ENV=production\t# live\n">>,
+                  <<"APP_ENV=\"production\"\t# say \"live\"\n">>, <<16#EF, 16#BB, 16#BF, "APP_ENV=production\n">>, <<"export\tAPP_ENV=production\n">>,
+                  <<"# caf", 16#E9, "\nAPP_ENV=production # caf", 16#E9, "\n">>, <<"A=1\rAPP_ENV=production\r">>, <<"LYN_ENV=\nAPP_ENV=production\n">>]],
         %% LYN_ENV is asked first
         ?assertEqual({false, true, true}, Prod(#{}, <<"APP_ENV=production\nLYN_ENV=dev\n">>)),
         ?assertEqual({true, false, false}, Prod(#{}, <<"APP_ENV=dev\nLYN_ENV=production\n">>))
@@ -261,6 +266,49 @@ windows_files_test() ->
         ?assertEqual(<<>>, maps:get(<<"LYN_CFG_T_F">>, Masked))
     after
         [os:unsetenv(K) || K <- Keys],
+        file:del_dir_r(Dir)
+    end.
+
+%% Where a value ends: at its closing quote, or at a comment
+%% "database" written as an address is that file, not a new, empty one with the address as its name.
+database_address_test() ->
+    Dir = lyn_test:tmp_dir("config"),
+    ok = filelib:ensure_path(Dir),
+    Path = fun(Given) ->
+        ok = file:write_file(filename:join(Dir, "lyn.json"), [<<"{\"database\": \"">>, Given, <<"\"}">>]),
+        (lyn_config:load(Dir))#lyn_config.db_path
+    end,
+    try
+        [?assertEqual({Given, Want}, {Given, Path(Given)}) || {Given, Want} <- [
+            {<<"sqlite:database/app.sqlite">>, <<"database/app.sqlite">>}, {<<"sqlite://data/app.sqlite">>, <<"data/app.sqlite">>},
+            {<<"SQLite3:///var/app.sqlite">>, <<"/var/app.sqlite">>}, {<<"file:app.sqlite?mode=rw">>, <<"app.sqlite">>},
+            {<<"data/a:b.sqlite">>, <<"data/a:b.sqlite">>}, {<<"/var/app.sqlite">>, <<"/var/app.sqlite">>}]],
+        [?assertError({lyn_config_error, <<"lyn.json: \"database\" is no path", _/binary>>}, Path(Given)) ||
+            Given <- [<<"mysql://root@localhost/shop">>, <<"postgres://localhost/shop">>, <<"sqlite:">>]],
+        %% the file that version 0.2 made of such an address stays in use
+        ok = file:write_file(filename:join(Dir, "sqlite:app.sqlite"), <<>>),
+        ?assertEqual(<<"sqlite:app.sqlite">>, Path(<<"sqlite:app.sqlite">>))
+    after
+        file:del_dir_r(Dir)
+    end.
+
+env_values_test() ->
+    Dir = lyn_test:tmp_dir("config"),
+    ok = filelib:ensure_path(Dir),
+    ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
+    Given = [{<<"a#b">>, <<"a#b">>}, {<<"#fff">>, <<"#fff">>}, {<<" # nothing">>, undefined}, {<<"a b # c">>, <<"a b">>}, {<<"\"a # b\"">>, <<"a # b">>},
+             {<<"\"a # b\" # c \"d\"">>, <<"a # b">>}, {<<"'it''s'">>, <<"it''s">>}, {<<"\"p\"w\"">>, <<"p\"w">>}, {<<"\"open">>, <<"\"open">>},
+             {<<"\"">>, <<"\"">>}, {<<"\"\"">>, undefined}, {<<"voil\xc3\xa0#1">>, <<"voil\xc3\xa0#1">>}, {<<"a=b">>, <<"a=b">>}],
+    Set = fun(Text) -> os:unsetenv("LYN_CFG_V"), ok = file:write_file(filename:join(Dir, ".env"), Text), lyn_config:load(Dir) end,
+    try
+        [begin
+             #lyn_config{} = Set([<<"LYN_CFG_V=">>, V, <<"\n">>]),
+             ?assertEqual({V, Want}, {V, lyn_config:env(<<"LYN_CFG_V">>)})
+         end || {V, Want} <- Given],
+        %% UTF-16: no line of it could be read
+        [?assertError({lyn_config_error, _}, Set([unicode:encoding_to_bom({utf16, E}), unicode:characters_to_binary(<<"APP_ENV=production\n">>, utf8, {utf16, E})])) || E <- [little, big]]
+    after
+        os:unsetenv("LYN_CFG_V"),
         file:del_dir_r(Dir)
     end.
 

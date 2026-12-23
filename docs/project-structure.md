@@ -74,8 +74,10 @@ know are ignored; one that is nearly a key of Lyn's (`"evn"`) is named once, wit
 | `port` | The port `lyne serve` listens on unless `--port` is given | `8080` |
 
 lyn-erlang reads more keys that only it has (`env`, `studio`, `admin`, `hotReload`, `secret`, `trustedProxies`,
-`limits`, `services`, `mail`, `storage`, `storageDir`, ...); see the guides. `.env`'s `LYN_DB_PATH` points the
-default database at another file. `APP_ENV=production` there makes the app a production one, whatever `env` says;
+`limits`, `services`, `mail`, `storage`, `storageDir`, ...); see the guides. `database` is the path of an SQLite
+file (`sqlite:database/app.sqlite` means the same file; the address of another database stops the start). `.env`'s
+`LYN_DB_PATH` points the default database at another file. `APP_ENV=production` there makes the app a production one,
+whatever `env` says;
 `APP_ENV=dev` doesn't undo an `env` that says production.
 
 ## File extensions
@@ -138,12 +140,14 @@ What behaves differently from version 0.2:
 - **Production needs a secret**: without `LYN_SECRET` or `APP_KEY` of 32 characters or more a production server doesn't start.
 - **Settings that can't be read stop the start**: a lyn.json that isn't a JSON object, and a `.env` that is there but
   can't be read. A key with a wrong value is named and its default used.
+- **`.env`**: a comment behind a value (`APP_ENV="production" # live`) isn't a part of it any more, and a byte order mark not
+  of the first name. Both left an app in development. A value with a blank and `#` in it goes in quotes.
 - **Error pages** name the `.lyne` file and line. In development they show code, paths and the stack to you, at this
   computer, and to nobody else ([Error pages](security.md#error-pages)).
 - **The bootstrap uses lyn.json's database**: a query in `init/1` before any `lyn_db:connect` went to an empty database in
   memory.
 - **Transactions**: when the database's program ends in a transaction, nothing of it is kept and the error says so; what came
-  after it was written on its own. A `BEGIN` that is never ended is taken back at the end of the request, job or task.
+  after it was written on its own. A database file that is replaced while the server runs is opened again. A `BEGIN` that is never ended is taken back at the end of the request, job or task.
 - **Mail**: `cc`, `bcc`, `reply_to` and `headers` are sent, and a message with both `html` and `text` has both. `attachments`
   are refused with an error (they were left out without a word). A queued mail that can't be sent is tried again, and is
   a failed job in the end.
