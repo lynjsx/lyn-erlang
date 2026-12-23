@@ -136,20 +136,20 @@ load_relation(#{relations := Rels, primary_key := Pk}, Rows, RelName) ->
         {has_many, TargetModel, ForeignKey} ->
             Fk = to_bin(ForeignKey),
             Ids = lists:usort([maps:get(Pk, R) || R <- Rows, maps:get(Pk, R, undefined) =/= undefined]),
-            Children = lyn_query:get(lyn_query:where_in(lyn_query:from(maps:get(table, TargetModel)), Fk, Ids)),
+            Children = lyn_query:get(lyn_query:where_in(kept(TargetModel), Fk, Ids)),
             Grouped = group_by_key([hydrate(TargetModel, C) || C <- Children], Fk),
             [R#{RelName => maps:get(maps:get(Pk, R), Grouped, [])} || R <- Rows];
         {has_one, TargetModel, ForeignKey} ->
             Fk = to_bin(ForeignKey),
             Ids = lists:usort([maps:get(Pk, R) || R <- Rows, maps:get(Pk, R, undefined) =/= undefined]),
-            Children = lyn_query:get(lyn_query:where_in(lyn_query:from(maps:get(table, TargetModel)), Fk, Ids)),
+            Children = lyn_query:get(lyn_query:where_in(kept(TargetModel), Fk, Ids)),
             Grouped = group_by_key([hydrate(TargetModel, C) || C <- Children], Fk),
             [R#{RelName => case maps:get(maps:get(Pk, R), Grouped, []) of [H | _] -> H; [] -> undefined end} || R <- Rows];
         {belongs_to, TargetModel, ForeignKey} ->
             Fk = to_bin(ForeignKey),
             TPk = maps:get(primary_key, TargetModel, <<"id">>),
             Ids = lists:usort([maps:get(Fk, R) || R <- Rows, maps:get(Fk, R, undefined) =/= undefined]),
-            Parents = lyn_query:get(lyn_query:where_in(lyn_query:from(maps:get(table, TargetModel)), TPk, Ids)),
+            Parents = lyn_query:get(lyn_query:where_in(kept(TargetModel), TPk, Ids)),
             ById = maps:from_list([{maps:get(TPk, P), hydrate(TargetModel, P)} || P <- Parents]),
             [R#{RelName => maps:get(maps:get(Fk, R, undefined), ById, undefined)} || R <- Rows];
         {belongs_to_many, TargetModel, PivotTable, LocalFk, TargetFk} ->
@@ -159,7 +159,7 @@ load_relation(#{relations := Rels, primary_key := Pk}, Rows, RelName) ->
             Ids = lists:usort([maps:get(Pk, R) || R <- Rows, maps:get(Pk, R, undefined) =/= undefined]),
             Pivots = lyn_query:get(lyn_query:where_in(lyn_query:from(PivotTable), LFk, Ids)),
             TIds = lists:usort([maps:get(TFk, P) || P <- Pivots]),
-            Targets = lyn_query:get(lyn_query:where_in(lyn_query:from(maps:get(table, TargetModel)), TPk, TIds)),
+            Targets = lyn_query:get(lyn_query:where_in(kept(TargetModel), TPk, TIds)),
             TById = maps:from_list([{maps:get(TPk, T), hydrate(TargetModel, T)} || T <- Targets]),
             ByParent = lists:foldl(
                 fun(P, Acc) ->
@@ -175,6 +175,10 @@ load_relation(#{relations := Rels, primary_key := Pk}, Rows, RelName) ->
             ),
             [R#{RelName => maps:get(maps:get(Pk, R), ByParent, [])} || R <- Rows]
     end.
+
+%% A related model's rows without those in its trash, as all/1 and where/3 read them
+kept(#{table := Table, soft_deletes := true}) -> lyn_query:where_null(lyn_query:from(Table), <<"deleted_at">>);
+kept(#{table := Table}) -> lyn_query:from(Table).
 
 to_public(#{hidden := Hidden}, Record) when is_map(Record) ->
     M0 = maps:remove(<<"__original">>, Record),

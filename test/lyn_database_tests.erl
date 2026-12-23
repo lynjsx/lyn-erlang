@@ -111,6 +111,17 @@ left_out_test() ->
         ?assertEqual(1, lyn_query:count(lyn_query:from(a)))
     end).
 
+%% A row in the trash doesn't come back as another model's relation
+trashed_relations_test() ->
+    with_db(fun() ->
+        ok = lyn_db:exec_raw(<<"CREATE TABLE p (id INTEGER PRIMARY KEY, c_id INTEGER); CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER, deleted_at TEXT); CREATE TABLE cp (p_id INTEGER, c_id INTEGER);"
+                               "INSERT INTO p VALUES (1, 1), (2, 2); INSERT INTO c VALUES (1, 1, '2026-01-01'), (2, 1, NULL); INSERT INTO cp VALUES (1, 1), (1, 2)">>),
+        C = lyn_model:define(#{table => c, soft_deletes => true}),
+        P = lyn_model:define(#{table => p, relations => #{all => {has_many, C, p_id}, one => {has_one, C, p_id}, own => {belongs_to, C, c_id}, tags => {belongs_to_many, C, cp, p_id, c_id}}}),
+        [#{<<"all">> := All, <<"one">> := One, <<"own">> := Own, <<"tags">> := Tags}, #{<<"own">> := Own2}] = lyn_model:all(P, #{with => [all, one, own, tags]}),
+        ?assertMatch({[#{<<"id">> := 2}], #{<<"id">> := 2}, undefined, [#{<<"id">> := 2}], #{<<"id">> := 2}}, {All, One, Own, Tags, Own2})
+    end).
+
 models_test() ->
     with_db(fun() ->
         ok = lyn_db:exec_raw(<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, admin INTEGER DEFAULT 0, settings TEXT, code TEXT, password TEXT, created_at TEXT, updated_at TEXT);"
