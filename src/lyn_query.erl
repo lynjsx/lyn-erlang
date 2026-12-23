@@ -8,6 +8,7 @@
 %%   insert, insert_get_id, upsert, update, delete, paginate, to_sql.
 
 -export([
+    quoted/1,
     from/1,
     raw/1,
     select/2,
@@ -284,15 +285,26 @@ check_op(Op0) ->
 safe_ident(Name) ->
     B = to_bin(Name),
     case re:run(B, <<"^[A-Za-z_][A-Za-z0-9_]*\\z">>) of
-        {match, _} -> B;
+        {match, _} -> quoted(B);
         nomatch -> error({invalid_sql_identifier, Name})
+    end.
+
+%% A name that is a word of SQL (a table `order`, a column `group`) only works in quotes. The others stay as they are:
+%% SQLite would take a misspelled column in quotes for a text
+quoted(Name) ->
+    case re:run(Name, <<"^(?:add|all|alter|and|as|autoincrement|between|case|check|collate|commit|constraint|create|default|deferrable|delete|distinct|"
+                        "drop|else|escape|exists|foreign|from|group|having|in|index|insert|intersect|into|is|isnull|join|limit|not|nothing|notnull|on|or|"
+                        "order|primary|references|returning|select|set|table|then|to|transaction|union|unique|update|using|values|when|where)\\z">>,
+                [caseless, {capture, none}]) of
+        match -> <<$", Name/binary, $">>;
+        nomatch -> Name
     end.
 
 safe_col({lyn_sql, Sql}) -> Sql;
 safe_col(Name) ->
     B = to_bin(Name),
     case re:run(B, <<"^(\\*|[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?(\\.\\*)?)\\z">>) of
-        {match, _} -> B;
+        {match, _} -> iolist_to_binary(lists:join(<<".">>, [quoted(Part) || Part <- binary:split(B, <<".">>, [global])]));
         nomatch -> error({invalid_sql_column, Name})
     end.
 

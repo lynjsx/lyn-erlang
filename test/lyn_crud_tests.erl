@@ -123,6 +123,70 @@ secrets_and_rights_test() ->
         ?assertNot(filelib:is_regular(filename:join([Dir, "ui", "pages", "vaults.lyne"])))
     end).
 
+%% Ids and values that a browser would round are texts there, and a form or a button gives the same row back. What is
+%% said is what the database did.
+whole_numbers_test() ->
+    with_app(fun(Cfg, Dir) ->
+        ok = lyn_db:exec_raw(<<"CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT NOT NULL, stamp INTEGER, total NUMERIC)">>),
+        ok = lyn_db:exec_raw(<<"INSERT INTO \"order\" VALUES (5, 'five', 1, 0.5), (9007199254740992, 'even', 9007199254740993, 9007199254740993), (9007199254740993, 'odd', -9223372036854775808, NULL)">>),
+        ok = lyn_db:exec_raw(<<"CREATE TRIGGER kept BEFORE DELETE ON \"order\" WHEN old.name = 'kept' BEGIN SELECT RAISE(IGNORE); END">>),
+        ok = lyn_db:exec_raw(<<"CREATE TRIGGER same BEFORE UPDATE ON \"order\" WHEN new.name = 'no' BEGIN SELECT RAISE(IGNORE); END">>),
+        ok = lyn_db:exec_raw(<<"CREATE TRIGGER out BEFORE INSERT ON \"order\" WHEN new.name = 'no' BEGIN SELECT RAISE(IGNORE); END">>),
+        All = fun() -> lyn_db:query(<<"SELECT id, name, stamp, total FROM \"order\" ORDER BY id">>) end,
+        Names = fun() -> [N || #{<<"name">> := N} <- All()] end,
+        [begin
+             _ = lyn_crud:generate(<<"order">>, Cfg, #{virtual => Virtual, force => true}),
+             M = page_module(Dir, "order.lyne"),
+             #{<<"items">> := [Odd, Even, Five]} = M:list_rows(1),
+             ?assertMatch(#{<<"id">> := <<"9007199254740993">>, <<"stamp">> := <<"-9223372036854775808">>}, Odd),
+             ?assertMatch(#{<<"id">> := <<"9007199254740992">>, <<"stamp">> := <<"9007199254740993">>, <<"total">> := <<"9007199254740993">>}, Even),
+             ?assertMatch(#{<<"id">> := 5, <<"stamp">> := 1, <<"total">> := 0.5}, Five),
+             Before = All(),
+             _ = M:save_row(maps:get(<<"id">>, Even), Even, 1),
+             ?assertEqual(Before, All())
+         end || Virtual <- [true, false]],
+        M = page_module(Dir, "order.lyne"),
+        #{<<"items">> := [_, Even, _]} = M:list_rows(1),
+        Id = maps:get(<<"id">>, Even),
+        _ = M:save_row(Id, Even#{<<"name">> => <<"changed">>}, 1),
+        ?assertEqual([<<"five">>, <<"changed">>, <<"odd">>], Names()),
+        ?assertMatch(#{<<"total">> := 2}, M:delete_row(Id, 1)),
+        ?assertEqual([<<"five">>, <<"odd">>], Names()),
+        Said = fun(F) -> try F(), saved catch throw:{lyn_rpc_error, Status, Msg, _} -> {Status, Msg} end end,
+        ?assertEqual({404, <<"This row is gone, or the database keeps it">>}, Said(fun() -> M:delete_row(Id, 1) end)),
+        ?assertEqual({404, <<"This row is gone">>}, Said(fun() -> M:save_row(Id, Even, 1) end)),
+        ?assertEqual({422, <<"The database didn't take this row">>}, Said(fun() -> M:save_row(null, #{<<"name">> => <<"no">>}, 1) end)),
+        ?assertEqual({422, <<"The database didn't take this change">>}, Said(fun() -> M:save_row(5, #{<<"name">> => <<"no">>}, 1) end)),
+        _ = M:save_row(5, #{<<"name">> => <<"kept">>}, 1),
+        ?assertEqual({404, <<"This row is gone, or the database keeps it">>}, Said(fun() -> M:delete_row(5, 1) end)),
+        ?assertEqual({404, <<"This row is gone, or the database keeps it">>}, Said(fun() -> M:delete_row(<<"5 OR 1=1">>, 1) end)),
+        ?assertEqual([<<"kept">>, <<"odd">>], Names()),
+        %% Columns named like words of SQL, also in the migration of a new table
+        #{migration := Sql} = lyn_crud:generate(<<"word">>, Cfg, #{fields => <<"group:string,select:int">>}),
+        {ok, Create} = file:read_file(filename:join(Dir, Sql)),
+        ok = lyn_db:exec_raw(hd(binary:split(Create, <<"-- down">>))),
+        W = page_module(Dir, "words.lyne"),
+        ?assertMatch(#{<<"items">> := [#{<<"group">> := <<"g">>, <<"select">> := 2}]}, W:save_row(null, #{<<"group">> => <<"g">>, <<"select">> => <<"2">>}, 1)),
+
+        %% In the browser: the button sends the id as it is, and an error is shown
+        lyn_component_registry:reset_page_usage(),
+        Html = lyn_html:render_children(M:order_page()),
+        Doc = <<"<!DOCTYPE html><html><body>", Html/binary, "<script data-lyn-components>", (lyn_component_registry:page_js(#{rpc_url => <<"/_lyn/rpc">>}))/binary, "</script></body></html>">>,
+        {ok, #{<<"result">> := [Sent, Shown]}} = lyn_test:browser_eval(Doc, <<"
+            const sent = [];
+            window.fetch = globalThis.fetch = async (url, o) => {
+                sent.push(JSON.parse(o.body).args);
+                const text = JSON.stringify({ ok: false, error: 'This row is gone' });
+                return { ok: false, status: 404, headers: { get: () => 'application/json' }, text: async () => text, json: async () => JSON.parse(text) };
+            };
+            [...document.querySelectorAll('button')].filter((b) => b.textContent === 'Delete')[0].click();
+            for (let i = 0; i < 5; i++) { await flush(); await new Promise((r) => setTimeout(r, 5)); }
+            return [sent, document.querySelector('p') && document.querySelector('p').textContent];
+        ">>),
+        ?assertEqual([[<<"9007199254740993">>, 1]], Sent),
+        ?assertEqual(<<"This row is gone">>, Shown)
+    end).
+
 from_fields_test() ->
     with_app(fun(Cfg, Dir) ->
         Spec = <<"title:string, price:number, done:boolean, count:integer, notes:text:nullable, email:email, id, 9bad, :x, odd:weird, "

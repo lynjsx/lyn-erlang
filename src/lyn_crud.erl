@@ -146,10 +146,10 @@ write_migration(Table, Fields, Cfg) ->
     Dir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
     Name = lyn_migrator:file_name(["create_", Table]),
     Path = filename:join(Dir, Name),
-    Cols = [[<<"    ">>, N, <<" ">>, sql_type(T), case R of true -> <<" NOT NULL">>; false -> <<>> end, <<",\n">>]
+    Cols = [[<<"    ">>, lyn_query:quoted(N), <<" ">>, sql_type(T), case R of true -> <<" NOT NULL">>; false -> <<>> end, <<",\n">>]
             || #{name := N, type := T, required := R} <- Fields],
-    Sql = iolist_to_binary([<<"CREATE TABLE IF NOT EXISTS ">>, Table, <<" (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n">>, Cols,
-                            <<"    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE IF EXISTS ">>, Table, <<";\n">>]),
+    Sql = iolist_to_binary([<<"CREATE TABLE IF NOT EXISTS ">>, lyn_query:quoted(Table), <<" (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n">>, Cols,
+                            <<"    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE IF EXISTS ">>, lyn_query:quoted(Table), <<";\n">>]),
     ok = filelib:ensure_dir(Path),
     ok = file:write_file(Path, Sql),
     rel(Cfg, Path).
@@ -181,15 +181,16 @@ source(Table, Fields, KeptOff, Virtual, Auth) ->
         <<"fields() -> [">>, NameList, <<"].\n\n">>,
         <<"-rpc.\n">>, Guard,
         <<"list_rows(Page) when is_integer(Page) ->\n">>,
-        <<"    %% (only what the page shows goes to the browser)\n">>,
+        <<"    %% (only what the page shows goes to the browser; lyn_json:exact: whole numbers that a browser would round are\n"
+          "    %% texts there, an id too, and come back as they were)\n">>,
         <<"    Q = lyn_query:order_by(lyn_query:select(lyn_query:from(<<\"">>, Table, <<"\">>), [<<\"id\">> | fields()]), <<\"id\">>, <<\"DESC\">>),\n">>,
         case Virtual of
-            true -> <<"    #{<<\"items\">> => lyn_query:get(lyn_query:limit(Q, 10000)), <<\"page\">> => 1, <<\"lastPage\">> => 1}.\n\n">>;
+            true -> <<"    #{<<\"items\">> => lyn_json:exact(lyn_query:get(lyn_query:limit(Q, 10000))), <<\"page\">> => 1, <<\"lastPage\">> => 1}.\n\n">>;
             false ->
                 <<"    Total = lyn_query:count(Q),\n"
                   "    Last = max(1, (Total + 25 - 1) div 25),\n"
                   "    P = max(1, min(Last, Page)),\n"
-                  "    #{<<\"items\">> => lyn_query:get(lyn_query:offset(lyn_query:limit(Q, 25), (P - 1) * 25)),\n"
+                  "    #{<<\"items\">> => lyn_json:exact(lyn_query:get(lyn_query:offset(lyn_query:limit(Q, 25), (P - 1) * 25))),\n"
                   "      <<\"page\">> => P, <<\"lastPage\">> => Last, <<\"total\">> => Total}.\n\n">>
         end,
         <<"-rpc.\n">>, Guard,
@@ -198,13 +199,20 @@ source(Table, Fields, KeptOff, Virtual, Auth) ->
         <<"    Missing = [K || K <- [">>, Required, <<"], maps:get(K, Row, null) =:= null orelse maps:get(K, Row) =:= <<\"\">>],\n">>,
         <<"    Missing =:= [] orelse lyn_rpc_error:validation(maps:from_list([{K, [<<\"Required\">>]} || K <- Missing])),\n">>,
         <<"    case Id of\n">>,
-        <<"        null -> lyn_query:insert(lyn_query:from(<<\"">>, Table, <<"\">>), Row);\n">>,
-        <<"        _ -> lyn_query:update(lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id), Row)\n">>,
+        <<"        null ->\n">>,
+        <<"            #{changes := N} = lyn_query:insert(lyn_query:from(<<\"">>, Table, <<"\">>), Row),\n">>,
+        <<"            N =:= 0 andalso lyn_rpc_error:raise(<<\"The database didn't take this row\">>, 422);\n">>,
+        <<"        _ ->\n">>,
+        <<"            Q = lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id),\n">>,
+        <<"            #{changes := N} = lyn_query:update(Q, Row),\n">>,
+        <<"            N =:= 0 andalso lyn_query:count(Q) =:= 0 andalso lyn_rpc_error:raise(<<\"This row is gone\">>, 404),\n">>,
+        <<"            N =:= 0 andalso lyn_rpc_error:raise(<<\"The database didn't take this change\">>, 422)\n">>,
         <<"    end,\n">>,
         <<"    list_rows(Page).\n\n">>,
         <<"-rpc.\n">>, Guard,
         <<"delete_row(Id, Page) ->\n">>,
-        <<"    lyn_query:delete(lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id)),\n">>,
+        <<"    #{changes := N} = lyn_query:delete(lyn_query:where(lyn_query:from(<<\"">>, Table, <<"\">>), <<\"id\">>, Id)),\n">>,
+        <<"    N =:= 0 andalso lyn_rpc_error:raise(<<\"This row is gone, or the database keeps it\">>, 404),\n">>,
         <<"    list_rows(Page).\n\n">>,
         case KeptOff of
             [] -> <<>>;
@@ -243,17 +251,22 @@ source(Table, Fields, KeptOff, Virtual, Auth) ->
         <<"                      onSubmit={fun(E) ->\n">>,
         <<"                          E.preventDefault(),\n">>,
         <<"                          Id = case Editing of new -> null; X -> X end,\n">>,
-        <<"                          Data := save_row(Id, Draft, Page),\n">>,
-        <<"                          Editing := undefined\n">>,
+        <<"                          try\n">>,
+        <<"                              Data := save_row(Id, Draft, Page),\n">>,
+        <<"                              Error := <<\"\">>,\n">>,
+        <<"                              Editing := undefined\n">>,
+        <<"                          catch _:Why -> Error := Why\n">>,
+        <<"                          end\n">>,
         <<"                      end}>\n">>,
         Inputs,
         <<"                    {case Error of <<\"\">> -> undefined; _ -> <p style=\"color:#b91c1c\">{Error}</p> end}\n">>,
         <<"                    <div style=\"display:flex;gap:8px\">\n">>,
         <<"                        <button type=\"submit\" style={Btn}>Save</button>\n">>,
-        <<"                        <button type=\"button\" style={Btn} onClick={fun() -> Editing := undefined end}>Cancel</button>\n">>,
+        <<"                        <button type=\"button\" style={Btn} onClick={fun() -> Editing := undefined, Error := <<\"\">> end}>Cancel</button>\n">>,
         <<"                    </div>\n">>,
         <<"                </form>\n">>,
         <<"        end}\n">>,
+        <<"        {case Editing =:= undefined andalso Error =/= <<\"\">> of true -> <p role=\"alert\" style=\"color:#b91c1c\">{Error}</p>; false -> undefined end}\n">>,
         case Virtual of
             true -> <<"        <div style=\"max-height:520px;overflow-y:auto;border:1px solid #e2e8f0;border-radius:10px\">\n">>;
             false -> <<"        <div style=\"overflow-x:auto\">\n">>
@@ -264,8 +277,8 @@ source(Table, Fields, KeptOff, Virtual, Auth) ->
         <<"                    {[<tr key={maps:get(<<\"id\">>, R)} style=\"border-top:1px solid #e2e8f0\">\n">>,
         Cells,
         <<"                        <td style=\"padding:8px;text-align:right;white-space:nowrap\">\n">>,
-        <<"                            <button type=\"button\" style={Btn} onClick={fun() -> Editing := maps:get(<<\"id\">>, R), Draft := R end}>Edit</button>\n">>,
-        <<"                            <button type=\"button\" style={Btn} onClick={fun() -> Data := delete_row(maps:get(<<\"id\">>, R), Page) end}>Delete</button>\n">>,
+        <<"                            <button type=\"button\" style={Btn} onClick={fun() -> Editing := maps:get(<<\"id\">>, R), Draft := R, Error := <<\"\">> end}>Edit</button>\n">>,
+        <<"                            <button type=\"button\" style={Btn} onClick={fun() -> Error := <<\"\">>, try Data := delete_row(maps:get(<<\"id\">>, R), Page) catch _:Why -> Error := Why end end}>Delete</button>\n">>,
         <<"                        </td>\n">>,
         <<"                    </tr> || R <- Rows]}\n">>,
         <<"                </tbody>\n">>,
@@ -300,7 +313,7 @@ input(#{name := N, label := L, type := T}) ->
 convert(<<"int">>, N) ->
     [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; I when is_integer(I) -> I; B when is_binary(B) -> try binary_to_integer(B) catch _:_ -> lyn_rpc_error:validation(#{<<\"">>, N, <<"\">> => [<<\"Must be a whole number\">>]}) end; _ -> null end">>];
 convert(<<"float">>, N) ->
-    [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; F when is_number(F) -> F; B when is_binary(B) -> try binary_to_float(B) catch _:_ -> try float(binary_to_integer(B)) catch _:_ -> lyn_rpc_error:validation(#{<<\"">>, N, <<"\">> => [<<\"Must be a number\">>]}) end end; _ -> null end">>];
+    [<<"case Str(<<\"">>, N, <<"\">>) of <<\"\">> -> null; F when is_number(F) -> F; B when is_binary(B) -> try binary_to_float(B) catch _:_ -> try binary_to_integer(B) catch _:_ -> lyn_rpc_error:validation(#{<<\"">>, N, <<"\">> => [<<\"Must be a number\">>]}) end end; _ -> null end">>];
 convert(<<"bool">>, N) ->
     [<<"case maps:get(<<\"">>, N, <<"\">>, V, false) of true -> 1; 1 -> 1; <<\"1\">> -> 1; <<\"true\">> -> 1; _ -> 0 end">>];
 convert(_, N) ->
