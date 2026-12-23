@@ -149,7 +149,10 @@ roles_test() ->
         ?assertEqual(<<"Role slug 'second' is already in use.">>, err(fun() -> lyn_rbac:save_role(R1, <<"Renamed">>, <<"second">>, <<>>, []) end)),
         ?assertMatch(#{<<"slug">> := <<"second">>}, lyn_rbac:save_role(R2, <<"Second again">>, <<"second">>, <<>>, [])),
         ?assertEqual(<<"Role #999 not found.">>, err(fun() -> lyn_rbac:save_role(999, <<"Ghost">>, undefined, <<>>, []) end)),
+        %% A role that goes leaves nothing behind, in the groups that had it either
+        _ = lyn_rbac:save_group(undefined, <<"Both">>, <<"both">>, <<>>, [R1, R2], []),
         ?assert(lyn_rbac:delete_role(R2)),
+        ?assertEqual([#{<<"role_id">> => R1}], lyn_db:query(<<"SELECT role_id FROM lyn_group_roles">>)),
         ?assertNot(lyn_rbac:delete_role(R2)),
         ?assertEqual(undefined, lyn_rbac:get_role(R2))
     end).

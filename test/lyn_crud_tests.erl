@@ -18,6 +18,8 @@ with_app(Fun) ->
     try Fun(Cfg, Dir)
     after
         try lyn_db:close() catch _:_ -> ok end,
+        %% (a test after this one that asks for a database would make this project's again)
+        lyn_state:delete_global(project, current),
         file:del_dir_r(Dir)
     end.
 

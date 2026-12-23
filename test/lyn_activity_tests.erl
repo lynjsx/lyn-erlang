@@ -446,7 +446,11 @@ live_send_test() ->
         ?assertEqual(405, maps:get(status, get(C, <<"live/send">>))),
         %% Of 60 events the newest 50
         [Send(<<"orders:7">>, integer_to_binary(N)) || N <- lists:seq(1, 60)],
-        #{<<"events">> := Events} = json(get(C, <<"live">>)),
+        #{<<"events">> := Events, <<"channels">> := Channels} = json(get(C, <<"live">>)),
+        %% Each channel once, however many events it had: the app's own first
+        Names = [N || #{<<"name">> := N} <- Channels],
+        ?assertMatch([<<"orders:*">> | _], Names),
+        ?assertEqual([<<"nowhere">>, <<"orders:7">>, <<"orders:8">>], [N || N <- lists:sort(Names), lists:member(N, [<<"orders:7">>, <<"orders:8">>, <<"nowhere">>])]),
         ?assertEqual([integer_to_binary(N) || N <- lists:seq(60, 11, -1)], [P || #{<<"payload">> := P} <- Events]),
         %% A value that JSON has no name for is shown as Erlang writes it
         lyn_live:publish(<<"orders:7">>, {a, make_ref()}),

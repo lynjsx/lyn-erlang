@@ -17,6 +17,8 @@ with_dir(Files, Fun) ->
     after
         try lyn_db:close() catch _:_ -> ok end,
         lyn_state:clear_req(),
+        %% (a test after this one that asks for a database would make this project's again)
+        lyn_state:delete_global(project, current),
         file:del_dir_r(Dir)
     end.
 

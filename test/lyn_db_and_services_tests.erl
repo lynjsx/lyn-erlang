@@ -277,3 +277,18 @@ a_migration_runs_once_test() ->
     ?assertEqual(no, receive ran_again -> yes after 0 -> no end),
     ?assertMatch(#{applied := []}, lyn_migrator:migrate(Migs)),
     lyn_db:close().
+
+%% Two rollbacks at the same moment take back two batches, not one of them twice
+a_batch_is_rolled_back_once_test() ->
+    application:ensure_all_started(lyn),
+    {ok, _} = lyn_db:connect(<<":memory:">>),
+    Self = self(),
+    Batch = fun(Name) -> #{name => Name, up => fun() -> ok end, down => fun() -> timer:sleep(100), Self ! {undone, Name} end} end,
+    Migs = [Batch(<<"001_one">>), Batch(<<"002_two">>), Batch(<<"003_three">>)],
+    [lyn_migrator:migrate(lists:sublist(Migs, N)) || N <- [1, 2, 3]],
+    [spawn(fun() -> Self ! {rolled_back, maps:get(rolled_back, lyn_migrator:rollback(Migs))} end) || _ <- [1, 2]],
+    ?assertEqual([[<<"002_two">>], [<<"003_three">>]], lists:sort([receive {rolled_back, L} -> L after 10000 -> timeout end || _ <- [1, 2]])),
+    Undone = fun Next() -> receive {undone, Name} -> [Name | Next()] after 0 -> [] end end,
+    ?assertEqual([<<"003_three">>, <<"002_two">>], Undone()),
+    ?assertMatch([#{<<"name">> := <<"001_one">>}], lyn_db:query(<<"SELECT name FROM lyn_migrations">>)),
+    lyn_db:close().
