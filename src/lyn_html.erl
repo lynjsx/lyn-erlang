@@ -173,10 +173,14 @@ element(Tag0, Attrs, Children) ->
                 none ->
                     case {LowerTag, SelOrTaVal} of
                         {<<"textarea">>, V} when V =/= none ->
-                            escape(V);
+                            %% (browsers leave out the first line break after <textarea>)
+                            case control_text(V) of
+                                <<C, _/binary>> = Text when C =:= $\n; C =:= $\r -> <<"\n", (escape_bin(Text))/binary>>;
+                                Text -> escape_bin(Text)
+                            end;
                         {<<"select">>, V} when V =/= none ->
                             RawC = render_children(Children),
-                            mark_selected_option(RawC, to_bin(V));
+                            mark_selected_option(RawC, control_text(V));
                         {<<"style">>, _} ->
                             re:replace(render_children(Children), <<"</style">>, <<"<\\\\/style">>, [global, caseless, {return, binary}]);
                         _ ->
@@ -189,6 +193,11 @@ element(Tag0, Attrs, Children) ->
             end,
             #lyn_raw{html = <<"<", Tag/binary, AttrsHtml/binary, ">", Inner/binary, "</", Tag/binary, ">">>}
     end.
+
+%% What value={V} shows in a control, as the browser's runtime has it
+control_text(false) -> <<>>;
+control_text(true) -> <<"1">>;
+control_text(V) -> to_bin(V).
 
 fragment(Children) ->
     #lyn_raw{html = render_children(Children)}.

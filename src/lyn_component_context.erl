@@ -81,7 +81,7 @@ context(Ref, VarName, Key, Default) ->
 
 live(Ref, VarName, Channel, Initial, RpcFqn, RpcArgs) ->
     assert_browser_safe(Initial, VarName, 0),
-    Cursor = lyn_live:latest_cursor(),
+    Cursor = lyn_live:page_cursor(),
     Entry0 = #{<<"channel">> => to_bin(Channel), <<"cursor">> => Cursor, <<"grant">> => lyn_live:sign_grant([Channel])},
     Entry = case RpcFqn =/= undefined andalso lyn_server_registry:is_allowed_rpc(RpcFqn) of
         false -> Entry0;
@@ -98,9 +98,9 @@ live(Ref, VarName, Channel, Initial, RpcFqn, RpcArgs) ->
     Initial.
 
 live_auto(Ref, VarName, LoaderFun, RpcFqn, RpcArgs) when is_function(LoaderFun, 0) ->
+    Cursor = lyn_live:page_cursor(),
     {Initial, Channels} = lyn_live:track_reads(LoaderFun),
     assert_browser_safe(Initial, VarName, 0),
-    Cursor = lyn_live:latest_cursor(),
     Entry0 = #{<<"channels">> => Channels, <<"cursor">> => Cursor, <<"grant">> => lyn_live:sign_grant(Channels)},
     Entry = case RpcFqn =/= undefined andalso lyn_server_registry:is_allowed_rpc(RpcFqn) of
         false -> Entry0;
