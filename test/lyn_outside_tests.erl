@@ -438,6 +438,9 @@ counters() ->
         ok = lyn_cache:put(<<"n">>, 20, 60),
         ok = file:delete(Lock),
         ?assertEqual(30, receive {counted, N30} -> N30 after 10000 -> timeout end),
+        %% A file that is no counter any more counts as none
+        ok = file:write_file(filename:rootname(Lock), <<"broken">>),
+        ?assertEqual(1, lyn_cache:increment(<<"n">>)),
         ok = lyn_cache:put(<<"n">>, 4, 60),
         ok = file:write_file(filename:join(Dir, "a file"), <<>>),
         lyn_cache:use_driver({file, filename:join([Dir, "a file", "cache"])}),

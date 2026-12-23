@@ -79,6 +79,8 @@ send_now(Message, MailCfg) ->
             {ok, fake};
         false ->
             Driver = to_bin(maps:get(<<"driver">>, MailCfg, maps:get(driver, MailCfg, <<"log">>))),
+            %% (what a service adds to these isn't known here)
+            Own = maps:to_list(maps:get(<<"headers">>, Message, #{})),
             case Driver of
                 <<"smtp">> ->
                     case smtp_message(Message) of
@@ -86,14 +88,14 @@ send_now(Message, MailCfg) ->
                         {error, _} = Refused -> Refused;
                         Built -> kept(Driver, Message, maps:get(headers, Built), fun() -> send_smtp(Built, MailCfg) end)
                     end;
-                <<"resend">> -> kept(Driver, Message, [], fun() -> send_http_api(<<"https://api.resend.com/emails">>, Message, MailCfg) end);
-                <<"postmark">> -> kept(Driver, Message, [], fun() -> send_postmark(Message, MailCfg) end);
+                <<"resend">> -> kept(Driver, Message, Own, fun() -> send_http_api(<<"https://api.resend.com/emails">>, Message, MailCfg) end);
+                <<"postmark">> -> kept(Driver, Message, Own, fun() -> send_postmark(Message, MailCfg) end);
                 <<"http">> ->
                     Url = to_bin(maps:get(<<"url">>, MailCfg, maps:get(url, MailCfg, <<>>))),
-                    kept(Driver, Message, [], fun() -> send_http_api(Url, Message, MailCfg) end);
+                    kept(Driver, Message, Own, fun() -> send_http_api(Url, Message, MailCfg) end);
                 _ ->
                     %% No driver: keep the message in memory, for development
-                    kept(<<"memory">>, Message, [], fun() ->
+                    kept(<<"memory">>, Message, Own, fun() ->
                         %% (two at once: both are kept)
                         global:trans({{?MODULE, sent}, self()}, fun() ->
                             Prev = lyn_state:get_global(mail, sent, []),

@@ -229,8 +229,8 @@ both_test_() ->
 %% The checks of the shared pages that every port has (test/pages.js and activity.js, lyn-php's, unchanged), clicked
 %% through with this app's answers. test/access.mjs runs the ones of access.js again, with every view of this port.
 page_cases(Node, Dir, #{<<"studio">> := Studio} = Answers) ->
-    %% They know a library by lyn-php's address and a component by a name that Erlang writes small, and ask for a mail
-    %% that is kept in memory, which isn't a transport of this port
+    %% They know a library by lyn-php's address and a component by a name that Erlang writes small, and the
+    %% first mail is one that stayed in memory
     #{<<"mail">> := #{<<"messages">> := [Mail | Mails]} = Kept, <<"graph">> := #{<<"components">> := Components} = Graph} = Studio,
     [Library | _] = [V || {<<"ui/remote?", _/binary>>, V} <- maps:to_list(Studio)],
     Named = Studio#{<<"mail">> := Kept#{<<"messages">> := [Mail#{<<"transport">> := <<"memory">>} | Mails]},

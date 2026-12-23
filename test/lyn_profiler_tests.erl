@@ -192,6 +192,9 @@ address_in_an_address_test() ->
               <<"%25252525252Fx">>]],
     [?assertEqual(<<"/login?next=", N/binary, "&b=2">>, lyn_redact:queries(<<"/login?next=", N/binary, "&b=2">>))
      || N <- [<<"/x?page=2">>, <<"%2Fx%3Fpage%3D2">>, <<"100%25">>, <<"a%">>, <<"%2Ftoken%3Dabc">>, <<"/x?token=">>]],
+    %% A field that is such an address as a whole; one encoded more often than anybody does gives no value to look for
+    [?assertEqual({V, M}, {V, lyn_redact:value(V, [])}) || V <- [<<"%2Fx%3Ftoken%3Dabc">>, <<"%25252525252525252Fx">>]],
+    ?assertEqual([], lyn_redact:secrets(#{<<"next">> => <<"%25252525252525252Fx%252525252525253Ftoken%252525252525253Dabcdef">>})),
     ?assertEqual(<<"/a?page=1#token=x">>, lyn_redact:queries(<<"/a?page=1#token=x">>)),
     ?assertEqual(<<"/a?api_key=", M/binary, "&x=1&reset%5Ftoken=", M/binary>>, lyn_redact:queries(<<"/a?api_key=1&x=1&reset%5Ftoken=2">>)),
     %% (a text made to be slow)

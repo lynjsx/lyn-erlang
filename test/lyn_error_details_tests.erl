@@ -170,3 +170,23 @@ readable_module_test() ->
     Text = lyn_file_compiler:erlang_code(Compiled),
     ?assertEqual({nomatch, true}, {binary:match(Text, <<"lyn@line">>), has(Text, <<"-file(\"ui/p.lyne\", 1).">>)}),
     ?assertMatch({ok, _, _}, erl_scan:string(unicode:characters_to_list(Text))).
+
+%% Every kind of expression that has another in it gets its marks (the newest ones aren't in each OTP that Lyn runs on),
+%% and code that the compiler wrote itself stands on one line
+marks_test() ->
+    F = {call, 5, {atom, 5, f}, []},
+    Marked = {call, 5, {atom, 5, 'lyn@line'}, [{integer, 5, 5}, F]},
+    X = {var, 5, 'X'},
+    [?assertEqual({Kind, 5, X, Marked}, lyn_lines:mark({Kind, 5, X, F}))
+     || Kind <- [maybe_match, generate, generate_strict, b_generate, b_generate_strict, m_generate, m_generate_strict]],
+    Text = {attribute, {1, 1}, x, {odd, "text"}},
+    ?assertEqual({tuple, 9, [{atom, 9, a}, {integer, 9, 1}]}, lyn_lines:settle({tuple, {3, 7}, [{atom, 3, a}, {integer, erl_anno:new(4), 1}]}, {9, 2})),
+    ?assertEqual({attribute, 9, x, {odd, "text"}}, lyn_lines:settle(Text, 9)),
+    [?assertEqual(T, lyn_lines:settle(T, 9)) || T <- [{function, f, 1}, {"no node", 1}, {remote, nowhere, 1}]].
+
+%% What only Erlang's own compiler refuses is an error of the .lyne file too
+refused_by_erlang_test() ->
+    Source = <<"-module(details_refused).\n-page(\"/refused\").\nrefused() ->\n    <p>x</p>.\n\nother(X) when element(X) ->\n    X.\n">>,
+    try lyn_file_compiler:beam(lyn_file_compiler:compile_source(Source, #{file => <<"/a/refused.lyne">>, root => <<"/a">>})), ?assert(false)
+    catch throw:{lyn_compile_error, #{file := File, line := Line}} -> ?assertEqual({<<"/a/refused.lyne">>, 6}, {File, Line})
+    end.

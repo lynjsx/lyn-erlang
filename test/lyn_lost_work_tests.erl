@@ -117,6 +117,10 @@ begun_in_sql_test_() -> {timeout, 60, fun() ->
         lyn_db:query(<<"SELECT 'begin'">>),
         lyn_db:query(<<"SAVEPOINT a">>), add(3), lyn_db:query(<<"RELEASE a">>),
         ?assertEqual({[], [2, 3]}, {lyn_db:left_open(), all()}),
+        %% One of Lyn's can't begin in it
+        lyn_db:execute(<<"BEGIN">>), add(4),
+        ?assertError({tx_begin_failed, _}, lyn_db:transaction(fun() -> add(5) end)),
+        ?assertEqual({[default], [2, 3]}, {lyn_db:left_open(), all()}),
         %% Another process waits for its end, and the end of the process is one
         Me = self(),
         {Pid, Ref} = spawn_monitor(fun() -> lyn_db:execute(<<"BEGIN">>), add(9), Me ! begun, receive go -> ok end end),
@@ -398,6 +402,7 @@ console_stays_closed_test() ->
         ?assertMatch(#{status := 200}, Page(C, <<>>)),
         #{status := 200, body := Open} = Call(C, <<"GET">>, <<"/api/schema">>, #{}),
         ?assertMatch(#{<<"loginAvailable">> := false, <<"user">> := null, <<"rbacSummary">> := #{<<"roles">> := 0, <<"groups">> := 0}}, lyn_json:decode(Open)),
+        ?assertEqual([503, 503], [maps:get(status, Call(C, <<"POST">>, P, SignIn#{<<"id">> => 1})) || P <- [<<"/api/login">>, <<"/api/dev-login">>]]),
         lyn_admin:configure(#{}),
         os:putenv("LYN_ADMIN_PASSWORD", "long-enough-password"),
         try

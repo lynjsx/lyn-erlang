@@ -151,6 +151,14 @@ mails_test() ->
         ?assertEqual(405, maps:get(status, get(C, <<"mail/clear">>))),
         ?assertEqual(#{<<"ok">> => true}, json(post(C, <<"mail/clear">>, #{}))),
         ?assertEqual({[], []}, {messages(C), kept(Dir)}),
+        %% Everybody who got it, also those that the mail itself doesn't name
+        {ok, _} = lyn_mail:send(#{to => <<"ann@x.example">>, cc => [<<"c@x.example">>, <<"d@x.example">>], bcc => <<"e@x.example">>, reply_to => <<"f@x.example">>,
+                                  subject => <<"Many">>, text => <<"T">>, headers => #{<<"X-Tag">> => <<"1">>}}, #{driver => <<"log">>}),
+        [#{<<"id">> := Many, <<"recipients">> := 4}] = messages(C),
+        #{<<"headers">> := Own} = Whole = json(get(C, <<"mail/message?id=", Many/binary>>)),
+        ?assertMatch(#{<<"to">> := [<<"ann@x.example">>], <<"cc">> := [<<"c@x.example">>, <<"d@x.example">>], <<"bcc">> := [<<"e@x.example">>], <<"replyTo">> := <<"f@x.example">>}, Whole),
+        ?assert(lists:member(#{<<"name">> => <<"X-Tag">>, <<"value">> => <<"1">>}, Own)),
+        ?assertEqual(#{<<"ok">> => true}, json(post(C, <<"mail/clear">>, #{}))),
         %% A transport that crashes: noted, and the app gets the same error as without Studio
         ?assertError(function_clause, lyn_mail:send(#{to => <<"ann@x.example">>, subject => <<"Never">>, text => <<"T">>},
                                                     #{driver => <<"http">>, url => <<"http://127.0.0.1:1/">>, api_key => 5})),

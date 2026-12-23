@@ -105,7 +105,9 @@ columns_test_() ->
         %% Named ones: the same value in two places belongs to both columns
         {<<"INSERT INTO t (a, secret) VALUES (1, :v) ON CONFLICT DO UPDATE SET n = :n::int">>, <<"secret n">>},
         {<<"SELECT * FROM t WHERE name = :v OR token = :v OR a = @other OR b = $third">>, <<"name+token a b">>},
-        {<<"SELECT * FROM t WHERE token = ?2 AND name = ?1 AND c = ?">>, <<"name token c">>}
+        {<<"SELECT * FROM t WHERE token = ?2 AND name = ?1 AND c = ?">>, <<"name token c">>},
+        %% Signs and words that mean nothing there
+        {<<"SELECT a $ : @ b WHERE c = ?">>, <<"c">>}, {<<"SELECT VALUES WHERE c = ?">>, <<"c">>}, {<<"SELECT ?; INSERT INTO t (a, b">>, <<>>}
     ]].
 
 %% Words and brackets where they can't be, texts that don't end, another number of values: nothing is said
@@ -167,7 +169,7 @@ tables_test_() ->
     [{Sql, ?_assertEqual({Read, Write}, {lyn_sql_columns:tables(Sql, read), lyn_sql_columns:tables(Sql, write)})} || {Sql, Read, Write} <- [
         {<<"SELECT * FROM Users WHERE id = 1">>, [<<"users">>], []},
         {<<"select a from \"My Table\" as x, [b c] y, main.`d` left join e on 1 = 1">>, [<<"b c">>, <<"d">>, <<"e">>, <<"my table">>], []},
-        {<<"SELECT * FROM (SELECT 1 FROM a) JOIN b">>, [<<"a">>, <<"b">>], []},
+        {<<"SELECT * FROM (SELECT 1 FROM a) JOIN b">>, [<<"a">>, <<"b">>], []}, {<<"SELECT * FROM a, b, main.c">>, [<<"a">>, <<"b">>, <<"c">>], []},
         {<<"INSERT INTO notes (a) VALUES ('UPDATE users SET x FROM y')">>, [], [<<"notes">>]},
         {<<"INSERT INTO notes SELECT * FROM old">>, [<<"old">>], [<<"notes">>]},
         {<<"insert or replace into \"main\".\"Notes\" values (1) on conflict do update set a = 1">>, [], [<<"notes">>]},
