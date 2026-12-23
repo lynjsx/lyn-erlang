@@ -717,7 +717,7 @@ odds_and_ends_test() ->
         %% ...or that was deleted since: not found
         ok = file:delete(filename:join(Dir, "ui/pages/open.lyne")),
         Gone = spost(C, <<"ui/export">>, #{<<"file">> => <<"ui/pages/open.lyne">>}),
-        ?assertMatch({404, <<"Only .lyne files inside configured project sources can be exported">>}, {status(Gone), err(Gone)}),
+        ?assertMatch({404, <<"Only .lyne and .lerl files inside configured project sources can be exported">>}, {status(Gone), err(Gone)}),
         %% A store that can't be listed
         lyn_cache:use_driver({redis, <<"redis://127.0.0.1:1">>}),
         try ?assertMatch(#{<<"store">> := <<"RedisStore">>, <<"listed">> := false, <<"entries">> := []}, json(sget(C, <<"cache">>)))

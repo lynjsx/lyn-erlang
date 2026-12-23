@@ -283,30 +283,41 @@ service_signature_test() ->
 %% ---------------------------------------------------------------------------------------------
 %% Redis (a server that knows GET, SET, DEL and FLUSHDB, and sends its answers in small pieces)
 
-redis(Fun) ->
-    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}, {nodelay, true}]),
+redis(Fun) -> redis(<<"redis://127.0.0.1:">>, <<>>, fun(S) -> {gen_tcp, S} end, Fun).
+
+redis(Before, After, Speak, Fun) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}, {nodelay, true}, {backlog, 100}]),
     {ok, Port} = inet:port(L),
     Tab = ets:new(redis, [public]),
-    Server = spawn(fun() -> redis_accept(L, Tab) end),
+    Server = spawn(fun() -> redis_accept(L, Speak, Tab) end),
     ok = gen_tcp:controlling_process(L, Server),
-    lyn_cache:use_driver({redis, <<"redis://127.0.0.1:", (integer_to_binary(Port))/binary>>}),
+    lyn_cache:use_driver({redis, <<Before/binary, (integer_to_binary(Port))/binary, After/binary>>}),
     try Fun(Tab) after exit(Server, kill), lyn_state:delete_global(cache, driver) end.
 
-redis_accept(L, Tab) ->
+redis_accept(L, Speak, Tab) ->
     {ok, S} = gen_tcp:accept(L),
-    redis_answer(S, Tab),
-    redis_accept(L, Tab).
+    case Speak(S) of
+        none -> gen_tcp:close(S);
+        Conn -> redis_answer(Conn, <<"0">>, Tab)
+    end,
+    redis_accept(L, Speak, Tab).
 
-redis_answer(S, Tab) ->
-    case redis_args(S) of
+%% (the keys of another database than 0 are {Number, Key})
+redis_answer({Mod, S} = Conn, Db, Tab) ->
+    case redis_args(Conn) of
+        closed -> Mod:close(S);
         [<<"AUTH">> | Login] ->
             ets:insert(Tab, {login, Login, []}),
-            ok = gen_tcp:send(S, <<"+OK\r\n">>),
-            redis_answer(S, Tab);
-        Args -> redis_answer(S, Tab, Args)
+            ok = Mod:send(S, <<"+OK\r\n">>),
+            redis_answer(Conn, Db, Tab);
+        [<<"SELECT">>, N] when N =:= <<"99">> -> ok = Mod:send(S, <<"-ERR DB index is out of range\r\n">>), redis_answer(Conn, Db, Tab);
+        [<<"SELECT">>, N] -> ok = Mod:send(S, <<"+OK\r\n">>), redis_answer(Conn, N, Tab);
+        Args ->
+            redis_answer(Conn, fun(K) -> case Db of <<"0">> -> K; _ -> {Db, K} end end, Tab, Args),
+            redis_answer(Conn, Db, Tab)
     end.
 
-redis_answer(S, Tab, Args) ->
+redis_answer({Mod, S}, At, Tab, Args) ->
     Bulk = fun(B) -> [<<"$">>, integer_to_binary(byte_size(B)), <<"\r\n">>, B, <<"\r\n">>] end,
     Answer = iolist_to_binary(case Args of
         [<<"PING">>] -> <<"+PONG\r\n">>;
@@ -314,26 +325,131 @@ redis_answer(S, Tab, Args) ->
         [<<"GET">>, <<"half">>] -> <<"$10\r\nabc">>;
         [<<"GET">>, <<"no">>] -> <<"-ERR no such luck\r\n">>;
         [<<"GET">>, <<"number">>] -> <<":7\r\n">>;
-        [<<"GET">>, K] -> case ets:lookup(Tab, K) of [{_, V, _}] -> Bulk(V); [] -> <<"$-1\r\n">> end;
-        [<<"SET">>, K, V | More] -> ets:insert(Tab, {K, V, More}), <<"+OK\r\n">>;
-        [<<"DEL">>, K] -> ets:delete(Tab, K), <<":1\r\n">>;
-        [<<"FLUSHDB">>] -> ets:delete_all_objects(Tab), <<"+OK\r\n">>
+        [<<"GET">>, K] -> case ets:lookup(Tab, At(K)) of [{_, V, _}] -> Bulk(V); [] -> <<"$-1\r\n">> end;
+        [<<"SET">>, K, V, <<"EX">>, Ex, <<"NX">>] -> ets:insert_new(Tab, {At(K), V, [<<"EX">>, Ex]}), <<"+OK\r\n">>;
+        [<<"SET">>, K, V | More] -> ets:insert(Tab, {At(K), V, More}), <<"+OK\r\n">>;
+        [<<"INCRBY">>, K, By] ->
+            [{_, V, Kept}] = ets:lookup(Tab, At(K)),
+            try integer_to_binary(binary_to_integer(V) + binary_to_integer(By)) of
+                N -> ets:insert(Tab, {At(K), N, Kept}), [$:, N, <<"\r\n">>]
+            catch error:badarg -> <<"-ERR value is not an integer or out of range\r\n">>
+            end;
+        [<<"DEL">>, K] -> ets:delete(Tab, At(K)), <<":1\r\n">>;
+        [<<"FLUSHDB">>] -> [ets:delete(Tab, K) || {K, _, _} <- ets:tab2list(Tab), is_tuple(K) =/= is_binary(At(<<>>))], <<"+OK\r\n">>
     end),
     <<A:(byte_size(Answer) div 2)/binary, B/binary>> = Answer,
-    _ = gen_tcp:send(S, A),
-    timer:sleep(30),
-    _ = gen_tcp:send(S, B),
-    gen_tcp:close(S).
+    _ = Mod:send(S, A),
+    timer:sleep(5),
+    _ = Mod:send(S, B).
 
-redis_args(S) ->
-    Line = fun F(Acc) -> case gen_tcp:recv(S, 1, 5000) of {ok, <<"\n">>} -> binary:part(Acc, 0, byte_size(Acc) - 1); {ok, C} -> F(<<Acc/binary, C/binary>>) end end,
-    <<"*", N/binary>> = Line(<<>>),
-    [begin
-         <<"$", Digits/binary>> = Line(<<>>),
-         Size = binary_to_integer(Digits),
-         {ok, <<V:Size/binary, "\r\n">>} = gen_tcp:recv(S, Size + 2, 5000),
-         V
-     end || _ <- lists:seq(1, binary_to_integer(N))].
+redis_args({Mod, S}) ->
+    Line = fun F(Acc) -> case Mod:recv(S, 1, 5000) of {ok, <<"\n">>} -> binary:part(Acc, 0, byte_size(Acc) - 1); {ok, C} -> F(<<Acc/binary, C/binary>>); _ -> closed end end,
+    case Line(<<>>) of
+        <<"*", N/binary>> ->
+            [begin
+                 <<"$", Digits/binary>> = Line(<<>>),
+                 Size = binary_to_integer(Digits),
+                 {ok, <<V:Size/binary, "\r\n">>} = Mod:recv(S, Size + 2, 5000),
+                 V
+             end || _ <- lists:seq(1, binary_to_integer(N))];
+        _ -> closed
+    end.
+
+%% `/2` is a database of its own: nothing of another one is read, written or cleared
+redis_database_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    redis(<<"redis://127.0.0.1:">>, <<"/2">>, fun(S) -> {gen_tcp, S} end, fun(Tab) ->
+        ets:insert(Tab, {<<"k">>, <<"\"another app's\"">>, []}),
+        ?assertEqual(none, lyn_cache:get(<<"k">>, none)),
+        ok = lyn_cache:put(<<"k">>, 1, infinity),
+        ?assertEqual({1, 3}, {lyn_cache:get(<<"k">>), lyn_cache:increment(<<"k">>, 2)}),
+        ok = lyn_cache:flush(),
+        ?assertEqual([{<<"k">>, <<"\"another app's\"">>, []}], ets:tab2list(Tab)),
+        %% One that the server doesn't have: the command isn't sent to database 0 instead
+        {redis, Url} = lyn_state:get_global(cache, driver),
+        lyn_cache:use_driver({redis, <<Url/binary, "?">>}),
+        ?assertEqual(ok, lyn_cache:try_flush()),
+        lyn_cache:use_driver({redis, binary:replace(Url, <<"/2">>, <<"/99">>)}),
+        ?assertEqual({error, <<"ERR DB index is out of range">>}, lyn_cache:try_flush()),
+        [begin
+             lyn_cache:use_driver({redis, binary:replace(Url, <<"/2">>, Bad)}),
+             ?assertMatch({Bad, {error, <<"Not a Redis address", _/binary>>}}, {Bad, lyn_cache:try_flush()})
+         end || Bad <- [<<"/name">>, <<"/2/3">>, <<"/-1">>, <<"/2x">>]],
+        ?assertEqual([{<<"k">>, <<"\"another app's\"">>, []}], ets:tab2list(Tab))
+    end).
+
+%% rediss:// is TLS, with the server's certificate checked against its name: nothing is said to another one
+redis_tls_test() ->
+    {ok, _} = application:ensure_all_started([lyn, ssl]),
+    Dir = lyn_test:tmp_dir("redis tls"),
+    ok = filelib:ensure_path(Dir),
+    {Tls, Ca} = lyn_hardening_tests:tls_files(Dir),
+    Speak = fun(S) -> case ssl:handshake(S, Tls, 5000) of {ok, T} -> {ssl, T}; _ -> none end end,
+    Named = <<"?cacertfile=", (uri_string:quote(list_to_binary(Ca)))/binary>>,
+    try
+        redis(<<"rediss://app:S3cr/et@localhost:">>, <<"/1", Named/binary>>, Speak, fun(Tab) ->
+            ok = lyn_cache:put(<<"k">>, 1, infinity),
+            ?assertEqual({1, [{login, [<<"app">>, <<"S3cr/et">>], []}, {{<<"1">>, <<"k">>}, <<"1">>, []}]}, {lyn_cache:get(<<"k">>), lists:sort(ets:tab2list(Tab))})
+        end),
+        [redis(Before, After, Speak, fun(Tab) ->
+             {error, Why} = lyn_cache:try_flush(),
+             ?assertMatch({_, {_, _}, []}, {Why, binary:match(Why, <<"can't be reached">>), ets:tab2list(Tab)})
+         end) || {Before, After} <- [{<<"REDISS://app:S3cr/et@localhost:">>, <<>>}, {<<"rediss://app:S3cr/et@127.0.0.1:">>, Named}, {<<"rediss://app:S3cr/et@localhost:">>, <<"?cacertfile=/no/such.pem">>}]]
+    after file:del_dir_r(Dir)
+    end.
+
+%% Eight at once lose nothing, in every store; a counter keeps the time it has, a new one has an hour
+counters_test_() -> {timeout, 60, fun counters/0}.
+counters() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Dir = lyn_test:tmp_dir("counters"),
+    Count = fun(Times) ->
+        Workers = [spawn_monitor(fun() -> [lyn_cache:increment(<<"n">>) || _ <- lists:seq(1, Times)] end) || _ <- lists:seq(1, 8)],
+        [receive {'DOWN', R, process, P, Why} -> ?assertEqual(normal, Why) end || {P, R} <- Workers],
+        lyn_cache:get(<<"n">>)
+    end,
+    Expires = fun() -> {ok, [#{<<"expiresAt">> := At}]} = lyn_cache:entries(10), At end,
+    try
+        [begin
+             lyn_cache:use_driver(D),
+             lyn_cache:flush(),
+             ?assertEqual({D, 8 * Times}, {D, Count(Times)}),
+             ?assert(abs(Expires() - erlang:system_time(second) - 3600) < 30),
+             ok = lyn_cache:put(<<"n">>, 5, 60),
+             ?assertEqual({D, 4}, {D, lyn_cache:increment(<<"n">>, -1)}),
+             ?assert(abs(Expires() - erlang:system_time(second) - 60) < 30),
+             ok = lyn_cache:put(<<"n">>, 5, infinity),
+             ?assertEqual({D, 7, null}, {D, lyn_cache:increment(<<"n">>, 2), Expires()}),
+             ok = lyn_cache:put(<<"n">>, 5, -1),
+             ?assertEqual({D, 1}, {D, lyn_cache:increment(<<"n">>)}),
+             ok = lyn_cache:put(<<"n">>, <<"text">>, 60),
+             ?assertEqual({D, 3}, {D, lyn_cache:increment(<<"n">>, 3)})
+         end || {D, Times} <- [{ets, 1000}, {{file, Dir}, 60}]],
+        %% A lock that its process never gave back holds nobody up for long; a folder that can't be used is the caller's error
+        ok = file:write_file(filename:join(Dir, binary_to_list(binary:encode_hex(crypto:hash(sha256, <<"n">>), lowercase)) ++ ".cache.lock"), <<>>),
+        ?assertEqual(4, lyn_cache:increment(<<"n">>)),
+        ?assertEqual([], filelib:wildcard(filename:join(Dir, "*.lock"))),
+        ok = file:write_file(filename:join(Dir, "a file"), <<>>),
+        lyn_cache:use_driver({file, filename:join([Dir, "a file", "cache"])}),
+        ?assertError(_, lyn_cache:increment(<<"n">>)),
+        lyn_cache:use_driver({file, Dir}),
+        ?assertEqual(5, lyn_cache:increment(<<"n">>)),
+        redis(fun(Tab) ->
+            ?assertEqual(80, Count(10)),
+            ?assertMatch([{_, _, [<<"EX">>, <<"3600">>]}], ets:lookup(Tab, <<"n">>)),
+            ok = lyn_cache:put(<<"n">>, 5, 60),
+            ?assertEqual({4, [{<<"n">>, <<"4">>, [<<"EX">>, <<"60">>]}]}, {lyn_cache:increment(<<"n">>, -1), ets:lookup(Tab, <<"n">>)}),
+            ok = lyn_cache:put(<<"n">>, <<"text">>, infinity),
+            ?assertEqual({3, 3}, {lyn_cache:increment(<<"n">>, 3), lyn_cache:get(<<"n">>)})
+        end),
+        %% (nobody there: an empty cache)
+        lyn_cache:use_driver({redis, <<"redis://127.0.0.1:1">>}),
+        ?assertEqual(2, lyn_cache:increment(<<"n">>, 2))
+    after
+        lyn_state:delete_global(cache, driver),
+        lyn_cache:flush(),
+        file:del_dir_r(Dir)
+    end.
 
 %% The user and password of the address go to the server, whatever they are made of, and into no message
 redis_login_test() ->

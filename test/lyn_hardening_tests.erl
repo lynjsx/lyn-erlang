@@ -4,7 +4,7 @@
 -include_lib("kernel/include/file.hrl").
 -include("lyn.hrl").
 
--export([call/2]).
+-export([call/2, tls_files/1]).
 
 %% One test per security rule (see SECURITY.md), against an app that has a function of every kind.
 

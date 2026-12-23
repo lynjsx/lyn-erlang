@@ -28,9 +28,15 @@ encode_safe_script(Term) ->
 
 -spec decode(binary() | string()) -> term().
 decode(Bin) when is_binary(Bin) ->
-    json:decode(Bin);
+    %% (a key that stands twice has its last value, as in browsers and in every other Lyn port)
+    Last = #{object_finish => fun(Pairs, Around) -> {maps:from_list(lists:reverse(Pairs)), Around} end},
+    {Value, ok, Rest} = json:decode(Bin, ok, Last),
+    case lyn_bytes:trim(Rest) of
+        <<>> -> Value;
+        <<C, _/binary>> -> error({invalid_byte, C})
+    end;
 decode(List) when is_list(List) ->
-    json:decode(unicode:characters_to_binary(List)).
+    decode(unicode:characters_to_binary(List)).
 
 -spec decode_safe(binary() | string()) -> {ok, term()} | {error, term()}.
 decode_safe(Data) ->

@@ -329,7 +329,7 @@ install_test() ->
         ?assertMatch(#{<<"commit">> := ?SHA}, I(<<"badge.lyne">>, ?SHA, true)),
         ?assertMatch(<<"Component already exists", _/binary>>, err(fun() -> I(<<"badge.lyne">>, ?SHA, false) end)),
         %% Not a component
-        ?assertEqual(<<"Only .lyne or .lyn-ui.json component files can be installed: 'README.md'">>, err(fun() -> I(<<"README.md">>, undefined, true) end)),
+        ?assertEqual(<<"Only .lyne, .lerl or .lyn-ui.json component files can be installed: 'README.md'">>, err(fun() -> I(<<"README.md">>, undefined, true) end)),
         %% The same file at the same commit, with other bytes than the lock remembers: nothing installed
         Lock = lyn_json:decode(element(2, file:read_file(filename:join(Dir, "lyn-ui.lock.json")))),
         #{<<"components">> := #{<<"ui/components/badge.lyne">> := Entry} = Cs} = Lock,

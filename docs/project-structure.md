@@ -157,7 +157,11 @@ What behaves differently from version 0.2:
 - **Schedules**: weekday `7` is Sunday, as `0` is (it never matched). A task that fails, or an expression that can't be read,
   no longer stops the other tasks. A lock against overlapping is only given back by the run that took it.
 - **Redis**: the user and password in the address are sent to the server. (They weren't: a server that asks for them refused
-  every command.)
+  every command.) The number at its end is the database that is used; everything went to database 0, so cached values
+  and counters start anew. What isn't a number there is refused. `rediss://` really uses TLS ([Cache](cache.md)).
+- **`lyn_cache:increment`** keeps the time a counter has; it set it to an hour each time.
+- **JSON** with a key that stands twice in an object: the last one counts, as in browsers. It was the first.
+- **Rate limits** count the visitors of one IPv6 network (/64) together.
 - **Named connections**: `lyn_db:query(reports, ...)` before `lyn_db:connect(reports, ...)`, or after closing it, is an error.
   It used the default database's file.
 - **Access Control**: a role or group that was deleted from the tables by hand gives nobody a permission any more.

@@ -220,3 +220,18 @@ page_head_test() ->
         ?assertEqual({7, 7, 0, <<"1">>, <<"/p">>}, {lyn_page:param(<<"id">>), lyn_page:param(id), lyn_page:param("no", 0), lyn_page:query_param(<<"q">>), lyn_page:path()})
     after lyn_state:clear_req() end.
 
+
+%% A key that stands twice in an object: the last one counts, at every depth (browsers do the same)
+json_keys_twice_test() ->
+    ?assertEqual({ok, #{<<"a">> => 2, <<"b">> => [#{<<"c">> => null}], <<"d">> => #{}}}, lyn_json:decode_safe(<<" {\"a\":1, \"b\":[{\"c\":1,\"c\":null}], \"d\":{}, \"a\":2} \r\n">>)),
+    ?assertEqual({ok, #{<<"a">> => 1}}, lyn_json:decode_safe("{\"a\":1}")),
+    [?assertMatch({T, {error, _}}, {T, lyn_json:decode_safe(T)}) || T <- [<<"{} x">>, <<"1 2">>, <<"{\"a\":1,}">>, <<>>, <<"{\"a\":1}}">>, <<"[1">>]].
+
+%% One IPv6 visitor has a whole /64 network of addresses
+ipv6_visitor_test() ->
+    ?assertEqual([<<"203.0.113.5">>, <<"2001:db8:1:2::/64">>, <<"2001:db8:1:2::/64">>, <<"2001:db8:1:3::/64">>, <<"203.0.113.5">>, <<"::1">>, <<"unknown">>],
+                 [lyn_rate_limit:visitor(Ip) || Ip <- [<<"203.0.113.5">>, <<"2001:db8:1:2::1">>, <<"2001:DB8:1:2:ffff:1:2:3">>, <<"2001:db8:1:3::1">>, <<"::ffff:203.0.113.5">>, <<"::1">>, <<"unknown">>]]),
+    {ok, _} = application:ensure_all_started(lyn),
+    lyn_rate_limit:reset(),
+    Ask = fun(Ip) -> lyn_guard:check(#{rate_limit => #{max => 2, window => 600}, fqn => <<"ipv6:limit">>}, #lyn_req{remote_ip = Ip}) end,
+    ?assertEqual([ok, ok, 429, ok], [case Ask(Ip) of ok -> ok; {error, S, _, _} -> S end || Ip <- [<<"2001:db8:1:2::1">>, <<"2001:db8:1:2::2">>, <<"2001:db8:1:2::3">>, <<"2001:db8:9:2::3">>]]).

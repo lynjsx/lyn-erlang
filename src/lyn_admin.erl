@@ -429,7 +429,7 @@ active_admin_user() ->
         U -> U
     end.
 
-client_address(#lyn_req{remote_ip = Ip}) -> Ip.
+client_address(#lyn_req{remote_ip = Ip}) -> lyn_rate_limit:visitor(Ip).
 
 api_login(#lyn_req{method = <<"POST">>} = Req, _Project) ->
     Address = client_address(Req),
