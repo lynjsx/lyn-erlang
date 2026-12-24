@@ -6,7 +6,14 @@
   "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch{}}return[]}",
   "permMatches": "function permMatches(t,r){const i=String(r||\"\").trim().toLowerCase();if(!i)return!1;for(const r of t){const t=String(r||\"\").trim().toLowerCase();if(t){if(\"*\"===t||t===i)return!0;if(t.endsWith(\".*\")&&i.startsWith(t.slice(0,-1)))return!0;if(t.endsWith(\":*\")&&i.startsWith(t.slice(0,-1)))return!0}}return!1}",
   "safeKey": "function safeKey(t){const o=String(t);return\"__proto__\"===o||\"constructor\"===o||\"prototype\"===o}",
-  "toList": "function toList(r){return null==r?[]:Array.isArray(r)?r:\"object\"==typeof r?entriesOf(r):[]}",
+  "refuse": "function refuse(r,e){throw Object.assign(new Error(e),{erl:[\"error\",r]})}",
+  "kindOf": "function kindOf(e){return null==e?\"undefined\":Array.isArray(e)?\"a list\":\"string\"==typeof e?\"a text\":\"number\"==typeof e?\"a number\":\"boolean\"==typeof e?String(e):\"object\"==typeof e?\"a map\":\"a \"+typeof e}",
+  "needMap": "function needMap(a,r){return null===a||\"object\"!=typeof a||Array.isArray(a)?refuse([\"badmap\",void 0===a?null:a],r+\" needs a map, but got \"+kindOf(a)+(Array.isArray(a)?\". To add to a list write List ++ [Value].\":\".\")):a}",
+  "needList": "function needList(a,t,e){return Array.isArray(a)?a:\"\"===a?[]:refuse(e||\"function_clause\",t+\" needs a list, but got \"+kindOf(a)+(isPlainObject(a)?\". To add a key to a map write Map#{Key => Value}; for a list of its pairs maps:to_list(Map).\":\".\"))}",
+  "keyCmp": "function keyCmp(t,n){const i=/^(0|-?[1-9]\\d{0,18})$/,g=i.test(t),e=i.test(n);return g&&e?BigInt(t)<BigInt(n)?-1:BigInt(t)>BigInt(n)?1:0:g||e?g?-1:1:erlCmp(String(t),String(n))}",
+  "inOrder": "function inOrder(r){return entriesOf(r).sort((r,e)=>keyCmp(r[0],e[0]))}",
+  "mapOf": "function mapOf(o){const t=new Map;for(const[n,e]of o)safeKey(n)||t.set(String(n),e);const n={};for(const[o,e]of[...t].sort((o,t)=>keyCmp(o[0],t[0])))setKey(n,o,e);return n}",
+  "ordered": "function ordered(r){const e=raw(r);return Array.isArray(e)?e.map(ordered):isPlainObject(e)?mapOf(entriesOf(e).map(([r,e])=>[r,ordered(e)])):e}",
   "deepEq": "function deepEq(r,e){if(r===e)return!0;if(null===r||null===e||void 0===r||void 0===e)return r==e;if(\"object\"!=typeof r||\"object\"!=typeof e)return!1;if(Array.isArray(r)!==Array.isArray(e))return!1;if(Array.isArray(r)){if(r.length!==e.length)return!1;for(let t=0;t<r.length;t++)if(!deepEq(r[t],e[t]))return!1;return!0}const t=keysOf(r),n=keysOf(e);if(t.length!==n.length)return!1;for(const n of t)if(!Object.prototype.hasOwnProperty.call(e,n)||!deepEq(r[n],e[n]))return!1;return!0}",
   "rank": "function rank(r){return\"number\"==typeof r?0:null==r||\"boolean\"==typeof r?1:Array.isArray(r)?3:\"object\"==typeof r?2:4}",
   "erlCmp": "function erlCmp(r,n){const t=rank(r),e=rank(n);if(t!==e)return t-e;if(0===t)return r-n;if(1===t)return erlCmp(null==r?\"undefined\":String(r),null==n?\"undefined\":String(n));if(3===t){for(let t=0;t<r.length&&t<n.length;t++){const e=erlCmp(r[t],n[t]);if(0!==e)return e}return r.length-n.length}if(2===t){const t=keysOf(r).map(String).sort(erlCmp),e=keysOf(n).map(String).sort(erlCmp);return t.length-e.length||erlCmp(t,e)||erlCmp(t.map(n=>r[n]),e.map(r=>n[r]))}if(r===n)return 0;const l=Array.from(r),f=Array.from(n);for(let r=0;r<l.length&&r<f.length;r++){const n=l[r].codePointAt(0)-f[r].codePointAt(0);if(0!==n)return n}return l.length-f.length}"
@@ -28,11 +35,11 @@
   "erl_divide": "erl_divide:(r,e)=>(0===Number(e)&&php.erl_error(\"badarith\"),r/e)",
   "lyn_param": "lyn_param:(o,t)=>null!==o&&\"object\"==typeof o&&Object.prototype.hasOwnProperty.call(o,t)?o[t]:o",
   "erl_concat": "erl_concat:(l,n)=>(null==l?\"\":String(l))+(null==n?\"\":String(n))",
-  "erl_list_concat": "erl_list_concat(r,t){if(\"string\"==typeof r&&\"string\"==typeof t)return r+t;const n=Array.isArray(r)?r:null==r?[]:[r],a=Array.isArray(t)?t:null==t?[]:[t];return n.concat(a)}",
-  "erl_list_sub": "erl_list_sub(r,s){const e=Array.isArray(r)?r.slice():[],i=Array.isArray(s)?s:[];for(const r of i){const s=e.findIndex(s=>deepEq(s,r));-1!==s&&e.splice(s,1)}return e}",
-  "erl_cons": "erl_cons:(r,a)=>[r,...Array.isArray(a)?a:[]]",
+  "erl_list_concat": "erl_list_concat(t,r){if(\"string\"==typeof t&&\"string\"==typeof r)return t+r;if(Array.isArray(t)&&0===t.length)return r;const n=\"string\"==typeof t&&\"\"!==t?[t]:needList(t,\"++ (on its left)\",\"badarg\"),e=\"string\"==typeof r&&\"\"!==r?[r]:needList(r,\"++ (on its right)\",\"badarg\");return n.concat(e)}",
+  "erl_list_sub": "erl_list_sub(e,s){const t=needList(e,\"-- (on its left)\",\"badarg\").slice();for(const e of needList(s,\"-- (on its right)\",\"badarg\")){const s=t.findIndex(s=>deepEq(s,e));-1!==s&&t.splice(s,1)}return t}",
+  "erl_cons": "erl_cons:(a,e)=>[a,...needList(e,\"[H | T] (its T)\",\"badarg\")]",
   "erl_get": "erl_get(r,e,n){if(null==r)return void 0===n?null:n;if(Array.isArray(r)&&\"number\"==typeof e&&Number.isInteger(e)){const l=e<0?r.length+e:e;return l>=0&&l<r.length?r[l]:void 0===n?null:n}if(safeKey(e))return void 0===n?null:n;const l=php.at(r,e);return void 0===l?void 0===n?null:n:l}",
-  "erl_map_update": "erl_map_update(e,r){const t={};if(e&&\"object\"==typeof e&&!Array.isArray(e))for(const[r,f]of entriesOf(e))safeKey(r)||setKey(t,r,f);if(r&&\"object\"==typeof r&&!Array.isArray(r))for(const[e,f]of entriesOf(r))safeKey(e)||setKey(t,e,f);return t}",
+  "erl_map_update": "erl_map_update(e,a,p){needMap(e,\"Map#{Key => Value}\");for(const a of p||[])php.maps_is_key(a,e)||refuse([\"badkey\",a],\"Map#{Key := Value}: the map has no key \"+a+\". To add it write => instead of :=.\");return mapOf([...entriesOf(e),...entriesOf(a)])}",
   "to_string": "to_string:r=>null==r||\"undefined\"===r?\"\":\"boolean\"==typeof r?r?\"true\":\"false\":Array.isArray(r)?php.iolist_to_binary(r):\"number\"==typeof r?php.strval(r):String(r)",
   "iolist_to_binary": "iolist_to_binary:i=>null==i?\"\":Array.isArray(i)?i.map(i=>php.iolist_to_binary(i)).join(\"\"):String(i)",
   "integer_to_binary": "integer_to_binary:(r,t)=>Math.trunc(Number(r)||0).toString(t||10).toUpperCase()",
@@ -70,59 +77,59 @@
   "is_map": "is_map:a=>isPlainObject(a)",
   "is_tuple": "is_tuple:r=>Array.isArray(r)",
   "is_atom": "is_atom:o=>\"string\"==typeof o||\"boolean\"==typeof o||null===o",
-  "lists_map": "lists_map:(a,s)=>toList(s).map(s=>a(s))",
-  "lists_filter": "lists_filter:(t,r)=>toList(r).filter(r=>php.erl_truthy(t(r)))",
-  "lists_filtermap": "lists_filtermap(r,s){const t=[];for(const o of toList(s)){const s=r(o);!0===s?t.push(o):Array.isArray(s)&&\"true\"===s[0]&&t.push(s[1])}return t}",
-  "lists_foldl": "lists_foldl(o,t,l){let r=t;for(const t of toList(l))r=o(t,r);return r}",
-  "lists_foldr": "lists_foldr(t,l,o){let r=l;const e=toList(o);for(let l=e.length-1;l>=0;l--)r=t(e[l],r);return r}",
-  "lists_any": "lists_any:(t,s)=>toList(s).some(s=>php.erl_truthy(t(s)))",
-  "lists_all": "lists_all:(t,l)=>toList(l).every(l=>php.erl_truthy(t(l)))",
-  "lists_member": "lists_member:(e,s)=>toList(s).some(s=>deepEq(s,e))",
-  "lists_nth": "lists_nth(t,n){const r=toList(n),l=Math.trunc(Number(t)||1)-1;return l>=0&&l<r.length?r[l]:null}",
-  "lists_nthtail": "lists_nthtail:(t,a)=>toList(a).slice(Math.max(0,Math.trunc(Number(t)||0)))",
-  "lists_reverse": "lists_reverse(e,s){const t=toList(e).slice().reverse();return void 0!==s?t.concat(toList(s)):t}",
-  "lists_sort": "lists_sort(t,r){const o=\"function\"==typeof t,s=o?t:null,l=toList(o?r:t).slice();return s?l.sort((t,r)=>php.erl_truthy(s(t,r))?-1:1):l.sort(erlCmp)}",
+  "lists_map": "lists_map:(s,a)=>needList(a,\"lists:map\").map(a=>s(a))",
+  "lists_filter": "lists_filter:(t,e)=>needList(e,\"lists:filter\").filter(e=>php.erl_truthy(t(e)))",
+  "lists_filtermap": "lists_filtermap(r,s){const t=[];for(const e of needList(s,\"lists:filtermap\")){const s=r(e);!0===s?t.push(e):Array.isArray(s)&&\"true\"===s[0]&&t.push(s[1])}return t}",
+  "lists_foldl": "lists_foldl(l,o,s){let t=o;for(const o of needList(s,\"lists:foldl\"))t=l(o,t);return t}",
+  "lists_foldr": "lists_foldr(t,l,e){let r=l;const s=needList(e,\"lists:foldr\");for(let l=s.length-1;l>=0;l--)r=t(s[l],r);return r}",
+  "lists_any": "lists_any:(s,t)=>needList(t,\"lists:any\").some(t=>php.erl_truthy(s(t)))",
+  "lists_all": "lists_all:(l,e)=>needList(e,\"lists:all\").every(e=>php.erl_truthy(l(e)))",
+  "lists_member": "lists_member:(e,s)=>needList(s,\"lists:member\").some(s=>deepEq(s,e))",
+  "lists_nth": "lists_nth(t,n){const s=needList(n,\"lists:nth\"),e=Math.trunc(Number(t)||1)-1;return e>=0&&e<s.length?s[e]:null}",
+  "lists_nthtail": "lists_nthtail:(t,a)=>needList(a,\"lists:nthtail\").slice(Math.max(0,Math.trunc(Number(t)||0)))",
+  "lists_reverse": "lists_reverse(e,s){const r=needList(e,\"lists:reverse\").slice().reverse();return void 0!==s?r.concat(needList(s,\"lists:reverse\")):r}",
+  "lists_sort": "lists_sort(t,s){const r=\"function\"==typeof t,o=r?t:null,e=needList(r?s:t,\"lists:sort\").slice();return o?e.sort((t,s)=>php.erl_truthy(o(t,s))?-1:1):e.sort(erlCmp)}",
   "lists_usort": "lists_usort(s,t){const o=php.lists_sort(s,t),r=[];for(const s of o)r.length&&deepEq(r[r.length-1],s)||r.push(s);return r}",
-  "lists_zip": "lists_zip(t,s){const i=toList(s);return toList(t).map((t,s)=>[t,i[s]])}",
-  "lists_keysort": "lists_keysort(t,r){const s=Math.trunc(Number(t)||1)-1;return toList(r).slice().sort((t,r)=>erlCmp(t[s],r[s]))}",
+  "lists_zip": "lists_zip(s,i){const t=needList(i,\"lists:zip\");return needList(s,\"lists:zip\").map((s,i)=>[s,t[i]])}",
+  "lists_keysort": "lists_keysort(s,t){const r=Math.trunc(Number(s)||1)-1;return needList(t,\"lists:keysort\").slice().sort((s,t)=>erlCmp(s[r],t[r]))}",
   "lists_duplicate": "lists_duplicate:(a,r)=>new Array(Math.max(0,Math.trunc(Number(a)||0))).fill(r)",
-  "lists_concat": "lists_concat:t=>toList(t).map(t=>php.to_string(t)).join(\"\")",
-  "lists_uniq": "lists_uniq(o){const s=[];for(const t of toList(o))s.some(o=>deepEq(o,t))||s.push(t);return s}",
-  "lists_flatten": "lists_flatten:t=>toList(t).flat(1/0)",
-  "lists_append": "lists_append(t,o){if(void 0!==o)return toList(t).concat(toList(o));const s=[];for(const o of toList(t))for(const t of toList(o))s.push(t);return s}",
-  "lists_flatmap": "lists_flatmap(o,t){const s=[];for(const f of toList(t))for(const t of toList(o(f)))s.push(t);return s}",
-  "lists_foreach": "lists_foreach(o,r){for(const t of toList(r))o(t);return\"ok\"}",
-  "lists_sublist": "lists_sublist(t,r,a){const s=toList(t);if(void 0===a)return s.slice(0,Math.max(0,Math.trunc(Number(r)||0)));const u=Math.max(0,Math.trunc(Number(r)||1)-1);return s.slice(u,u+Math.max(0,Math.trunc(Number(a)||0)))}",
-  "lists_last": "lists_last(t){const l=toList(t);return l.length?l[l.length-1]:null}",
-  "lists_droplast": "lists_droplast(t){const s=toList(t);return s.length?s.slice(0,-1):[]}",
-  "lists_delete": "lists_delete(e,s){const t=toList(s).slice(),i=t.findIndex(s=>deepEq(s,e));return-1!==i&&t.splice(i,1),t}",
-  "lists_sum": "lists_sum(t){let o=0;for(const r of toList(t))o+=Number(r)||0;return o}",
-  "lists_min": "lists_min(t){const l=toList(t);if(!l.length)return null;let e=l[0];for(let t=1;t<l.length;t++)erlCmp(l[t],e)<0&&(e=l[t]);return e}",
-  "lists_max": "lists_max(t){const l=toList(t);if(!l.length)return null;let e=l[0];for(let t=1;t<l.length;t++)erlCmp(l[t],e)>0&&(e=l[t]);return e}",
+  "lists_concat": "lists_concat:t=>needList(t,\"lists:concat\").map(t=>php.to_string(t)).join(\"\")",
+  "lists_uniq": "lists_uniq(s){const e=[];for(const n of needList(s,\"lists:uniq\"))e.some(s=>deepEq(s,n))||e.push(n);return e}",
+  "lists_flatten": "lists_flatten:t=>needList(t,\"lists:flatten\").flat(1/0)",
+  "lists_append": "lists_append(s,e){if(void 0!==e)return needList(s,\"lists:append\").concat(needList(e,\"lists:append\"));const n=[];for(const e of needList(s,\"lists:append\"))for(const s of needList(e,\"lists:append\"))n.push(s);return n}",
+  "lists_flatmap": "lists_flatmap(s,t){const o=[];for(const a of needList(t,\"lists:flatmap\"))for(const t of needList(s(a),\"lists:flatmap\"))o.push(t);return o}",
+  "lists_foreach": "lists_foreach(o,r){for(const s of needList(r,\"lists:foreach\"))o(s);return\"ok\"}",
+  "lists_sublist": "lists_sublist(t,s,r){const a=needList(t,\"lists:sublist\");if(void 0===r)return a.slice(0,Math.max(0,Math.trunc(Number(s)||0)));const u=Math.max(0,Math.trunc(Number(s)||1)-1);return a.slice(u,u+Math.max(0,Math.trunc(Number(r)||0)))}",
+  "lists_last": "lists_last(t){const l=needList(t,\"lists:last\");return l.length?l[l.length-1]:null}",
+  "lists_droplast": "lists_droplast(s){const t=needList(s,\"lists:droplast\");return t.length?t.slice(0,-1):[]}",
+  "lists_delete": "lists_delete(e,s){const t=needList(s,\"lists:delete\").slice(),d=t.findIndex(s=>deepEq(s,e));return-1!==d&&t.splice(d,1),t}",
+  "lists_sum": "lists_sum(s){let t=0;for(const e of needList(s,\"lists:sum\"))t+=Number(e)||0;return t}",
+  "lists_min": "lists_min(t){const e=needList(t,\"lists:min\");if(!e.length)return null;let l=e[0];for(let t=1;t<e.length;t++)erlCmp(e[t],l)<0&&(l=e[t]);return l}",
+  "lists_max": "lists_max(t){const e=needList(t,\"lists:max\");if(!e.length)return null;let l=e[0];for(let t=1;t<e.length;t++)erlCmp(e[t],l)>0&&(l=e[t]);return l}",
   "lists_seq": "lists_seq(t,r,u){const e=void 0===u?1:Math.trunc(Number(u)||1),h=[];if(e>0)for(let u=Math.trunc(t);u<=Math.trunc(r);u+=e)h.push(u);else if(e<0)for(let u=Math.trunc(t);u>=Math.trunc(r);u+=e)h.push(u);return h}",
-  "lists_join": "lists_join:(i,t)=>toList(t).map(i=>null==i?\"\":String(i)).join(php.strval(i))",
-  "lists_enumerate": "lists_enumerate(t,r){const e=void 0!==r,a=e?Math.trunc(Number(t)||1):1;return toList(e?r:t).map((t,r)=>[a+r,t])}",
-  "lists_search": "lists_search(r,t){for(const e of toList(t))if(php.erl_truthy(r(e)))return[\"value\",e];return!1}",
-  "lists_keyfind": "lists_keyfind(r,t,e){const n=Math.trunc(Number(t)||1)-1;for(const t of toList(e))if(Array.isArray(t)&&deepEq(t[n],r))return t;return!1}",
-  "lists_partition": "lists_partition(t,o){const r=[],s=[];for(const i of toList(o))(php.erl_truthy(t(i))?r:s).push(i);return[r,s]}",
-  "maps_get": "maps_get:(e,p,a)=>php.erl_get(p,e,a)",
-  "maps_put": "maps_put(e,p,t){const a=php.erl_map_update(t,{});return safeKey(e)||setKey(a,String(e),p),a}",
-  "maps_remove": "maps_remove(e,r){const a=php.erl_map_update(r,{});return safeKey(e)||delKey(a,String(e)),a}",
-  "maps_find": "maps_find:(r,p)=>php.maps_is_key(r,p)?[\"ok\",p[String(r)]]:\"error\"",
-  "maps_map": "maps_map(e,s){const t={};if(isPlainObject(s))for(const[a,f]of entriesOf(s))safeKey(a)||setKey(t,a,e(a,f));return t}",
-  "maps_filter": "maps_filter(e,s){const t={};if(isPlainObject(s))for(const[f,r]of entriesOf(s))safeKey(f)||!0!==e(f,r)||setKey(t,f,r);return t}",
-  "maps_fold": "maps_fold(e,f,o){let r=f;if(isPlainObject(o))for(const[f,t]of entriesOf(o))r=e(f,t,r);return r}",
+  "lists_join": "lists_join:(i,n)=>needList(n,\"lists:join\").map(i=>null==i?\"\":String(i)).join(php.strval(i))",
+  "lists_enumerate": "lists_enumerate(e,t){const r=void 0!==t,n=r?Math.trunc(Number(e)||1):1;return needList(r?t:e,\"lists:enumerate\").map((e,t)=>[n+t,e])}",
+  "lists_search": "lists_search(r,e){for(const s of needList(e,\"lists:search\"))if(php.erl_truthy(r(s)))return[\"value\",s];return!1}",
+  "lists_keyfind": "lists_keyfind(r,e,t){const n=Math.trunc(Number(e)||1)-1;for(const e of needList(t,\"lists:keyfind\"))if(Array.isArray(e)&&deepEq(e[n],r))return e;return!1}",
+  "lists_partition": "lists_partition(t,r){const s=[],i=[];for(const o of needList(r,\"lists:partition\"))(php.erl_truthy(t(o))?s:i).push(o);return[s,i]}",
+  "maps_get": "maps_get(e,a,...t){if(needMap(a,\"maps:get\"),!safeKey(e)){const t=php.at(a,e);if(void 0!==t&&(null!==t||php.maps_is_key(e,a)))return t}return t.length?t[0]:refuse([\"badkey\",e],\"maps:get: the map has no key \"+e+\". With maps:get(Key, Map, Default) it can be missing.\")}",
+  "maps_put": "maps_put:(p,a,e)=>mapOf([...entriesOf(needMap(e,\"maps:put\")),[p,a]])",
+  "maps_remove": "maps_remove:(e,r)=>mapOf(entriesOf(needMap(r,\"maps:remove\")).filter(([r])=>String(r)!==String(e)))",
+  "maps_find": "maps_find:(p,a)=>php.maps_is_key(p,needMap(a,\"maps:find\"))?[\"ok\",a[String(p)]]:\"error\"",
+  "maps_map": "maps_map:(a,p)=>mapOf(inOrder(needMap(p,\"maps:map\")).map(([p,m])=>[p,a(p,m)]))",
+  "maps_filter": "maps_filter:(e,r)=>mapOf(inOrder(needMap(r,\"maps:filter\")).filter(([r,a])=>!0===e(r,a)))",
+  "maps_fold": "maps_fold(o,r,e){let a=r;for(const[r,d]of inOrder(needMap(e,\"maps:fold\")))a=o(r,d,a);return a}",
   "maps_new": "maps_new:()=>({})",
-  "maps_merge": "maps_merge:(p,a)=>php.erl_map_update(p,a)",
-  "maps_keys": "maps_keys:s=>isPlainObject(s)?keysOf(s):[]",
-  "maps_values": "maps_values:a=>isPlainObject(a)?valuesOf(a):[]",
-  "maps_is_key": "maps_is_key:(e,a)=>!(!isPlainObject(a)||safeKey(e))&&Object.prototype.hasOwnProperty.call(a,String(e))",
+  "maps_merge": "maps_merge:(e,a)=>mapOf([...entriesOf(needMap(e,\"maps:merge\")),...entriesOf(needMap(a,\"maps:merge\"))])",
+  "maps_keys": "maps_keys:a=>inOrder(needMap(a,\"maps:keys\")).map(([a])=>a)",
+  "maps_values": "maps_values:a=>inOrder(needMap(a,\"maps:values\")).map(([,a])=>a)",
+  "maps_is_key": "maps_is_key:(e,a)=>Object.prototype.hasOwnProperty.call(needMap(a,\"maps:is_key\"),String(e))&&!safeKey(e)",
   "maps_size": "maps_size:p=>php.map_size(p)",
-  "maps_with": "maps_with(r,t){const e={};if(!isPlainObject(t)||!Array.isArray(r))return e;for(const o of r){const r=String(o);!safeKey(r)&&Object.prototype.hasOwnProperty.call(t,r)&&setKey(e,r,t[r])}return e}",
-  "maps_without": "maps_without(r,e){const t=new Set((Array.isArray(r)?r:[]).map(String)),s={};if(!isPlainObject(e))return s;for(const[r,a]of entriesOf(e))safeKey(r)||t.has(r)||setKey(s,r,a);return s}",
-  "maps_update_with": "maps_update_with(e,t,p,a){const r=void 0!==a,o=r?a:p,s=php.erl_map_update(o,{}),y=String(e);return safeKey(y)||(Object.prototype.hasOwnProperty.call(s,y)?setKey(s,y,t(s[y])):r&&setKey(s,y,p)),s}",
-  "maps_to_list": "maps_to_list:i=>isPlainObject(i)?entriesOf(i):[]",
-  "maps_from_list": "maps_from_list(r){const t={};for(const s of toList(r))Array.isArray(s)&&s.length>=2&&!safeKey(s[0])&&setKey(t,String(s[0]),s[1]);return t}",
+  "maps_with": "maps_with(e,t){const a=new Set(needList(e,\"maps:with (for the keys)\").map(String));return mapOf(entriesOf(needMap(t,\"maps:with\")).filter(([e])=>a.has(String(e))))}",
+  "maps_without": "maps_without(t,e){const a=new Set(needList(t,\"maps:without (for the keys)\").map(String));return mapOf(entriesOf(needMap(e,\"maps:without\")).filter(([t])=>!a.has(String(t))))}",
+  "maps_update_with": "maps_update_with(p,a,...e){const t=needMap(e[e.length-1],\"maps:update_with\");return php.maps_is_key(p,t)?php.maps_put(p,a(t[String(p)]),t):e.length>1?php.maps_put(p,e[0],t):refuse([\"badkey\",p],\"maps:update_with: the map has no key \"+p+\". Give a first value: maps:update_with(Key, Fun, First, Map).\")}",
+  "maps_to_list": "maps_to_list:a=>inOrder(needMap(a,\"maps:to_list\"))",
+  "maps_from_list": "maps_from_list:a=>mapOf(needList(a,\"maps:from_list\").map(a=>Array.isArray(a)&&2===a.length?a:refuse(\"badarg\",\"maps:from_list needs pairs: {Key, Value}\")))",
   "string_trim": "string_trim(r,t){const a=php.strval(r);return\"leading\"===t?a.replace(/^\\s+/,\"\"):\"trailing\"===t?a.replace(/\\s+$/,\"\"):a.trim()}",
   "string_uppercase": "string_uppercase:p=>php.strval(p).toUpperCase()",
   "string_lowercase": "string_lowercase:r=>php.strval(r).toLowerCase()",
@@ -149,7 +156,7 @@
   "math_log": "math_log:a=>Math.log(Number(a)||1)",
   "math_floor": "math_floor:o=>Math.floor(Number(o)||0)",
   "math_ceil": "math_ceil:a=>Math.ceil(Number(a)||0)",
-  "classes": "classes(t){const r=[];for(const s of toList(t))if(s)if(\"string\"==typeof s){const t=s.trim();t&&r.push(t)}else if(Array.isArray(s)&&2===s.length)php.erl_truthy(s[1])&&r.push(String(s[0]));else if(isPlainObject(s))for(const[t,e]of entriesOf(s))php.erl_truthy(e)&&r.push(t);return r.join(\" \")}",
+  "classes": "classes(r){const s=[];for(const t of Array.isArray(r)?r:null==r?[]:[r])if(t)if(\"string\"==typeof t){const r=t.trim();r&&s.push(r)}else if(Array.isArray(t)&&2===t.length)php.erl_truthy(t[1])&&s.push(String(t[0]));else if(isPlainObject(t))for(const[r,i]of inOrder(t))php.erl_truthy(i)&&s.push(r);return s.join(\" \")}",
   "str_contains": "str_contains:(s,a)=>php.strval(s).includes(php.strval(a))",
   "str_starts_with": "str_starts_with:(t,s)=>php.strval(t).startsWith(php.strval(s))",
   "str_ends_with": "str_ends_with:(s,t)=>php.strval(s).endsWith(php.strval(t))",
@@ -159,7 +166,7 @@
   "strlen": "strlen:t=>utf8Length(php.strval(t))",
   "sprintf": "sprintf(t,...r){let e=0;return php.strval(t).replace(/%([-+0 #]*)(\\d+)?(?:\\.(\\d+))?([dfsxXoq%])/g,(t,n,u,i,s)=>{if(\"%\"===s)return\"%\";const o=r[e++];let c;if(\"d\"===s?c=String(Math.trunc(Number(o)||0)):\"f\"===s?c=(Number(o)||0).toFixed(void 0!==i?Number(i):6):\"x\"===s?c=(Math.trunc(Number(o)||0)>>>0).toString(16):\"X\"===s?c=(Math.trunc(Number(o)||0)>>>0).toString(16).toUpperCase():\"o\"===s?c=(Math.trunc(Number(o)||0)>>>0).toString(8):\"q\"===s?c=JSON.stringify(php.strval(o)):(c=php.strval(o),void 0!==i&&(c=c.slice(0,Number(i)))),u){const t=Number(u),r=n.includes(\"0\")&&!n.includes(\"-\")?\"0\":\" \";if(c.length<t){const e=r.repeat(t-c.length);c=n.includes(\"-\")?c+e:e+c}}return c})}",
   "number_format": "number_format(a,r,t,o){const d=Math.max(0,php.intval(void 0===r?0:r)),p=void 0===t?\".\":php.strval(t),v=void 0===o?\",\":php.strval(o),e=erlRound(Number(a)||0,d),i=e<0?\"-\":\"\",l=Math.abs(e).toFixed(d),[h,n]=l.split(\".\");return i+h.replace(/\\B(?=(\\d{3})+(?!\\d))/g,v)+(void 0!==n?p+n:\"\")}",
-  "json_encode": "json_encode:o=>toJson(raw(o))",
+  "json_encode": "json_encode:o=>toJson(ordered(o))",
   "json_decode": "json_decode(r){try{return parseJson(php.strval(r))}catch{return null}}",
   "rawurlencode": "rawurlencode:e=>encodeURIComponent(php.strval(e)).replace(/[!'()*]/g,e=>\"%\"+e.charCodeAt(0).toString(16).toUpperCase())",
   "escape_html": "escape_html:a=>php.strval(a).replace(/[&<>\"']/g,a=>({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\",\"'\":\"&#039;\"}[a]))",
@@ -184,7 +191,29 @@
   "lynPermissions": [],
   "permMatches": [],
   "safeKey": [],
-  "toList": [],
+  "refuse": [],
+  "kindOf": [],
+  "needMap": [
+   "refuse",
+   "kindOf"
+  ],
+  "needList": [
+   "refuse",
+   "kindOf"
+  ],
+  "keyCmp": [
+   "erlCmp"
+  ],
+  "inOrder": [
+   "keyCmp"
+  ],
+  "mapOf": [
+   "safeKey",
+   "keyCmp"
+  ],
+  "ordered": [
+   "mapOf"
+  ],
   "deepEq": [],
   "rank": [],
   "erlCmp": [
@@ -220,8 +249,11 @@
   ],
   "lyn_param": [],
   "erl_concat": [],
-  "erl_list_concat": [],
+  "erl_list_concat": [
+   "needList"
+  ],
   "erl_list_sub": [
+   "needList",
    "deepEq"
   ],
   "erl_cons": [],
@@ -229,7 +261,10 @@
    "safeKey"
   ],
   "erl_map_update": [
-   "safeKey"
+   "maps_is_key",
+   "refuse",
+   "needMap",
+   "mapOf"
   ],
   "to_string": [
    "iolist_to_binary"
@@ -305,45 +340,45 @@
   "is_tuple": [],
   "is_atom": [],
   "lists_map": [
-   "toList"
+   "needList"
   ],
   "lists_filter": [
    "erl_truthy",
-   "toList"
+   "needList"
   ],
   "lists_filtermap": [
-   "toList"
+   "needList"
   ],
   "lists_foldl": [
-   "toList"
+   "needList"
   ],
   "lists_foldr": [
-   "toList"
+   "needList"
   ],
   "lists_any": [
    "erl_truthy",
-   "toList"
+   "needList"
   ],
   "lists_all": [
    "erl_truthy",
-   "toList"
+   "needList"
   ],
   "lists_member": [
-   "toList",
+   "needList",
    "deepEq"
   ],
   "lists_nth": [
-   "toList"
+   "needList"
   ],
   "lists_nthtail": [
-   "toList"
+   "needList"
   ],
   "lists_reverse": [
-   "toList"
+   "needList"
   ],
   "lists_sort": [
    "erl_truthy",
-   "toList",
+   "needList",
    "erlCmp"
   ],
   "lists_usort": [
@@ -351,123 +386,152 @@
    "deepEq"
   ],
   "lists_zip": [
-   "toList"
+   "needList"
   ],
   "lists_keysort": [
-   "toList",
+   "needList",
    "erlCmp"
   ],
   "lists_duplicate": [],
   "lists_concat": [
    "to_string",
-   "toList"
+   "needList"
   ],
   "lists_uniq": [
-   "toList",
+   "needList",
    "deepEq"
   ],
   "lists_flatten": [
-   "toList"
+   "needList"
   ],
   "lists_append": [
-   "toList"
+   "needList"
   ],
   "lists_flatmap": [
-   "toList"
+   "needList"
   ],
   "lists_foreach": [
-   "toList"
+   "needList"
   ],
   "lists_sublist": [
-   "toList"
+   "needList"
   ],
   "lists_last": [
-   "toList"
+   "needList"
   ],
   "lists_droplast": [
-   "toList"
+   "needList"
   ],
   "lists_delete": [
-   "toList",
+   "needList",
    "deepEq"
   ],
   "lists_sum": [
-   "toList"
+   "needList"
   ],
   "lists_min": [
-   "toList",
+   "needList",
    "erlCmp"
   ],
   "lists_max": [
-   "toList",
+   "needList",
    "erlCmp"
   ],
   "lists_seq": [],
   "lists_join": [
-   "toList"
+   "needList"
   ],
   "lists_enumerate": [
-   "toList"
+   "needList"
   ],
   "lists_search": [
    "erl_truthy",
-   "toList"
+   "needList"
   ],
   "lists_keyfind": [
-   "toList",
+   "needList",
    "deepEq"
   ],
   "lists_partition": [
    "erl_truthy",
-   "toList"
+   "needList"
   ],
   "maps_get": [
-   "erl_get"
+   "maps_is_key",
+   "safeKey",
+   "refuse",
+   "needMap"
   ],
   "maps_put": [
-   "erl_map_update",
-   "safeKey"
+   "needMap",
+   "mapOf"
   ],
   "maps_remove": [
-   "erl_map_update",
-   "safeKey"
+   "needMap",
+   "mapOf"
   ],
   "maps_find": [
-   "maps_is_key"
+   "maps_is_key",
+   "needMap"
   ],
   "maps_map": [
-   "safeKey"
+   "needMap",
+   "inOrder",
+   "mapOf"
   ],
   "maps_filter": [
-   "safeKey"
+   "needMap",
+   "inOrder",
+   "mapOf"
   ],
-  "maps_fold": [],
+  "maps_fold": [
+   "needMap",
+   "inOrder"
+  ],
   "maps_new": [],
   "maps_merge": [
-   "erl_map_update"
+   "needMap",
+   "mapOf"
   ],
-  "maps_keys": [],
-  "maps_values": [],
+  "maps_keys": [
+   "needMap",
+   "inOrder"
+  ],
+  "maps_values": [
+   "needMap",
+   "inOrder"
+  ],
   "maps_is_key": [
-   "safeKey"
+   "safeKey",
+   "needMap"
   ],
   "maps_size": [
    "map_size"
   ],
   "maps_with": [
-   "safeKey"
+   "needMap",
+   "needList",
+   "mapOf"
   ],
   "maps_without": [
-   "safeKey"
+   "needMap",
+   "needList",
+   "mapOf"
   ],
   "maps_update_with": [
-   "erl_map_update",
-   "safeKey"
+   "maps_is_key",
+   "maps_put",
+   "refuse",
+   "needMap"
   ],
-  "maps_to_list": [],
+  "maps_to_list": [
+   "needMap",
+   "inOrder"
+  ],
   "maps_from_list": [
-   "safeKey",
-   "toList"
+   "refuse",
+   "needList",
+   "mapOf"
   ],
   "string_trim": [],
   "string_uppercase": [],
@@ -503,7 +567,7 @@
   "math_ceil": [],
   "classes": [
    "erl_truthy",
-   "toList"
+   "inOrder"
   ],
   "str_contains": [],
   "str_starts_with": [],
@@ -516,7 +580,9 @@
   "number_format": [
    "erlRound"
   ],
-  "json_encode": [],
+  "json_encode": [
+   "ordered"
+  ],
   "json_decode": [],
   "rawurlencode": [],
   "escape_html": [],

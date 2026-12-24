@@ -25,7 +25,7 @@ A component is a tag in CamelCase: `size_check` is `<SizeCheck />`, in this file
 
 `{Count, SetCount} = state(0)` gives a setter too: `SetCount(Count + 1)`, the same as `Count := Count + 1` and `set(Count, Count + 1)`.
 
-A text in quotes is plain text, as in HTML: `pattern="\d+"` has its backslash. `\"` is a quote in it, and `title={<<"two\nlines">>}` an Erlang text. A comment is `{/* … */}`, or braces with only Erlang comments (`%% …`) in them.
+A text in quotes is plain text, as in HTML: `pattern="\d+"` has its backslash. `\"` is a quote in it. `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&copy;`, `&nbsp;`, `&hellip;`, `&mdash;`, `&rarr;` and other common names, and numbers like `&#8364;`, stand for their characters, in quotes and between tags; a name that Lyn doesn't know is shown as written. `title={<<"two\nlines">>}` takes an Erlang text. A comment is `{/* … */}`, or braces with only Erlang comments (`%% …`) in them.
 
 ## Conditions
 

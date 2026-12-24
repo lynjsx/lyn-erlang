@@ -8,7 +8,11 @@
 %% Uses OTP 27+ built-in `json` module with safe normalization for undefined/nil/atoms/records/tuples.
 -spec encode(term()) -> binary().
 encode(Term) ->
-    iolist_to_binary(json:encode(normalize(Term))).
+    iolist_to_binary(json:encode(normalize(Term), fun value/2)).
+
+%% (maps in the order the browser's json_encode has)
+value(M, Encode) when is_map(M) -> json:encode_key_value_list(lyn_maps:to_list(M), Encode);
+value(V, Encode) -> json:encode_value(V, Encode).
 
 -spec encode_pretty(term()) -> binary().
 encode_pretty(Term) ->

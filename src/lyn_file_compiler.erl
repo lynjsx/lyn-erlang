@@ -156,7 +156,7 @@ erlang_code(Compiled) ->
 forms(#{file := File, meta := #{components := Components, server_functions := Functions}} = Compiled) ->
     Lines = maps:from_list(lists:append([[{{N, A}, L}, {{render_name(Name), 1}, L}] || #{fun_atom := N, name := Name, arity := A, line := L} <- Components])
                            ++ [{{N, A}, L} || #{fun_atom := N, arity := A, line := L} <- Functions]),
-    lyn_lines:place(written(Compiled), unicode:characters_to_list(maps:get(source, Compiled, File)), fun(N, A) -> maps:get({N, A}, Lines, 1) end).
+    lyn_lines:place(lyn_maps:in_browser_order(written(Compiled)), unicode:characters_to_list(maps:get(source, Compiled, File)), fun(N, A) -> maps:get({N, A}, Lines, 1) end).
 
 render_name(NameBin) -> binary_to_atom(<<"__lyn_render_", NameBin/binary>>, utf8).
 

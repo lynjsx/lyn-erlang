@@ -1,6 +1,8 @@
 # Erlang in the browser
 
-Handlers, and what a page shows from state, run in the browser. These functions work there; a page gets only those it uses. They give the same as on the server, errors included: `hd([])` is `badarg` in both.
+Handlers, and what a page shows from state, run in the browser. These functions work there; a page gets only those it uses. They give the same as on the server, errors included: `hd([])` is `badarg` in both. `maps:put(a, 1, [1, 2])` is `{badmap, [1, 2]}`, `#{} ++ [3]` is `badarg`: the handler stops there, the state stays as it was, and the browser's console says what was given.
+
+Erlang leaves the order of a map's keys open. In `.lyne` files `maps:keys`, `maps:values`, `maps:to_list` and `maps:fold`, `json_encode`, and maps as `class` and `style` have one order, on the server and in the browser: whole numbers by size, then the other keys by their text, whether they are atoms or binaries. To show another order, sort the list, or start with a list of pairs.
 
 - **`lists`**: `all`, `any`, `append`, `concat`, `delete`, `droplast`, `duplicate`, `enumerate`, `filter`, `filtermap`, `flatmap`, `flatten`, `foldl`, `foldr`, `foreach`, `join`, `keyfind`, `keysort`, `last`, `map`, `max`, `member`, `min`, `nth`, `nthtail`, `partition`, `reverse`, `search`, `seq`, `sort`, `sublist`, `sum`, `uniq`, `usort`, `zip`
 - **`maps`**: `filter`, `find`, `fold`, `from_list`, `get`, `is_key`, `keys`, `map`, `merge`, `new`, `put`, `remove`, `size`, `to_list`, `update_with`, `values`, `with`, `without`

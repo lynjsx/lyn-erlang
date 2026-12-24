@@ -88,6 +88,8 @@ run(["services:start" | Rest]) ->
     Cfg = lyn_config:load_file(maps:get(dir, Opts, caller_cwd())),
     {ok, Started} = lyn_service:start_all(Cfg),
     maps:foreach(fun(K, #{url := U}) -> io:format("[lyn-service] ~ts -> ~ts~n", [K, U]) end, Started),
+    [io:format("[lyn-service] ~ts runs at ~ts, on another computer: not started here~n", [K, lyn_service:remote_url(K)])
+        || K <- maps:keys(Cfg#lyn_config.services), not is_map_key(K, Started)],
     timer:sleep(infinity);
 run(["lsp" | _]) ->
     lyn_lsp:start();

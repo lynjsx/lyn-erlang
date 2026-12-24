@@ -235,6 +235,19 @@ services_test_() ->
                 after
                     [begin unlink(P), lyn_http_server:stop(P) end || P <- [P1, P2]]
                 end,
+                %% One with an address elsewhere (192.0.2.7 is nobody's) isn't started here; one with an address of this
+                %% computer is, on its `port` or the address's own
+                [lyn_state:delete_global(services, N) || {N, _} <- lyn_state:list_global(services)],
+                Free = fun() -> {ok, S} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]), {ok, N} = inet:port(S), ok = gen_tcp:close(S), N end,
+                {Port3, Port4} = {Free(), Free()},
+                Far = <<"http://192.0.2.7:9001">>,
+                {ok, Some} = lyn_service:start_all(Cfg#lyn_config{services = #{
+                    <<"far">> => #{<<"url">> => Far, <<"port">> => Port3}, <<"far2">> => Far,
+                    <<"near">> => #{<<"url">> => <<"http://localhost:1">>, <<"port">> => Port3},
+                    <<"near2">> => #{<<"url">> => <<"http://127.0.0.1:", (integer_to_binary(Port4))/binary, "/">>}}}),
+                [begin unlink(P), lyn_http_server:stop(P) end || #{pid := P} <- maps:values(Some)],
+                ?assertEqual(#{<<"near">> => Port3, <<"near2">> => Port4}, maps:map(fun(_, #{port := P}) -> P end, Some)),
+                ?assertEqual([<<"near">>, <<"near2">>], lists:sort([N || {N, _} <- lyn_state:list_global(services)])),
                 %% What the other side answers: a result, an error of its own, or nothing that a service says
                 Said = fun(Answer) ->
                     with_http(fun(_) -> Answer end, fun(Base) ->

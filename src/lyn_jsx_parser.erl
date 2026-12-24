@@ -438,7 +438,7 @@ normalize_children(Children) ->
             Clean = normalize_jsx_text(Raw),
             case Clean of
                 <<>> -> false;
-                _ -> {true, N#{value => Clean}}
+                _ -> {true, N#{value => entities(Clean)}}
             end;
            (Other) ->
             {true, Other}
@@ -468,6 +468,34 @@ normalize_jsx_text(Raw) ->
             iolist_to_binary(lists:join(<<" ">>, Cleaned))
     end.
 
+-define(ENTITIES, #{
+    <<"amp">> => $&, <<"lt">> => $<, <<"gt">> => $>, <<"quot">> => $", <<"apos">> => $', <<"nbsp">> => 16#A0, <<"copy">> => 16#A9,
+    <<"reg">> => 16#AE, <<"trade">> => 16#2122, <<"euro">> => 16#20AC, <<"deg">> => 16#B0, <<"middot">> => 16#B7, <<"bull">> => 16#2022,
+    <<"times">> => 16#D7, <<"minus">> => 16#2212, <<"rarr">> => 16#2192, <<"larr">> => 16#2190, <<"uarr">> => 16#2191, <<"darr">> => 16#2193,
+    <<"hellip">> => 16#2026, <<"mdash">> => 16#2014, <<"ndash">> => 16#2013, <<"lsquo">> => 16#2018, <<"rsquo">> => 16#2019,
+    <<"ldquo">> => 16#201C, <<"rdquo">> => 16#201D, <<"laquo">> => 16#AB, <<"raquo">> => 16#BB
+}).
+
+%% A text as it was meant: `&amp;` is a `&`, which the page then writes as `&amp;` again. Others than these stay as written.
+entities(Text) ->
+    case binary:split(Text, <<"&">>) of
+        [_] -> Text;
+        [Before, Rest] ->
+            case re:run(Rest, <<"^(?:([a-z]+)|#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6}));">>, [{capture, all, binary}]) of
+                {match, [All | Name]} ->
+                    Char = case Name of
+                        [N] -> maps:get(N, ?ENTITIES, none);
+                        [<<>>, N] -> binary_to_integer(N);
+                        [<<>>, <<>>, N] -> binary_to_integer(N, 16)
+                    end,
+                    case is_integer(Char) andalso Char > 0 andalso (Char < 16#D800 orelse (Char > 16#DFFF andalso Char =< 16#10FFFF)) of
+                        true -> iolist_to_binary([Before, <<Char/utf8>>, entities(binary:part(Rest, byte_size(All), byte_size(Rest) - byte_size(All)))]);
+                        false -> iolist_to_binary([Before, <<"&">>, entities(Rest)])
+                    end;
+                nomatch -> iolist_to_binary([Before, <<"&">>, entities(Rest)])
+            end
+    end.
+
 parse_jsx_attr_string(Src, Len, Pos, Line, Col, Quote, File) ->
     parse_jsx_attr_string(Src, Len, Pos + 1, Line, Col + 1, Quote, [], File).
 
@@ -479,7 +507,7 @@ parse_jsx_attr_string(Src, Len, Pos, Line, Col, Quote, Acc, File) ->
     IsQuote = Ch =:= $\\ andalso Pos + 1 < Len andalso binary:at(Src, Pos + 1) =:= Quote,
     if
         Ch =:= Quote ->
-            {iolist_to_binary(lists:reverse(Acc)), Pos + 1, Line, Col + 1};
+            {entities(iolist_to_binary(lists:reverse(Acc))), Pos + 1, Line, Col + 1};
         IsQuote ->
             parse_jsx_attr_string(Src, Len, Pos + 2, Line, Col + 2, Quote, [<<Quote>> | Acc], File);
         Ch =:= $\n ->

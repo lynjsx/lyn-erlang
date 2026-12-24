@@ -231,6 +231,23 @@ texts_and_comments_test() ->
     ?assertThrow({lyn_compile_error, #{message := <<"The value of title={...} is empty">>}},
                  lyn_jsx_parser:extract(<<"a() -> <p title={%% none\n}>x</p>.">>, <<"empty.lyne">>)).
 
+%% `&amp;` is a `&` between tags and in quotes, as in HTML; a name that isn't known stays as written
+names_of_characters_test() ->
+    {_, #{0 := #{attrs := [#{value := Title}], children := [#{value := Text}]}}} =
+        lyn_jsx_parser:extract(<<"a() -> <p title='a &amp; b &quot;&#8364;&#x20ac;&nope;'>&copy; x &amp;lt; &#0;&#55296; & y</p>.">>, <<"names.lyne">>),
+    ?assertEqual({<<"a & b \"€€&nope;"/utf8>>, <<"© x &lt; &#0;&#55296; & y"/utf8>>}, {Title, Text}).
+
+%% The order of a map's keys that both sides have, also in what is written as JSON
+order_of_keys_test() ->
+    M = #{b => 1, <<"a">> => 2, 10 => 3, <<"9">> => 4, <<"-3">> => 5, <<"007">> => 6, 1.5 => 7},
+    ?assertEqual([<<"-3">>, <<"9">>, 10, <<"007">>, 1.5, <<"a">>, b], lyn_maps:keys(M)),
+    ?assertEqual([5, 4, 3, 6, 7, 2, 1], lyn_maps:values(M)),
+    ?assertEqual(<<"{\"-3\":5,\"9\":4,\"10\":3,\"007\":6,\"1.5\":7,\"a\":2,\"b\":1}">>, lyn_json:encode(M)),
+    ?assertEqual(lyn_maps:values(M), lists:reverse(lyn_maps:fold(fun(_, V, A) -> [V | A] end, [], M))),
+    ?assertEqual(1, lyn_maps:fold(fun(_, V, A) -> V + A end, 0, maps:iterator(#{x => 1}))),
+    ?assertError({badmap, []}, lyn_maps:keys([])),
+    ?assertError({badmap, x}, lyn_maps:to_list(x)).
+
 %% Text outside ASCII needs no /utf8, alone, beside other segments and in patterns, and both sides show the same
 text_is_utf8_test() ->
     application:ensure_all_started(lyn),

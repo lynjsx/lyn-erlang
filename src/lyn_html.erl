@@ -277,7 +277,7 @@ classes(_) ->
     <<>>.
 
 normalize_attrs(M) when is_map(M) ->
-    [{to_bin(K), V} || {K, V} <- maps:to_list(M)];
+    [{to_bin(K), V} || {K, V} <- lyn_maps:to_list(M)];
 normalize_attrs(L) when is_list(L) ->
     [{to_bin(K), V} || {K, V} <- L];
 normalize_attrs(_) ->
@@ -335,7 +335,7 @@ render_attr({RawName, Val}) ->
 render_normal_attr(<<"style">>, <<"style">>, Val) when is_map(Val) ->
     Css = iolist_to_binary([
         <<(css_escape(to_bin(K)))/binary, ":", (css_escape(to_bin(V)))/binary, ";">>
-        || {K, V} <- maps:to_list(Val),
+        || {K, V} <- lyn_maps:to_list(Val),
            V =/= undefined, V =/= nil, V =/= false, V =/= <<>>
     ]),
     case Css of
@@ -377,7 +377,7 @@ css_escape(Bin) ->
     re:replace(Bin, <<"[;{}\r\n]+">>, <<>>, [global, {return, binary}]).
 
 token_list_map(M) ->
-    Keys = [to_bin(K) || {K, V} <- maps:to_list(M), truthy_attr(V)],
+    Keys = [to_bin(K) || {K, V} <- lyn_maps:to_list(M), truthy_attr(V)],
     iolist_to_binary(lists:join(<<" ">>, Keys)).
 
 truthy_attr(undefined) -> false;
