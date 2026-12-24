@@ -76,7 +76,8 @@ lsp_protocol_handlers_test() ->
     ?assertNotEqual(undefined, lyn_lsp:hover_doc(<<"state">>)).
 
 cli_new_check_and_build_test() ->
-    %% Loading the new app reads its .env (APP_KEY ...) into this node's environment: put it back after
+    %% Building the new app reads its .env (APP_KEY ...) into this node's environment and runs its bootstrap, which says how
+    %% users are loaded and what a role may do: put it all back after
     Saved = [{N, os:getenv(N)} || N <- ["APP_ENV", "APP_KEY", "APP_NAME"]],
     TmpDir = lyn_test:tmp_dir("cli"),
     try
@@ -90,6 +91,8 @@ cli_new_check_and_build_test() ->
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "manifest.json"])))
     after
         [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
+        lyn_auth:set_user_loader(undefined),
+        lyn_permissions:clear(),
         _ = file:del_dir_r(TmpDir)
     end.
 

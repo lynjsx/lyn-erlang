@@ -20,7 +20,6 @@ with_base(Fun) ->
 
 %% (the next app in this node has its own database, users and roles)
 forget() ->
-    lyn_auth:set_user_loader(undefined),
     try lyn_db:close() catch _:_ -> ok end,
     lyn_state:clear_req(),
     lyn_auth:set_user_loader(undefined),
