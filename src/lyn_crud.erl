@@ -3,7 +3,8 @@
 %% The CRUD page generator (`lyne make:crud <table>` and Studio's "CRUD Generator"): one .lyne page under
 %% ui/pages with a list of a table's rows (a paginated table, or a virtual list for long tables), a form to add and
 %% edit them, and delete buttons. Its server functions check a permission (`<table>.manage`) themselves, because a
-%% browser can call them without the page; `auth` adds `-auth(true)` as well.
+%% browser can call them without the page; `auth` adds `-auth(true)` as well, and `public` leaves both out: then everybody
+%% may read and change the rows.
 %%
 %% Fields come from `fields` ("title:string,price:float,done:bool,notes:text:nullable") or from the table's
 %% columns. A table that isn't there yet gets a migration in the migrations folder.
@@ -14,7 +15,8 @@
 
 -define(TYPES, [<<"string">>, <<"text">>, <<"int">>, <<"integer">>, <<"float">>, <<"number">>, <<"bool">>, <<"boolean">>, <<"email">>]).
 
-%% Opts: fields (binary spec or undefined), virtual, auth, force
+%% Opts: fields (binary spec or undefined), virtual, auth, public, force. In the answer: `access` is the permission that the
+%% page asks for, or `public`; `migration` is the file that was written; `migrate` says whether the table waits for one.
 generate(Model0, #lyn_config{} = Cfg, Opts) ->
     Model = string:trim(to_bin(Model0)),
     Table = table_name(Model),
@@ -39,16 +41,25 @@ generate(Model0, #lyn_config{} = Cfg, Opts) ->
     Virtual = maps:get(virtual, Opts, false) =:= true,
     Auth = maps:get(auth, Opts, false) =:= true,
     Force = maps:get(force, Opts, false) =:= true,
+    Access = case maps:get(public, Opts, false) =:= true of true -> public; false -> <<Table/binary, ".manage">> end,
     PagesDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.pages)),
     Path = lyn_source_file:target(PagesDir, Table, Cfg#lyn_config.extension),
-    write(Path, source(Table, Fields, KeptOff, Virtual, Auth), Force, Cfg),
-    Migration = case Exists of
+    write(Path, source(Table, Fields, KeptOff, Virtual, Auth, Access), Force, Cfg),
+    Migration = case Exists orelse waiting(Table, Cfg) of
         true -> undefined;
         false -> write_migration(Table, Fields, Cfg)
     end,
     #{path => unicode:characters_to_binary(Path), table => Table, component => <<Table/binary, "_page">>,
-      route => <<"/", Table/binary>>, mode => case Virtual of true -> <<"VirtualList">>; false -> <<"Paginated DataTable">> end,
+      route => route(Table), access => Access, migrate => not Exists, mode => case Virtual of true -> <<"VirtualList">>; false -> <<"Paginated DataTable">> end,
       migration => Migration, fields => Fields}.
+
+%% /log-entries for log_entries, as in every port
+route(Table) -> <<"/", (binary:replace(Table, <<"_">>, <<"-">>, [global]))/binary>>.
+
+%% A migration that makes this table is there already and hasn't run
+waiting(Table, Cfg) ->
+    Dir = lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir),
+    lists:any(fun(Name) -> re:run(Name, <<"^[0-9_]*create_", Table/binary, "(?:_table)?\\.">>, [{capture, none}]) =:= match end, lyn_migrator:names(Dir)).
 
 %% Without force the page is made only if it isn't there, so of two runs at once one is told it is
 write(Path, Source, Force, Cfg) ->
@@ -73,8 +84,15 @@ parse_fields(Spec) ->
             true -> false;
             false ->
                 Raw = string:lowercase(string:trim(nth(2, Bits, <<"string">>))),
-                Type = case lists:member(Raw, ?TYPES) of true -> norm_type(Raw); false -> <<"string">> end,
-                Required = string:lowercase(string:trim(nth(3, Bits, <<"required">>))) =/= <<"nullable">>,
+                Type = case {Raw, lists:member(Raw, ?TYPES)} of
+                    {<<>>, _} -> <<"string">>;
+                    {_, true} -> norm_type(Raw);
+                    _ -> error({crud, iolist_to_binary([<<"There is no type ">>, Raw, <<" (the field ">>, Name, <<"). There are: ">>, lists:join(<<", ">>, ?TYPES)])})
+                end,
+                Last = string:lowercase(string:trim(nth(3, Bits, <<"required">>))),
+                (length(Bits) =< 3 andalso lists:member(Last, [<<"required">>, <<"nullable">>]))
+                    orelse error({crud, <<"The field ", Name/binary, ": after its type comes nullable, required or nothing">>}),
+                Required = Last =/= <<"nullable">>,
                 {true, #{name => string:lowercase(Name), type => Type, label => label(Name), required => Required}}
         end
     end, binary:split(Spec, <<",">>, [global])).
@@ -144,14 +162,14 @@ label(Name) ->
 
 write_migration(Table, Fields, Cfg) ->
     Dir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.migrations_dir)),
-    Name = lyn_migrator:file_name(["create_", Table]),
+    Name = lyn_migrator:file_name(Dir, ["create_", Table]),
     Path = filename:join(Dir, Name),
     Cols = [[<<"    ">>, lyn_query:quoted(N), <<" ">>, sql_type(T), case R of true -> <<" NOT NULL">>; false -> <<>> end, <<",\n">>]
             || #{name := N, type := T, required := R} <- Fields],
     Sql = iolist_to_binary([<<"CREATE TABLE IF NOT EXISTS ">>, lyn_query:quoted(Table), <<" (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n">>, Cols,
                             <<"    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE IF EXISTS ">>, lyn_query:quoted(Table), <<";\n">>]),
     ok = filelib:ensure_dir(Path),
-    ok = file:write_file(Path, Sql),
+    ok = file:write_file(Path, Sql, [exclusive]),
     rel(Cfg, Path).
 
 sql_type(<<"int">>) -> <<"INTEGER">>;
@@ -162,9 +180,8 @@ sql_type(_) -> <<"TEXT">>.
 %% ---------------------------------------------------------------------------------------------
 %% The page
 
-source(Table, Fields, KeptOff, Virtual, Auth) ->
-    Perm = <<Table/binary, ".manage">>,
-    Guard = iolist_to_binary([<<"-permission(<<\"">>, Perm, <<"\">>).\n">>,
+source(Table, Fields, KeptOff, Virtual, Auth, Access) ->
+    Guard = iolist_to_binary([case Access of public -> <<>>; _ -> [<<"-permission(<<\"">>, Access, <<"\">>).\n">>] end,
                               case Auth of true -> <<"-auth(true).\n">>; false -> <<>> end]),
     Names = [N || #{name := N} <- Fields],
     NameList = iolist_to_binary(lists:join(<<", ">>, [[<<"<<\"">>, N, <<"\">>">>] || N <- Names])),
@@ -176,8 +193,12 @@ source(Table, Fields, KeptOff, Virtual, Auth) ->
     Title = label(Table),
     iolist_to_binary([
         <<"%% CRUD page for the table ">>, Table, <<", made by `lyne make:crud` / Lyn Studio.\n">>,
-        <<"%% Every server function checks the permission itself: a browser can call them without the page.\n">>,
-        <<"%% Give it to a role: lyn_permissions:define_role(<<\"editor\">>, [<<\"">>, Perm, <<"\">>]).\n\n">>,
+        case Access of
+            public -> <<"%% Everybody may open it and change the rows (--public): put -auth(true). or -permission(...). above each -rpc\n"
+                        "%% function and the page to change that.\n\n">>;
+            _ -> [<<"%% Every server function checks the permission itself: a browser can call them without the page.\n">>,
+                  <<"%% Give it to a role: lyn_permissions:define_role(<<\"editor\">>, [<<\"">>, Access, <<"\">>]).\n\n">>]
+        end,
         <<"fields() -> [">>, NameList, <<"].\n\n">>,
         <<"-rpc.\n">>, Guard,
         <<"list_rows(Page) when is_integer(Page) ->\n">>,
@@ -228,7 +249,7 @@ source(Table, Fields, KeptOff, Virtual, Auth) ->
         <<"    Str = fun(K) -> case maps:get(K, V, <<\"\">>) of B when is_binary(B) -> string:trim(B); null -> <<\"\">>; X -> X end end,\n">>,
         <<"    _ = Str,\n">>,
         <<"    #{\n">>, Convert, <<"\n    }.\n\n">>,
-        <<"-page(\"/">>, Table, <<"\").\n">>, Guard,
+        <<"-page(\"">>, route(Table), <<"\").\n">>, Guard,
         Table, <<"_page() ->\n">>,
         <<"    Data = state(list_rows(1)),\n">>,
         <<"    Editing = state(undefined),\n">>,

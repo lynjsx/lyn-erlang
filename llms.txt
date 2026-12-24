@@ -26,7 +26,7 @@
 - A second database: `lyn_db:connect(reports, Path)`, then `lyn_db:query(reports, Sql, Values)`. Migrations of `.erl` files run on the default connection only.
 
 ## Commands (`bin/lyne`)
-`new <dir>`, `dev [--port=8080]`, `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `queue:work`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
+`new <dir> [--minimal|--api|--saas]`, `dev [--port=8080]`, `serve [--prod]`, `check [dir]`, `build [dir]`, `migrate`, `migrate:rollback`, `migrate:status`, `make:page|component|model|migration|crud <name>`, `ui:list`, `ui:add <names>`, `queue:work`, `queue:failed`, `schedule:list`, `schedule:run`, `schedule:work`, `services:start`, `lsp`, `version`
 
 ## Guides
 - [Getting Started](docs/getting-started.md)

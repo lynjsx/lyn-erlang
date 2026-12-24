@@ -204,8 +204,8 @@ odd_mails_test() ->
         %% Yesterday's are gone, and what a process left half written
         lyn_activity:clear_mails(Dir),
         Old = filename:join([Dir, "mail", lists:flatten(io_lib:format("~16..0b-aaaaaaaa.json", [(erlang:system_time(second) - 86500) * 1000000]))]),
-        Half = filename:join([Dir, "mail", "abc.tmp"]),
-        New = filename:join([Dir, "mail", "def.tmp"]),
+        Half = filename:join([Dir, "mail", "0123456789ab.tmp"]),
+        New = filename:join([Dir, "mail", "0123456789cd.tmp"]),
         [ok = file:write_file(F, Json) || F <- [Old, Half, New]],
         ok = file:change_time(Half, calendar:system_time_to_local_time(erlang:system_time(second) - 120, second)),
         ?assertEqual([], messages(C)),

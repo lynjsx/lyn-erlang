@@ -1,7 +1,7 @@
 -ifndef(LYN_HRL).
 -define(LYN_HRL, true).
 
--define(LYN_VERSION, <<"0.3.0">>).
+-define(LYN_VERSION, <<"0.4.0">>).
 
 -record(lyn_raw, {
     html = <<>> :: binary()

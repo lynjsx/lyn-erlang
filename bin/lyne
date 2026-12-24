@@ -11,6 +11,23 @@ SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CALLER_CWD="$(pwd)"
 
+# What the computer needs, said before anything is compiled or written
+needs() {
+  echo "lyne: $1" >&2
+  echo "  Ubuntu: sudo add-apt-repository -y ppa:rabbitmq/rabbitmq-erlang && sudo apt-get install -y erlang gcc libc6-dev libsqlite3-dev" >&2
+  echo "  macOS:  brew install erlang" >&2
+  exit 1
+}
+command -v erl >/dev/null 2>&1 || needs "Lyn Erlang needs Erlang/OTP 27 or newer, and erl isn't there."
+
+# How this command is called from another folder: by its name if that is this file, else by its path
+NAMED="$(command -v lyne || true)"
+case "$NAMED" in
+  /*) if [ "$NAMED" -ef "$ROOT_DIR/bin/lyne" ]; then LYN_COMMAND=lyne; else LYN_COMMAND="$ROOT_DIR/bin/lyne"; fi ;;
+  *) LYN_COMMAND="$ROOT_DIR/bin/lyne" ;;
+esac
+export LYN_COMMAND
+
 EBIN="$ROOT_DIR/_build/default/lib/lyn/ebin"
 STAMP="$ROOT_DIR/_build/default/.lyne-compiled"
 
@@ -56,6 +73,12 @@ unlock() {
 }
 
 if stale; then
+  OTP="$(cd / && erl -noshell -noinput -eval 'io:put_chars(erlang:system_info(otp_release)), halt().')"
+  if [ "${OTP%%[!0-9]*}" -lt 27 ] 2>/dev/null; then needs "Lyn Erlang needs Erlang/OTP 27 or newer, and this is $OTP."; fi
+  if [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
+    command -v cc >/dev/null 2>&1 || needs "Lyn Erlang needs a C compiler for its SQLite program, and cc isn't there."
+    echo '#include <sqlite3.h>' | cc -E - >/dev/null 2>&1 || needs "Lyn Erlang needs SQLite's headers, and sqlite3.h isn't there."
+  fi
   LOCKED=1
   lock
 fi

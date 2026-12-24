@@ -1,0 +1,36 @@
+-rpc.
+-rate_limit({10, 300}).
+sign_up(Name, Email, Password) ->
+    case accounts:register(Name, Email, Password) of
+        {ok, User} -> lyn_auth:login(User), #{<<"ok">> => true};
+        {error, Message} -> #{<<"ok">> => false, <<"message">> => Message}
+    end.
+
+-page("/register").
+register() ->
+    lyn_page:title(<<"Sign up">>),
+    Name = state(<<>>),
+    Email = state(<<>>),
+    Password = state(<<>>),
+    Message = state(<<>>),
+    <main class="app">
+        <h1>Sign up</h1>
+        <form class="form" onSubmit={fun(E) ->
+            E.preventDefault(),
+            try
+                R = sign_up(Name, Email, Password),
+                case maps:get(<<"ok">>, R) of
+                    true -> location:assign(<<"/dashboard">>);
+                    false -> Message := maps:get(<<"message">>, R)
+                end
+            catch _:Why -> Message := Why
+            end
+        end}>
+            <label>Name <input autocomplete="name" value={Name} onInput={fun(E) -> Name := E.target.value end} required /></label>
+            <label>Email <input type="email" autocomplete="username" value={Email} onInput={fun(E) -> Email := E.target.value end} required /></label>
+            <label>Password, at least 8 characters <input type="password" autocomplete="new-password" minlength="8" value={Password} onInput={fun(E) -> Password := E.target.value end} required /></label>
+            <button type="submit">Sign up</button>
+        </form>
+        <p class="error" role="alert">{Message}</p>
+        <p>Have an account? <a href="/login">Sign in</a></p>
+    </main>.

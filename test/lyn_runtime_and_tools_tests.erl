@@ -76,20 +76,23 @@ lsp_protocol_handlers_test() ->
     ?assertNotEqual(undefined, lyn_lsp:hover_doc(<<"state">>)).
 
 cli_new_check_and_build_test() ->
-    %% Loading the new app reads its .env (APP_KEY ...) into this node's environment: put it back after
+    %% Building the new app reads its .env (APP_KEY ...) into this node's environment and runs its bootstrap, which says how
+    %% users are loaded and what a role may do: put it all back after
     Saved = [{N, os:getenv(N)} || N <- ["APP_ENV", "APP_KEY", "APP_NAME"]],
     TmpDir = lyn_test:tmp_dir("cli"),
     try
         lyn_cli:main(["new", TmpDir]),
         Res = lyn_project:check_all(TmpDir),
         ?assertEqual([], maps:get(errors, Res)),
-        ?assertEqual(3, maps:get(total, Res)),
+        ?assertEqual(7, maps:get(total, Res)),
         lyn_cli:main(["build", TmpDir]),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "server"]))),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "assets", "lyn.js"]))),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "manifest.json"])))
     after
         [case V of false -> os:unsetenv(N); _ -> os:putenv(N, V) end || {N, V} <- Saved],
+        lyn_auth:set_user_loader(undefined),
+        lyn_permissions:clear(),
         _ = file:del_dir_r(TmpDir)
     end.
 
@@ -182,7 +185,7 @@ launcher_test_() ->
             Has("exit 0", Run("new --ext lerl other")),
             Other = fun(Args) -> os:cmd("cd '" ++ filename:join(Dir, "other") ++ "' && env -u LYN_SECRET -u APP_KEY -u LYN_PACKAGE_ROOT ../lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
             [Has("exit 0", Other(C)) || C <- ["make:page reports", "make:component badge", "make:crud items --fields=name:string"]],
-            Has("Checked 6 .lyne and .lerl files: 0 problems", Other("check")),
+            Has("Checked 10 .lyne and .lerl files: 0 problems", Other("check")),
             ?assertEqual([], filelib:wildcard(filename:join([Dir, "other", "ui", "**", "*.lyne"]))),
             %% (a component that is there under the other extension isn't written a second time)
             Has("counter.lerl is there already", Other("make:component counter")),

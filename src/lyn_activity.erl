@@ -195,7 +195,7 @@ mail(Dir, Id) ->
 
 -spec clear_mails(file:filename()) -> ok.
 clear_mails(Dir) ->
-    [file:delete(F) || F <- files(filename:join(Dir, "mail"), ".json") ++ files(filename:join(Dir, "mail"), ".tmp")],
+    [file:delete(F) || F <- ours(filename:join(Dir, "mail"), ".json") ++ ours(filename:join(Dir, "mail"), ".tmp")],
     ok.
 
 %% Deletes the mails that are too old or too many; the files that stay, newest first
@@ -203,9 +203,14 @@ prune(Dir) ->
     Folder = filename:join(Dir, "mail"),
     Now = erlang:system_time(second),
     %% (of a process that died while it wrote)
-    [file:delete(F) || F <- files(Folder, ".tmp"), filelib:last_modified(F) =/= 0, age(F, Now) > 60],
+    [file:delete(F) || F <- ours(Folder, ".tmp"), filelib:last_modified(F) =/= 0, age(F, Now) > 60],
     Oldest = digits((Now - ?KEEP_SECONDS) * 1000000),
-    prune(lists:reverse(files(Folder, ".json")), Oldest, 0, 0).
+    prune(lists:reverse(ours(Folder, ".json")), Oldest, 0, 0).
+
+%% The files that write/2 and stamp/1 name: lyn.json's "cache" can be a folder with a studio/mail/ of the app's own
+ours(Folder, Ext) ->
+    Name = case Ext of ".json" -> "^\\d{16}-[0-9a-f]{8}\\.json\\z"; ".tmp" -> "^[0-9a-f]{12}\\.tmp\\z" end,
+    [F || F <- files(Folder, Ext), re:run(filename:basename(F), Name, [{capture, none}]) =:= match].
 
 prune([], _, _, _) -> [];
 prune([F | Rest], Oldest, Count, Bytes0) ->

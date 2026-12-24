@@ -1,0 +1,11 @@
+%% Signed-in people only: others are sent to /login
+-page("/dashboard").
+-auth(true).
+dashboard() ->
+    lyn_page:title(<<"Dashboard">>),
+    #{<<"name">> := Name, <<"email">> := Email} = lyn_auth:user(),
+    <main class="app">
+        <h1>Hello {Name}</h1>
+        <p>You are signed in as {Email}.</p>
+{{links}}        <SignOut />
+    </main>.

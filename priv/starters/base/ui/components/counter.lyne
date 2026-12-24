@@ -1,0 +1,9 @@
+-component.
+
+counter(Props) ->
+    Count = state(maps:get(<<"start">>, Props, 0)),
+    <div class="counter">
+        <button disabled={Count =:= 0} onClick={fun() -> Count := Count - 1 end}>-</button>
+        <span>{Count}</span>
+        <button onClick={fun() -> Count := Count + 1 end}>+</button>
+    </div>.

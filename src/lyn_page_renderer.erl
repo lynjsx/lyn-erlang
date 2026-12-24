@@ -79,7 +79,7 @@ wrap_layouts(Layouts, Content0, _Req) ->
             RFun = binary_to_atom(<<"__lyn_render_", Name/binary>>, utf8),
             Props = #{
                 <<"children">> => Slot,
-                <<"title">> => case lyn_page:title() of undefined -> <<"Lyn Erlang">>; T -> T end
+                <<"title">> => title()
             },
             Mod:RFun(Props)
         end,
@@ -87,6 +87,19 @@ wrap_layouts(Layouts, Content0, _Req) ->
         Layouts
     ),
     lyn_raw_html:new(lyn_html:render_children(Res)).
+
+%% The page's own title, else the app's name: lyn.json's, .env's, or its folder's
+title() ->
+    case lyn_page:title() of
+        undefined ->
+            #lyn_config{name = Name, root = Root} = lyn_auth:current_config(),
+            case {Name, lyn_config:env(<<"APP_NAME">>, <<>>)} of
+                {N, _} when is_binary(N), N =/= <<>> -> N;
+                {_, N} when N =/= <<>> -> N;
+                _ -> filename:basename(Root)
+            end;
+        Title -> Title
+    end.
 
 finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload = Hot}, #lyn_req{csrf_token = Csrf, user = User} = Req) ->
     Html = lyn_html:render_children(Html0),
@@ -107,7 +120,7 @@ finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload
             Html2 = inject_before(Html1, <<"</head>">>, <<MetaTags/binary, "\n", HeadTags/binary>>),
             inject_before(Html2, <<"</body>">>, Scripts);
         false ->
-            Title = case lyn_page:title() of undefined -> <<"Lyn Erlang">>; T -> T end,
+            Title = title(),
             <<"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>",
               (lyn_html:escape(Title))/binary, "</title>\n",
               MetaTags/binary, "\n", HeadTags/binary,

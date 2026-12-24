@@ -1,0 +1,66 @@
+%% Everybody sees and changes their own projects only: each query asks for the signed-in user's id. A browser can call
+%% these functions without the page, so each has the guard itself.
+
+-rpc.
+-auth(true).
+list_projects() ->
+    lyn_db:query(<<"SELECT id, name, plan FROM projects WHERE user_id = ? ORDER BY id DESC">>, [me()]).
+
+-rpc.
+-auth(true).
+-rate_limit({60, 60}).
+add_project(Name, Plan) ->
+    Clean = lyn_validation:validate_or_throw(#{<<"name">> => Name, <<"plan">> => Plan}, #{
+        <<"name">> => <<"required|string|max:120">>,
+        <<"plan">> => <<"required|string|in:free,pro">>
+    }),
+    lyn_db:execute(<<"INSERT INTO projects (user_id, name, plan) VALUES (?, ?, ?)">>,
+                   [me(), maps:get(<<"name">>, Clean), maps:get(<<"plan">>, Clean)]),
+    list_projects().
+
+-rpc.
+-auth(true).
+remove_project(Id) when is_integer(Id) ->
+    lyn_db:execute(<<"DELETE FROM projects WHERE id = ? AND user_id = ?">>, [Id, me()]),
+    list_projects().
+
+me() -> maps:get(<<"id">>, lyn_auth:user()).
+
+-page("/projects").
+-auth(true).
+projects() ->
+    lyn_page:title(<<"Projects">>),
+    Rows = state(list_projects()),
+    Name = state(<<>>),
+    Plan = state(<<"free">>),
+    Message = state(<<>>),
+    <main class="app">
+        <h1>Projects</h1>
+        <form class="form" onSubmit={fun(E) ->
+            E.preventDefault(),
+            try
+                Rows := add_project(Name, Plan),
+                Name := <<>>,
+                Message := <<>>
+            catch _:Why -> Message := Why
+            end
+        end}>
+            <label>Name <input value={Name} onInput={fun(E) -> Name := E.target.value end} required /></label>
+            <label>Plan <select value={Plan} onChange={fun(E) -> Plan := E.target.value end}>
+                <option value="free">Free</option>
+                <option value="pro">Pro</option>
+            </select></label>
+            <button type="submit">Add</button>
+        </form>
+        <p class="error" role="alert">{Message}</p>
+        <table>
+            <tbody>
+                {[<tr key={maps:get(<<"id">>, R)}>
+                    <td>{maps:get(<<"name">>, R)}</td>
+                    <td>{maps:get(<<"plan">>, R)}</td>
+                    <td><button type="button" onClick={fun() -> Rows := remove_project(maps:get(<<"id">>, R)) end}>Remove</button></td>
+                </tr> || R <- Rows]}
+            </tbody>
+        </table>
+        <p><a href="/dashboard">Dashboard</a></p>
+    </main>.

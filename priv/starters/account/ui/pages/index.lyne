@@ -1,0 +1,12 @@
+-page("/").
+
+index() ->
+    <main class="app">
+        <h1>Welcome to {{name}}</h1>
+        <p>Server-first reactive JSX with zero Node.js build step.</p>
+        <Counter start={2} />
+        {case lyn_auth:check() of
+            true -> <p><a href="/dashboard">Dashboard</a></p>;
+            false -> <p><a href="/login">Sign in</a> or <a href="/register">sign up</a></p>
+        end}
+    </main>.

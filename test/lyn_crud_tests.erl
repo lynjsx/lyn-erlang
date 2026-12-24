@@ -189,11 +189,11 @@ whole_numbers_test() ->
 
 from_fields_test() ->
     with_app(fun(Cfg, Dir) ->
-        Spec = <<"title:string, price:number, done:boolean, count:integer, notes:text:nullable, email:email, id, 9bad, :x, odd:weird, "
+        Spec = <<"title:string, price:number, done:boolean, count:integer, notes:text:nullable, email:email, id, 9bad, :x, "
                  "Mixed-Case!:INT, blank: , tail">>,
         ?assertEqual([{<<"title">>, <<"string">>, true}, {<<"price">>, <<"float">>, true}, {<<"done">>, <<"bool">>, true},
                       {<<"count">>, <<"int">>, true}, {<<"notes">>, <<"text">>, false}, {<<"email">>, <<"email">>, true},
-                      {<<"odd">>, <<"string">>, true}, {<<"mixedcase">>, <<"int">>, true}, {<<"blank">>, <<"string">>, true},
+                      {<<"mixedcase">>, <<"int">>, true}, {<<"blank">>, <<"string">>, true},
                       {<<"tail">>, <<"string">>, true}],
                      [{N, T, R} || #{name := N, type := T, required := R} <- lyn_crud:parse_fields(Spec)]),
         ?assertMatch([#{label := <<"Due Date">>}], lyn_crud:parse_fields(<<"due_date:string">>)),

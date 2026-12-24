@@ -1,0 +1,13 @@
+-layout.
+
+%% Around every page. A page's title is what it gives lyn_page:title/1, else the app's name
+layout(#{<<"children">> := Children, <<"title">> := Title}) ->
+    <html lang="en">
+        <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>{Title}</title>
+            <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>{Children}</body>
+    </html>.

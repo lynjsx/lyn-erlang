@@ -454,7 +454,7 @@ failing_migration_test() ->
         ok = file:write_file(filename:join(Mig, "2026_01_02_000000_bad.erl"), <<"-module(lost_bad).\n-export([up/0]).\nup() -> X.\n">>),
         ?assertEqual("Migration 2026_01_02_000000_bad.erl failed: line 3: variable 'X' is unbound", unicode:characters_to_list(Said(fun() -> lyn_migrator:migrate(Mig) end))),
         %% New ones come after those there are, whichever command made them
-        ?assertMatch({match, _}, re:run(lyn_migrator:file_name("x"), "^20\\d\\d_\\d\\d_\\d\\d_\\d{6}_x\\.sql$"))
+        ?assertMatch({match, _}, re:run(lyn_migrator:file_name(Mig, "x"), "^20\\d\\d_\\d\\d_\\d\\d_\\d{6}_x\\.sql$"))
     end).
 
 %% ---------------------------------------------------------------------------------------------

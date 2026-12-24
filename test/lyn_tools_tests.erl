@@ -36,13 +36,13 @@ folders_of_the_project_test() ->
         ?assertEqual({[<<"web/ui/pages/reports.lyne">>], [<<"web/parts/badge.lyne">>], []}, {files(Dir, "web/ui/pages/*"), files(Dir, "web/parts/*"), files(Dir, "database/**/*")}),
         ?assertMatch([<<"db/changes/", _/binary>>], files(Dir, "db/changes/*.sql")),
         has(<<"[ ] ">>, run(["migrate:status", Dir])),
-        has(<<"Migrated batch 1: [<<\"">>, run(["migrate", Dir])),
+        has(<<"Migrated 2">>, run(["migrate", Dir])),
         has(<<"[x] ">>, run(["migrate:status", Dir])),
         ?assert(lists:member(<<"items">>, lyn_db:tables())),
         has(<<"create_items">>, run(["migrate:rollback", "--steps", "1", Dir])),
         ?assertNot(lists:member(<<"items">>, lyn_db:tables())),
-        has(<<"Migrated batch 1: [<<">>, run(["migrate", Dir])),
-        has(<<"Migrated batch 1: []">>, binary:replace(run(["migrate", Dir]), <<"batch 2">>, <<"batch 1">>))
+        has(<<"Migrated 2">>, run(["migrate", Dir])),
+        has(<<"Nothing to migrate">>, run(["migrate", Dir]))
     end).
 
 %% What `build` makes starts the app it was built from, whatever folder it is started from (as a service manager does)
@@ -86,7 +86,7 @@ commands_test() ->
         lyn_schedule:clear(),
         try
             has(<<"Checked 1 .lyne and .lerl files">>, run(["check"])),
-            has(<<"Executed 0 scheduled tasks">>, run(["schedule:run"])),
+            has(<<"No scheduled tasks">>, run(["schedule:run"])),
             ok = lyn_schedule:register(<<"tools">>, <<"* * * * *">>, fun() -> ok end),
             has(<<"Executed 1 scheduled tasks">>, run(["schedule:run"]))
         after
