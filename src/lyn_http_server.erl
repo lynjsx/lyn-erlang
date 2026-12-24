@@ -28,9 +28,11 @@ start(#{config := #lyn_config{port = Wanted}} = Project) ->
         {error, Why} -> error({cannot_start, Why});
         Started -> Started
     end,
-    #{config := #lyn_config{host = Host, hot_reload = Hot}} = Project,
+    #{config := #lyn_config{host = Host, hot_reload = Hot, studio = Studio, admin = Admin} = Cfg} = Project,
     HotStr = case Hot of true -> "on"; false -> "off" end,
     io:format("[lyn-erlang] Listening on http://~s:~p (hot reload: ~s)~n", [Host, Port, HotStr]),
+    [io:format("[lyn-erlang] ~s: http://~s:~p~s~n", [Name, Host, Port, Path])
+        || {Name, Path, true} <- [{"Studio", "/_lyn/studio", Studio}, {"Admin", "/_lyn/admin", Admin andalso not lyn_config:is_prod(Cfg)}]],
     Other andalso io:format("[lyn-erlang] Another server answered at port ~p before this one started: it listens on other addresses of this "
                             "computer, and a browser may get either. Stop it, or start this one with --port=.~n", [Port]),
     Ref = monitor(process, Pid),

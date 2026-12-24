@@ -24,16 +24,38 @@ tickets() ->
 
 ## Quick Start
 
-You need Erlang/OTP 27 or newer, `rebar3`, a C compiler and SQLite's headers. Lyn Erlang isn't on Hex: you use it from a clone.
+You need Erlang/OTP 27 or newer, a C compiler and SQLite's headers:
+
+```bash
+# Ubuntu (its own Erlang is too old: this PPA has a newer one)
+sudo add-apt-repository -y ppa:rabbitmq/rabbitmq-erlang
+sudo apt-get install -y git erlang gcc libc6-dev libsqlite3-dev
+# macOS (with Apple's command line tools: xcode-select --install)
+brew install erlang
+```
+
+Lyn Erlang isn't on Hex: you use it from a clone. `lyne` compiles itself when it first runs.
 
 ```bash
 git clone https://github.com/lynjsx/lyn-erlang
 cd lyn-erlang
-rebar3 compile
 ./bin/lyne new ../my_app
 cd ../my_app
-../lyn-erlang/bin/lyne dev --port=8080
+../lyn-erlang/bin/lyne migrate
+../lyn-erlang/bin/lyne dev
 ```
+
+Open http://127.0.0.1:8080 and make your account at http://127.0.0.1:8080/register. http://127.0.0.1:8080/_lyn/studio is Studio.
+
+To type `lyne` alone, link it into a folder of your `PATH`: `ln -s "$PWD/bin/lyne" ~/.local/bin/lyne` in the clone.
+
+A page for a table, with its migration:
+
+```bash
+../lyn-erlang/bin/lyne make:crud product --fields=name:string,price:float
+```
+
+It prints what comes next, and how your account gets in.
 
 Production needs a secret that stays the same:
 

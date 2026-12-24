@@ -83,7 +83,7 @@ cli_new_check_and_build_test() ->
         lyn_cli:main(["new", TmpDir]),
         Res = lyn_project:check_all(TmpDir),
         ?assertEqual([], maps:get(errors, Res)),
-        ?assertEqual(3, maps:get(total, Res)),
+        ?assertEqual(7, maps:get(total, Res)),
         lyn_cli:main(["build", TmpDir]),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "server"]))),
         ?assert(filelib:is_regular(filename:join([TmpDir, "dist", "assets", "lyn.js"]))),
@@ -182,7 +182,7 @@ launcher_test_() ->
             Has("exit 0", Run("new --ext lerl other")),
             Other = fun(Args) -> os:cmd("cd '" ++ filename:join(Dir, "other") ++ "' && env -u LYN_SECRET -u APP_KEY -u LYN_PACKAGE_ROOT ../lyne " ++ Args ++ " 2>&1; echo \"exit $?\"") end,
             [Has("exit 0", Other(C)) || C <- ["make:page reports", "make:component badge", "make:crud items --fields=name:string"]],
-            Has("Checked 6 .lyne and .lerl files: 0 problems", Other("check")),
+            Has("Checked 10 .lyne and .lerl files: 0 problems", Other("check")),
             ?assertEqual([], filelib:wildcard(filename:join([Dir, "other", "ui", "**", "*.lyne"]))),
             %% (a component that is there under the other extension isn't written a second time)
             Has("counter.lerl is there already", Other("make:component counter")),

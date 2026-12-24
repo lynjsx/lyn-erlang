@@ -8,7 +8,7 @@
     ensure_table/0,
     migrate/1, migrate/2,
     rollback/1, rollback/2, rollback/3,
-    status/1, ran/1, names/1, portable/1, file_name/1,
+    status/1, ran/1, names/1, portable/1, file_name/2,
     fresh/1
 ]).
 
@@ -131,11 +131,27 @@ ran(Conn) ->
         _ -> lyn_db:query(Conn, <<"SELECT name, batch, ran_at FROM lyn_migrations ORDER BY id">>, [])
     end.
 
-%% The file of a new migration: they run in the order of their names, so all are called after the time in the same way
--spec file_name(iodata()) -> string().
-file_name(Name) ->
-    {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
-    lists:flatten(io_lib:format("~4..0B_~2..0B_~2..0B_~2..0B~2..0B~2..0B_~ts.sql", [Y, Mo, D, H, Mi, S, Name])).
+%% The file of a new migration in this folder, called after the time (UTC). They run in the order of their names, so when
+%% the newest one there isn't older, this one is called a second after it: they run in the order in which they were made.
+-spec file_name(file:filename_all(), iodata()) -> string().
+file_name(Dir, Name) ->
+    Now = stamp(calendar:universal_time()),
+    Stamps = [S || F <- names(Dir), {match, [S]} <- [re:run(F, <<"^\\d{4}_\\d\\d_\\d\\d_\\d{6}(?=_)">>, [{capture, first, binary}])]],
+    Next = case lists:max([<<>> | Stamps]) of
+        Newest when Newest >= Now -> second_after(Newest);
+        _ -> Now
+    end,
+    unicode:characters_to_list([Next, $_, Name, ".sql"]).
+
+second_after(<<Y:4/binary, $_, Mo:2/binary, $_, D:2/binary, $_, H:2/binary, Mi:2/binary, S:2/binary>>) ->
+    [Year, Month, Day, Hour, Minute, Second] = [binary_to_integer(N) || N <- [Y, Mo, D, H, Mi, S]],
+    %% (a name made by hand may say a day or an hour that there isn't)
+    Date = case calendar:valid_date(Year, Month, Day) of true -> {Year, Month, Day}; false -> {Year, max(1, min(12, Month)), 28} end,
+    Seconds = calendar:datetime_to_gregorian_seconds({Date, {0, 0, 0}}) + Hour * 3600 + Minute * 60 + Second + 1,
+    stamp(calendar:gregorian_seconds_to_datetime(Seconds)).
+
+stamp({{Y, Mo, D}, {H, Mi, S}}) ->
+    iolist_to_binary(io_lib:format("~4..0B_~2..0B_~2..0B_~2..0B~2..0B~2..0B", [Y, Mo, D, H, Mi, S])).
 
 %% The names of a folder's migrations, in order, without compiling or reading them
 -spec names(binary() | string()) -> [binary()].

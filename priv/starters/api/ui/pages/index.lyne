@@ -1,0 +1,7 @@
+-page("/").
+
+index() ->
+    <main class="app">
+        <h1>{{name}}</h1>
+        <p>A JSON API: <a href="/api/items">/api/items</a>. Its functions are in ui/api/items.lyne.</p>
+    </main>.

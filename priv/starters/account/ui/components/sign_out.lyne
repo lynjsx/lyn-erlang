@@ -1,0 +1,6 @@
+-rpc.
+end_session() -> lyn_auth:logout().
+
+-component.
+sign_out(_Props) ->
+    <button type="button" onClick={fun() -> end_session(), location:assign(<<"/">>) end}>Sign out</button>.
