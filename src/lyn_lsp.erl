@@ -101,7 +101,7 @@ handle_message(#{<<"method">> := <<"initialize">>, <<"id">> := Id}, State) ->
                 <<"hoverProvider">> => true,
                 <<"documentSymbolProvider">> => true
             },
-            <<"serverInfo">> => #{<<"name">> => <<"lyn-erlang-lsp">>, <<"version">> => <<"0.3.0">>}
+            <<"serverInfo">> => #{<<"name">> => <<"lyn-erlang-lsp">>, <<"version">> => <<"0.4.0">>}
         }
     },
     {reply, Resp, State};
