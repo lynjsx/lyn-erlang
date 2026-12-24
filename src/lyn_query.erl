@@ -220,7 +220,8 @@ upsert(#{table := Table}, Row, ConflictCols, UpdateCols) when is_map(Row) ->
             ") ON CONFLICT(", Conf/binary, ") DO UPDATE SET ", Upd/binary>>,
     lyn_db:execute(Sql, Vals).
 
-update(#{table := Table, wheres := Wheres}, Values) when is_map(Values) ->
+update(#{table := Table, wheres := Wheres} = Q, Values) when is_map(Values) ->
+    ok = only_wheres(Q, update),
     Pairs = [{safe_ident(K), V} || {K, V} <- maps:to_list(Values)],
     SetSql = iolist_to_binary(lists:join(<<", ">>, [<<K/binary, " = ?">> || {K, _} <- Pairs])),
     SetVals = [V || {_, V} <- Pairs],
@@ -228,7 +229,20 @@ update(#{table := Table, wheres := Wheres}, Values) when is_map(Values) ->
     Sql = <<"UPDATE ", Table/binary, " SET ", SetSql/binary, WhereSql/binary>>,
     lyn_db:execute(Sql, SetVals ++ WBindings).
 
-delete(#{table := Table, wheres := Wheres}) ->
+%% An UPDATE or DELETE has only the where conditions: a limit, offset, join or group left out without a word would
+%% change every matching row.
+only_wheres(#{joins := Joins, groups := Groups, havings := Havings, limit := Limit, offset := Offset}, Name) ->
+    case [Part || {Part, true} <- [{join, Joins =/= []}, {group_by, Groups =/= []}, {having, Havings =/= []},
+                                   {limit, Limit =/= undefined}, {offset, Offset =/= undefined}]] of
+        [] -> ok;
+        [Part | _] ->
+            Text = io_lib:format("~s can't follow ~s, which it would leave out: pick the rows first, for example "
+                                 "Ids = lyn_query:pluck(Q, <<\"id\">>), then lyn_query:where_in(..., <<\"id\">>, Ids)", [Name, Part]),
+            error({query_part_left_out, Part, iolist_to_binary(Text)})
+    end.
+
+delete(#{table := Table, wheres := Wheres} = Q) ->
+    ok = only_wheres(Q, delete),
     {WhereSql, WBindings} = build_where(Wheres),
     Sql = <<"DELETE FROM ", Table/binary, WhereSql/binary>>,
     lyn_db:execute(Sql, WBindings).

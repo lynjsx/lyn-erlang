@@ -33,6 +33,8 @@ Column and table names are plain names (`price`, `items.price`, `*`), so they ma
 
 Also: `distinct`, `or_where`, `where_in`, `where_null`, `where_not_null`, `where_group`, `join`, `left_join`, `having`, `limit`, `offset`, `first`, `find`, `count`, `sum`, `avg`, `min`, `max`, `pluck`, `exists`, `insert`, `insert_get_id`, `upsert`, `update`, `delete`.
 
+`update` and `delete` change every row that the `where` conditions match. After `limit`, `offset`, `join`, `group_by` or `having` they are an error and change nothing: pick the ids first (`Ids = lyn_query:pluck(Q, <<"id">>)`), then `where_in` with `<<"id">>` and `Ids`.
+
 ## Migrations
 
 `lyne make:migration create_posts` writes an SQL file with an `-- up` and a `-- down` part. `lyne migrate`, `migrate:rollback` and `migrate:status` work with them. Tables can also be described in Erlang:
