@@ -54,11 +54,60 @@
     return s === '__proto__' || s === 'constructor' || s === 'prototype';
   }
 
-  function toList(val) {
-    if (val === null || val === undefined) return [];
-    if (Array.isArray(val)) return val;
-    if (typeof val === 'object') return entriesOf(val);
-    return [];
+  // What Erlang refuses is refused here too, with its reason for a catch and with words for the browser's console
+  function refuse(reason, text) {
+    throw Object.assign(new Error(text), { erl: ['error', reason] });
+  }
+
+  function kindOf(v) {
+    if (v === null || v === undefined) return 'undefined';
+    if (Array.isArray(v)) return 'a list';
+    if (typeof v === 'string') return 'a text';
+    if (typeof v === 'number') return 'a number';
+    if (typeof v === 'boolean') return String(v);
+    return typeof v === 'object' ? 'a map' : 'a ' + typeof v;
+  }
+
+  function needMap(m, name) {
+    if (m !== null && typeof m === 'object' && !Array.isArray(m)) return m;
+    return refuse(['badmap', m === undefined ? null : m], name + ' needs a map, but got ' + kindOf(m)
+      + (Array.isArray(m) ? '. To add to a list write List ++ [Value].' : '.'));
+  }
+
+  /** A list; "" is one too in Erlang. */
+  function needList(v, name, reason) {
+    if (Array.isArray(v)) return v;
+    if (v === '') return [];
+    return refuse(reason || 'function_clause', name + ' needs a list, but got ' + kindOf(v)
+      + (isPlainObject(v) ? '. To add a key to a map write Map#{Key => Value}; for a list of its pairs maps:to_list(Map).' : '.'));
+  }
+
+  // The order of a map's keys, as in src/lyn_maps.erl: whole numbers by size, then texts by their characters. A key is a
+  // text here, whether it was a number, an atom or a binary.
+  function keyCmp(a, b) {
+    const whole = /^(0|-?[1-9]\d{0,18})$/;
+    const x = whole.test(a), y = whole.test(b);
+    if (x && y) return BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
+    if (x || y) return x ? -1 : 1;
+    return erlCmp(String(a), String(b));
+  }
+
+  function inOrder(m) { return entriesOf(m).sort((a, b) => keyCmp(a[0], b[0])); }
+
+  /** A map with the entries, its keys in order. */
+  function mapOf(entries) {
+    const all = new Map();
+    for (const [k, v] of entries) if (!safeKey(k)) all.set(String(k), v);
+    const out = {};
+    for (const [k, v] of [...all].sort((a, b) => keyCmp(a[0], b[0]))) setKey(out, k, v);
+    return out;
+  }
+
+  /** The value with the keys of every map in it in order. */
+  function ordered(v) {
+    const x = raw(v);
+    if (Array.isArray(x)) return x.map(ordered);
+    return isPlainObject(x) ? mapOf(entriesOf(x).map(([k, w]) => [k, ordered(w)])) : x;
   }
 
   function deepEq(a, b) {
@@ -151,22 +200,21 @@
     },
     erl_list_concat(a, b) {
       if (typeof a === 'string' && typeof b === 'string') return a + b;
-      const la = Array.isArray(a) ? a : (a === null || a === undefined ? [] : [a]);
-      const lb = Array.isArray(b) ? b : (b === null || b === undefined ? [] : [b]);
+      if (Array.isArray(a) && a.length === 0) return b;
+      const la = typeof a === 'string' && a !== '' ? [a] : needList(a, '++ (on its left)', 'badarg');
+      const lb = typeof b === 'string' && b !== '' ? [b] : needList(b, '++ (on its right)', 'badarg');
       return la.concat(lb);
     },
     erl_list_sub(a, b) {
-      const la = Array.isArray(a) ? a.slice() : [];
-      const lb = Array.isArray(b) ? b : [];
-      for (const item of lb) {
+      const la = needList(a, '-- (on its left)', 'badarg').slice();
+      for (const item of needList(b, '-- (on its right)', 'badarg')) {
         const idx = la.findIndex((x) => deepEq(x, item));
         if (idx !== -1) la.splice(idx, 1);
       }
       return la;
     },
     erl_cons(h, t) {
-      const lt = Array.isArray(t) ? t : [];
-      return [h, ...lt];
+      return [h, ...needList(t, '[H | T] (its T)', 'badarg')];
     },
     erl_get(obj, key, defVal) {
       if (obj === null || obj === undefined) return defVal === undefined ? null : defVal;
@@ -178,19 +226,11 @@
       const v = php.at(obj, key);
       return v === undefined ? (defVal === undefined ? null : defVal) : v;
     },
-    erl_map_update(obj, patch) {
-      const out = {};
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        for (const [k, v] of entriesOf(obj)) {
-          if (!safeKey(k)) setKey(out, k, v);
-        }
-      }
-      if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
-        for (const [k, v] of entriesOf(patch)) {
-          if (!safeKey(k)) setKey(out, k, v);
-        }
-      }
-      return out;
+    /** obj#{key => value}; the keys in `exact` were written with := and have to be there. */
+    erl_map_update(obj, patch, exact) {
+      needMap(obj, 'Map#{Key => Value}');
+      for (const k of exact || []) if (!php.maps_is_key(k, obj)) refuse(['badkey', k], 'Map#{Key := Value}: the map has no key ' + k + '. To add it write => instead of :=.');
+      return mapOf([...entriesOf(obj), ...entriesOf(patch)]);
     },
     to_string(v) {
       if (v === null || v === undefined || v === 'undefined') return '';
@@ -255,11 +295,11 @@
     is_atom(v) { return typeof v === 'string' || typeof v === 'boolean' || v === null; },
 
     // --- lists:* (Erlang argument order: lists:map(Fun, List), lists:foldl(Fun, Acc0, List), etc.)
-    lists_map(fn, col) { return toList(col).map((v) => fn(v)); },
-    lists_filter(fn, col) { return toList(col).filter((v) => php.erl_truthy(fn(v))); },
+    lists_map(fn, col) { return needList(col, 'lists:map').map((v) => fn(v)); },
+    lists_filter(fn, col) { return needList(col, 'lists:filter').filter((v) => php.erl_truthy(fn(v))); },
     lists_filtermap(fn, col) {
       const out = [];
-      for (const v of toList(col)) {
+      for (const v of needList(col, 'lists:filtermap')) {
         const r = fn(v);
         if (r === true) out.push(v);
         else if (Array.isArray(r) && r[0] === 'true') out.push(r[1]);
@@ -268,34 +308,34 @@
     },
     lists_foldl(fn, acc, col) {
       let cur = acc;
-      for (const v of toList(col)) cur = fn(v, cur);
+      for (const v of needList(col, 'lists:foldl')) cur = fn(v, cur);
       return cur;
     },
     lists_foldr(fn, acc, col) {
       let cur = acc;
-      const list = toList(col);
+      const list = needList(col, 'lists:foldr');
       for (let i = list.length - 1; i >= 0; i--) cur = fn(list[i], cur);
       return cur;
     },
-    lists_any(fn, col) { return toList(col).some((v) => php.erl_truthy(fn(v))); },
-    lists_all(fn, col) { return toList(col).every((v) => php.erl_truthy(fn(v))); },
-    lists_member(item, col) { return toList(col).some((v) => deepEq(v, item)); },
+    lists_any(fn, col) { return needList(col, 'lists:any').some((v) => php.erl_truthy(fn(v))); },
+    lists_all(fn, col) { return needList(col, 'lists:all').every((v) => php.erl_truthy(fn(v))); },
+    lists_member(item, col) { return needList(col, 'lists:member').some((v) => deepEq(v, item)); },
     lists_nth(n, col) {
-      const list = toList(col);
+      const list = needList(col, 'lists:nth');
       const i = Math.trunc(Number(n) || 1) - 1;
       return i >= 0 && i < list.length ? list[i] : null;
     },
     lists_nthtail(n, col) {
-      return toList(col).slice(Math.max(0, Math.trunc(Number(n) || 0)));
+      return needList(col, 'lists:nthtail').slice(Math.max(0, Math.trunc(Number(n) || 0)));
     },
     lists_reverse(col, tail) {
-      const rev = toList(col).slice().reverse();
-      return tail !== undefined ? rev.concat(toList(tail)) : rev;
+      const rev = needList(col, 'lists:reverse').slice().reverse();
+      return tail !== undefined ? rev.concat(needList(tail, 'lists:reverse')) : rev;
     },
     lists_sort(a, b) {
       const hasCmp = typeof a === 'function';
       const cmp = hasCmp ? a : null;
-      const list = toList(hasCmp ? b : a).slice();
+      const list = needList(hasCmp ? b : a, 'lists:sort').slice();
       if (cmp) return list.sort((x, y) => (php.erl_truthy(cmp(x, y)) ? -1 : 1));
       return list.sort(erlCmp);
     },
@@ -308,62 +348,62 @@
       return out;
     },
     lists_zip(a, b) {
-      const lb = toList(b);
-      return toList(a).map((v, i) => [v, lb[i]]);
+      const lb = needList(b, 'lists:zip');
+      return needList(a, 'lists:zip').map((v, i) => [v, lb[i]]);
     },
     lists_keysort(n, col) {
       const i = Math.trunc(Number(n) || 1) - 1;
-      return toList(col).slice().sort((x, y) => erlCmp(x[i], y[i]));
+      return needList(col, 'lists:keysort').slice().sort((x, y) => erlCmp(x[i], y[i]));
     },
     lists_duplicate(n, v) { return new Array(Math.max(0, Math.trunc(Number(n) || 0))).fill(v); },
-    lists_concat(col) { return toList(col).map((v) => php.to_string(v)).join(''); },
+    lists_concat(col) { return needList(col, 'lists:concat').map((v) => php.to_string(v)).join(''); },
     lists_uniq(col) {
       const out = [];
-      for (const v of toList(col)) {
+      for (const v of needList(col, 'lists:uniq')) {
         if (!out.some((x) => deepEq(x, v))) out.push(v);
       }
       return out;
     },
-    lists_flatten(col) { return toList(col).flat(Infinity); },
+    lists_flatten(col) { return needList(col, 'lists:flatten').flat(Infinity); },
     lists_append(a, b) {
-      if (b !== undefined) return toList(a).concat(toList(b));
+      if (b !== undefined) return needList(a, 'lists:append').concat(needList(b, 'lists:append'));
       const out = [];
-      for (const sub of toList(a)) for (const v of toList(sub)) out.push(v);
+      for (const sub of needList(a, 'lists:append')) for (const v of needList(sub, 'lists:append')) out.push(v);
       return out;
     },
     lists_flatmap(fn, col) {
       const out = [];
-      for (const v of toList(col)) for (const item of toList(fn(v))) out.push(item);
+      for (const v of needList(col, 'lists:flatmap')) for (const item of needList(fn(v), 'lists:flatmap')) out.push(item);
       return out;
     },
     lists_foreach(fn, col) {
-      for (const v of toList(col)) fn(v);
+      for (const v of needList(col, 'lists:foreach')) fn(v);
       return 'ok';
     },
     lists_sublist(col, startOrLen, maybeLen) {
-      const list = toList(col);
+      const list = needList(col, 'lists:sublist');
       if (maybeLen === undefined) return list.slice(0, Math.max(0, Math.trunc(Number(startOrLen) || 0)));
       const st = Math.max(0, Math.trunc(Number(startOrLen) || 1) - 1);
       return list.slice(st, st + Math.max(0, Math.trunc(Number(maybeLen) || 0)));
     },
-    lists_last(col) { const list = toList(col); return list.length ? list[list.length - 1] : null; },
-    lists_droplast(col) { const list = toList(col); return list.length ? list.slice(0, -1) : []; },
+    lists_last(col) { const list = needList(col, 'lists:last'); return list.length ? list[list.length - 1] : null; },
+    lists_droplast(col) { const list = needList(col, 'lists:droplast'); return list.length ? list.slice(0, -1) : []; },
     lists_delete(item, col) {
-      const list = toList(col).slice();
+      const list = needList(col, 'lists:delete').slice();
       const idx = list.findIndex((x) => deepEq(x, item));
       if (idx !== -1) list.splice(idx, 1);
       return list;
     },
-    lists_sum(col) { let s = 0; for (const v of toList(col)) s += Number(v) || 0; return s; },
+    lists_sum(col) { let s = 0; for (const v of needList(col, 'lists:sum')) s += Number(v) || 0; return s; },
     lists_min(col) {
-      const list = toList(col);
+      const list = needList(col, 'lists:min');
       if (!list.length) return null;
       let m = list[0];
       for (let i = 1; i < list.length; i++) if (erlCmp(list[i], m) < 0) m = list[i];
       return m;
     },
     lists_max(col) {
-      const list = toList(col);
+      const list = needList(col, 'lists:max');
       if (!list.length) return null;
       let m = list[0];
       for (let i = 1; i < list.length; i++) if (erlCmp(list[i], m) > 0) m = list[i];
@@ -377,103 +417,74 @@
       return out;
     },
     lists_join(sep, col) {
-      return toList(col).map((v) => (v === null || v === undefined ? '' : String(v))).join(php.strval(sep));
+      return needList(col, 'lists:join').map((v) => (v === null || v === undefined ? '' : String(v))).join(php.strval(sep));
     },
     lists_enumerate(a, b) {
       const hasIdx = b !== undefined;
       const start = hasIdx ? Math.trunc(Number(a) || 1) : 1;
-      const list = toList(hasIdx ? b : a);
+      const list = needList(hasIdx ? b : a, 'lists:enumerate');
       return list.map((v, i) => [start + i, v]);
     },
     lists_search(fn, col) {
-      for (const v of toList(col)) if (php.erl_truthy(fn(v))) return ['value', v];
+      for (const v of needList(col, 'lists:search')) if (php.erl_truthy(fn(v))) return ['value', v];
       return false;
     },
     lists_keyfind(key, n, col) {
       const idx = Math.trunc(Number(n) || 1) - 1;
-      for (const v of toList(col)) {
+      for (const v of needList(col, 'lists:keyfind')) {
         if (Array.isArray(v) && deepEq(v[idx], key)) return v;
       }
       return false;
     },
     lists_partition(fn, col) {
       const yes = [], no = [];
-      for (const v of toList(col)) (php.erl_truthy(fn(v)) ? yes : no).push(v);
+      for (const v of needList(col, 'lists:partition')) (php.erl_truthy(fn(v)) ? yes : no).push(v);
       return [yes, no];
     },
 
     // --- maps:* (Erlang argument order: maps:get(Key, Map, Default), maps:put(Key, Val, Map), etc.)
-    maps_get(k, m, defVal) { return php.erl_get(m, k, defVal); },
-    maps_put(k, v, m) {
-      const out = php.erl_map_update(m, {});
-      if (!safeKey(k)) setKey(out, String(k), v);
-      return out;
+    maps_get(k, m, ...def) {
+      needMap(m, 'maps:get');
+      if (!safeKey(k)) {
+        const v = php.at(m, k);
+        if (v !== undefined && (v !== null || php.maps_is_key(k, m))) return v;
+      }
+      return def.length ? def[0] : refuse(['badkey', k], 'maps:get: the map has no key ' + k + '. With maps:get(Key, Map, Default) it can be missing.');
     },
-    maps_remove(k, m) {
-      const out = php.erl_map_update(m, {});
-      if (!safeKey(k)) delKey(out, String(k));
-      return out;
-    },
-    maps_find(k, m) { return php.maps_is_key(k, m) ? ['ok', m[String(k)]] : 'error'; },
-    maps_map(fn, m) {
-      const out = {};
-      if (isPlainObject(m)) for (const [k, v] of entriesOf(m)) if (!safeKey(k)) setKey(out, k, fn(k, v));
-      return out;
-    },
-    maps_filter(fn, m) {
-      const out = {};
-      if (isPlainObject(m)) for (const [k, v] of entriesOf(m)) if (!safeKey(k) && fn(k, v) === true) setKey(out, k, v);
-      return out;
-    },
+    maps_put(k, v, m) { return mapOf([...entriesOf(needMap(m, 'maps:put')), [k, v]]); },
+    maps_remove(k, m) { return mapOf(entriesOf(needMap(m, 'maps:remove')).filter(([x]) => String(x) !== String(k))); },
+    maps_find(k, m) { return php.maps_is_key(k, needMap(m, 'maps:find')) ? ['ok', m[String(k)]] : 'error'; },
+    maps_map(fn, m) { return mapOf(inOrder(needMap(m, 'maps:map')).map(([k, v]) => [k, fn(k, v)])); },
+    maps_filter(fn, m) { return mapOf(inOrder(needMap(m, 'maps:filter')).filter(([k, v]) => fn(k, v) === true)); },
     maps_fold(fn, acc, m) {
       let cur = acc;
-      if (isPlainObject(m)) for (const [k, v] of entriesOf(m)) cur = fn(k, v, cur);
+      for (const [k, v] of inOrder(needMap(m, 'maps:fold'))) cur = fn(k, v, cur);
       return cur;
     },
     maps_new() { return {}; },
-    maps_merge(a, b) { return php.erl_map_update(a, b); },
-    maps_keys(m) { return isPlainObject(m) ? keysOf(m) : []; },
-    maps_values(m) { return isPlainObject(m) ? valuesOf(m) : []; },
+    maps_merge(a, b) { return mapOf([...entriesOf(needMap(a, 'maps:merge')), ...entriesOf(needMap(b, 'maps:merge'))]); },
+    maps_keys(m) { return inOrder(needMap(m, 'maps:keys')).map(([k]) => k); },
+    maps_values(m) { return inOrder(needMap(m, 'maps:values')).map(([, v]) => v); },
     maps_is_key(k, m) {
-      if (!isPlainObject(m) || safeKey(k)) return false;
-      return Object.prototype.hasOwnProperty.call(m, String(k));
+      return Object.prototype.hasOwnProperty.call(needMap(m, 'maps:is_key'), String(k)) && !safeKey(k);
     },
     maps_size(m) { return php.map_size(m); },
     maps_with(ks, m) {
-      const out = {};
-      if (!isPlainObject(m) || !Array.isArray(ks)) return out;
-      for (const k of ks) {
-        const s = String(k);
-        if (!safeKey(s) && Object.prototype.hasOwnProperty.call(m, s)) setKey(out, s, m[s]);
-      }
-      return out;
+      const keep = new Set(needList(ks, 'maps:with (for the keys)').map(String));
+      return mapOf(entriesOf(needMap(m, 'maps:with')).filter(([k]) => keep.has(String(k))));
     },
     maps_without(ks, m) {
-      const dropSet = new Set((Array.isArray(ks) ? ks : []).map(String));
-      const out = {};
-      if (!isPlainObject(m)) return out;
-      for (const [k, v] of entriesOf(m)) {
-        if (!safeKey(k) && !dropSet.has(k)) setKey(out, k, v);
-      }
-      return out;
+      const drop = new Set(needList(ks, 'maps:without (for the keys)').map(String));
+      return mapOf(entriesOf(needMap(m, 'maps:without')).filter(([k]) => !drop.has(String(k))));
     },
-    maps_update_with(k, fn, initOrMap, maybeMap) {
-      const hasInit = maybeMap !== undefined;
-      const m = hasInit ? maybeMap : initOrMap;
-      const out = php.erl_map_update(m, {});
-      const s = String(k);
-      if (safeKey(s)) return out;
-      if (Object.prototype.hasOwnProperty.call(out, s)) setKey(out, s, fn(out[s]));
-      else if (hasInit) setKey(out, s, initOrMap);
-      return out;
+    maps_update_with(k, fn, ...rest) {
+      const m = needMap(rest[rest.length - 1], 'maps:update_with');
+      if (php.maps_is_key(k, m)) return php.maps_put(k, fn(m[String(k)]), m);
+      return rest.length > 1 ? php.maps_put(k, rest[0], m) : refuse(['badkey', k], 'maps:update_with: the map has no key ' + k + '. Give a first value: maps:update_with(Key, Fun, First, Map).');
     },
-    maps_to_list(m) { return isPlainObject(m) ? entriesOf(m) : []; },
+    maps_to_list(m) { return inOrder(needMap(m, 'maps:to_list')); },
     maps_from_list(pairs) {
-      const out = {};
-      for (const p of toList(pairs)) {
-        if (Array.isArray(p) && p.length >= 2 && !safeKey(p[0])) setKey(out, String(p[0]), p[1]);
-      }
-      return out;
+      return mapOf(needList(pairs, 'maps:from_list').map((p) => (Array.isArray(p) && p.length === 2 ? p : refuse('badarg', 'maps:from_list needs pairs: {Key, Value}'))));
     },
 
     // --- string:* & binary:*
@@ -568,7 +579,7 @@
     // --- Lyn Convenience & Formatting Helpers
     classes(list) {
       const out = [];
-      for (const item of toList(list)) {
+      for (const item of Array.isArray(list) ? list : list === null || list === undefined ? [] : [list]) {
         if (!item) continue;
         if (typeof item === 'string') {
           const t = item.trim();
@@ -576,7 +587,7 @@
         } else if (Array.isArray(item) && item.length === 2) {
           if (php.erl_truthy(item[1])) out.push(String(item[0]));
         } else if (isPlainObject(item)) {
-          for (const [k, v] of entriesOf(item)) if (php.erl_truthy(v)) out.push(k);
+          for (const [k, v] of inOrder(item)) if (php.erl_truthy(v)) out.push(k);
         }
       }
       return out.join(' ');
@@ -626,7 +637,7 @@
       const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ts);
       return neg + grouped + (fracPart !== undefined ? dp + fracPart : '');
     },
-    json_encode(v) { return toJson(raw(v)); },
+    json_encode(v) { return toJson(ordered(v)); },
     json_decode(s) {
       try { return parseJson(php.strval(s)); } catch { return null; }
     },

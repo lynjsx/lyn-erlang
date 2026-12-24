@@ -22,7 +22,8 @@
 -define(MAX_HEADER_BYTES, 65536).
 -define(MAX_HEADERS, 100).
 
-start(Project) ->
+start(#{config := #lyn_config{port = Wanted}} = Project) ->
+    Other = answers_already(Wanted),
     {ok, Pid, Port} = case start_link(Project) of
         {error, Why} -> error({cannot_start, Why});
         Started -> Started
@@ -30,9 +31,20 @@ start(Project) ->
     #{config := #lyn_config{host = Host, hot_reload = Hot}} = Project,
     HotStr = case Hot of true -> "on"; false -> "off" end,
     io:format("[lyn-erlang] Listening on http://~s:~p (hot reload: ~s)~n", [Host, Port, HotStr]),
+    Other andalso io:format("[lyn-erlang] Another server answered at port ~p before this one started: it listens on other addresses of this "
+                            "computer, and a browser may get either. Stop it, or start this one with --port=.~n", [Port]),
     Ref = monitor(process, Pid),
     receive
         {'DOWN', Ref, process, Pid, _} -> ok
+    end.
+
+%% macOS lets a server listen on 127.0.0.1 although another one has the same port on all addresses, and the other way
+%% round: only asking tells
+answers_already(0) -> false;
+answers_already(Port) ->
+    case gen_tcp:connect({127, 0, 0, 1}, Port, [], 300) of
+        {ok, Sock} -> gen_tcp:close(Sock), true;
+        {error, _} -> false
     end.
 
 start_link(#{config := Cfg} = Project) ->
@@ -56,6 +68,10 @@ listen(#{config := #lyn_config{host = HostBin, port = Port}} = Project) ->
     case gen_tcp:listen(Port, Opts) of
         {ok, LSock} ->
             {ok, ActualPort} = inet:port(LSock),
+            case Project of
+                #{config := #lyn_config{studio = true} = Cfg} -> lyn_activity:start(Cfg);
+                #{config := Cfg} -> lyn_activity:keep_in(Cfg)
+            end,
             Pid = spawn_link(fun() -> accept_loop(LSock, Project, ActualPort, #{}) end),
             {ok, Pid, ActualPort};
         {error, Reason} ->
@@ -138,14 +154,11 @@ peer_ip(Sock) ->
         _ -> <<"0.0.0.0">>
     end.
 
-handle_conn(Sock, RemoteIp, #{config := Cfg} = Project0, Port) ->
+handle_conn(Sock, RemoteIp, #{config := Cfg} = Project, Port) ->
     try
         case read_http_request(Sock, RemoteIp, Port, Cfg) of
             {ok, Req} ->
-                Project = lyn_project:reload_if_changed(
-                    case lyn_project:current() of undefined -> Project0; P -> P#{config => Cfg} end
-                ),
-                case lyn_http_app:handle(Req#lyn_req{socket = Sock}, Project) of
+                case lyn_http_app:answer(Req#lyn_req{socket = Sock}, Project) of
                     #lyn_res{sse = SseFun} = Res when is_function(SseFun, 1) ->
                         _ = send_sse_headers(Sock, Res),
                         SseFun(Sock);
@@ -159,10 +172,8 @@ handle_conn(Sock, RemoteIp, #{config := Cfg} = Project0, Port) ->
                 ok
         end
     catch
-        throw:{lyn_compile_error, Err} ->
-            send_response(Sock, <<"GET">>, lyn_error_page:render_compile_error(Err, Cfg));
         Class:Reason:Stack ->
-            logger:error("Lyn: the request failed outside the app: ~p:~p ~p", [Class, Reason, Stack]),
+            logger:error("Lyn: the request failed outside the app: ~ts ~p", [lyn_mask:reason(Class, Reason), lyn_mask:stack(Stack)]),
             try send_response(Sock, <<"GET">>, lyn_response:text(<<"Internal Server Error">>, 500)) catch _:_ -> ok end
     after
         lyn_state:clear_req(),
@@ -248,8 +259,8 @@ parse_header_lines([], Acc) ->
 parse_header_lines([Line | Rest], Acc) ->
     case re:run(Line, <<"^([A-Za-z0-9!#$%&'*+.^_`|~-]+):[ \\t]*([^\\x00-\\x08\\x0a-\\x1f\\x7f]*)\\z">>, [{capture, all_but_first, binary}]) of
         {match, [Name, Val0]} ->
-            K = string:lowercase(Name),
-            Val = lyn_devguard:trim(Val0),
+            K = lyn_bytes:lowercase(Name),
+            Val = lyn_bytes:trim(Val0, " \t"),
             case Acc of
                 #{K := _} when K =:= <<"content-length">>; K =:= <<"transfer-encoding">>; K =:= <<"host">>;
                                K =:= <<"origin">>; K =:= <<"authorization">> ->
@@ -266,7 +277,7 @@ parse_header_lines([Line | Rest], Acc) ->
 
 body_kind(#{<<"transfer-encoding">> := _, <<"content-length">> := _}) -> bad;
 body_kind(#{<<"transfer-encoding">> := TE}) ->
-    case string:lowercase(TE) of <<"chunked">> -> chunked; _ -> bad end;
+    case lyn_bytes:lowercase(TE) of <<"chunked">> -> chunked; _ -> bad end;
 body_kind(#{<<"content-length">> := CL}) ->
     case re:run(CL, <<"^[0-9]{1,15}\\z">>) of nomatch -> bad; _ -> {bytes, binary_to_integer(CL)} end;
 body_kind(_) -> {bytes, 0}.

@@ -63,7 +63,7 @@ clear() ->
 reset_page_usage() ->
     lyn_state:put_req(comp_id_seq, 0),
     lyn_state:put_req(used_comps, []),
-    ok.
+    lyn_live:page_starts().
 
 next_id() ->
     N = lyn_state:get_req(comp_id_seq, 0),

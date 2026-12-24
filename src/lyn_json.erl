@@ -2,13 +2,17 @@
 
 -include("lyn.hrl").
 
--export([encode/1, encode_pretty/1, encode_safe_script/1, exact/1, decode/1, decode_safe/1, within_depth/2, normalize/1]).
+-export([encode/1, encode_pretty/1, encode_safe_script/1, exact/1, decode/1, decode_safe/1, within_depth/2, normalize/1, sanitize_utf8/1]).
 
 %% Encode Erlang term to UTF-8 JSON binary.
 %% Uses OTP 27+ built-in `json` module with safe normalization for undefined/nil/atoms/records/tuples.
 -spec encode(term()) -> binary().
 encode(Term) ->
-    iolist_to_binary(json:encode(normalize(Term))).
+    iolist_to_binary(json:encode(normalize(Term), fun value/2)).
+
+%% (maps in the order the browser's json_encode has)
+value(M, Encode) when is_map(M) -> json:encode_key_value_list(lyn_maps:to_list(M), Encode);
+value(V, Encode) -> json:encode_value(V, Encode).
 
 -spec encode_pretty(term()) -> binary().
 encode_pretty(Term) ->
@@ -38,9 +42,15 @@ exact(V) -> V.
 
 -spec decode(binary() | string()) -> term().
 decode(Bin) when is_binary(Bin) ->
-    json:decode(Bin);
+    %% (a key that stands twice has its last value, as in browsers and in every other Lyn port)
+    Last = #{object_finish => fun(Pairs, Around) -> {maps:from_list(lists:reverse(Pairs)), Around} end},
+    {Value, ok, Rest} = json:decode(Bin, ok, Last),
+    case lyn_bytes:trim(Rest) of
+        <<>> -> Value;
+        <<C, _/binary>> -> error({invalid_byte, C})
+    end;
 decode(List) when is_list(List) ->
-    json:decode(iolist_to_binary(List)).
+    decode(unicode:characters_to_binary(List)).
 
 -spec decode_safe(binary() | string()) -> {ok, term()} | {error, term()}.
 decode_safe(Data) ->
@@ -95,17 +105,24 @@ normalize(Other) ->
 key_to_bin(K) when is_binary(K) -> sanitize_utf8(K);
 key_to_bin(K) when is_atom(K) -> atom_to_binary(K, utf8);
 key_to_bin(K) when is_integer(K) -> integer_to_binary(K);
-key_to_bin(K) when is_list(K) -> sanitize_utf8(iolist_to_binary(K));
+key_to_bin(K) when is_list(K) -> unicode:characters_to_binary(K);
 key_to_bin(K) -> iolist_to_binary(io_lib:format("~p", [K])).
 
-sanitize_utf8(Bin) when is_binary(Bin) ->
-    case unicode:characters_to_binary(Bin, utf8, utf8) of
-        Valid when is_binary(Valid) -> Valid;
-        {incomplete, Good, _Rest} -> <<Good/binary, 16#EF, 16#BF, 16#BD>>;
-        {error, Good, Rest} ->
-            Skip = case byte_size(Rest) > 1 of
-                true -> binary:part(Rest, 1, byte_size(Rest) - 1);
-                false -> <<>>
-            end,
-            <<Good/binary, 16#EF, 16#BF, 16#BD, (sanitize_utf8(Skip))/binary>>
+%% Bytes that aren't UTF-8 are replaced, each by the replacement character
+sanitize_utf8(Bin) ->
+    case unicode:characters_to_binary(Bin) of
+        Bin -> Bin;
+        _ -> iolist_to_binary(utf8_parts(Bin, Bin, 0, 0))
+    end.
+
+%% (in one walk: unicode:characters_to_binary/1 copies the rest at every bad byte, which takes minutes for a megabyte of them)
+utf8_parts(<<C/utf8, Rest/binary>>, Bin, From, Length) ->
+    utf8_parts(Rest, Bin, From, Length + if C < 16#80 -> 1; C < 16#800 -> 2; C < 16#10000 -> 3; true -> 4 end);
+utf8_parts(<<>>, Bin, From, Length) -> [binary:part(Bin, From, Length)];
+utf8_parts(<<_, Rest/binary>> = Bad, Bin, From, Length) ->
+    Good = binary:part(Bin, From, Length),
+    case byte_size(Bad) < 4 andalso unicode:characters_to_binary(Bad) of
+        %% (a character that is cut off at the end is one)
+        {incomplete, <<>>, _} -> [Good, <<16#EF, 16#BF, 16#BD>>];
+        _ -> [Good, <<16#EF, 16#BF, 16#BD>> | utf8_parts(Rest, Bin, From + Length + 1, 0)]
     end.

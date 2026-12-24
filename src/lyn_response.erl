@@ -9,7 +9,7 @@
     text/1, text/2,
     redirect/1, redirect/2, redirect_external/1, redirect_external/2,
     sse/1,
-    valid_headers/1,
+    valid_headers/1, sendable/1,
     with_header/3,
     with_cookie/3, with_cookie/4,
     with_security_headers/2, with_security_headers/3,
@@ -66,10 +66,11 @@ redirect_external(Url, Status) ->
 location(Url, Status) ->
     #lyn_res{status = Status, headers = #{<<"location">> => check_value(Url)}, body = <<>>}.
 
-%% Browsers skip tabs and newlines in a URL and read a backslash as a slash
+%% Browsers skip tabs and newlines in a URL, and spaces in front of it, and read a backslash as a slash. An address of
+%% this site needs none of them, so one that has them isn't looked at a second time without them.
 local_url(Url) ->
     not has_control(Url) andalso binary:match(Url, <<"\t">>) =:= nomatch
-        andalso re:run(Url, <<"^\\s*([a-z][a-z0-9+.-]*:|[/\\\\]{2})">>, [caseless]) =:= nomatch.
+        andalso re:run(Url, <<"^(?:\\s|[a-z][a-z0-9+.-]*:|[/\\\\]{2})">>, [caseless]) =:= nomatch.
 
 sse(StreamFun) when is_function(StreamFun, 1) ->
     #lyn_res{
@@ -102,11 +103,22 @@ check_name(K) ->
 has_control(V) ->
     lists:any(fun(C) -> (C < 32 andalso C =/= $\t) orelse C =:= 127 end, binary_to_list(V)).
 
-%% The last check before a response leaves, for headers that were set without with_header/3
-valid_headers(#lyn_res{headers = H, cookies = Cs}) ->
-    maps:foreach(fun(K, V) -> _ = check_name(to_bin(K)), _ = check_value(to_bin(V)) end, H),
+valid_headers(Res) -> _ = sendable(Res), ok.
+
+%% The response as it goes out, also for headers that were set without with_header/3: names and values that can't end
+%% their line, as bytes (a character of a value is whole UTF-8), and an address to go to in ASCII.
+-spec sendable(#lyn_res{}) -> #lyn_res{}.
+sendable(#lyn_res{headers = H, cookies = Cs} = Res) ->
     lists:foreach(fun check_value/1, Cs),
-    ok.
+    Res#lyn_res{headers = maps:from_list([begin
+                                              Name = check_name(to_bin(K)),
+                                              Value = check_value(to_bin(V)),
+                                              {Name, case lyn_bytes:lowercase(Name) of <<"location">> -> ascii_address(Value); _ -> Value end}
+                                          end || {K, V} <- maps:to_list(H)])}.
+
+%% `/č` is `/%C4%8D`: some servers and proxies on the way write one byte of a character, and U+010A would be a line break
+ascii_address(Url) ->
+    << <<(case C > 32 andalso C < 127 of true -> <<C>>; false -> <<$%, (binary:encode_hex(<<C>>))/binary>> end)/binary>> || <<C>> <= lyn_bytes:trim(Url, " \t") >>.
 
 with_cookie(Res, Name, Val) ->
     with_cookie(Res, Name, Val, #{}).

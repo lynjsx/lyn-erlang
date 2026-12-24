@@ -87,7 +87,10 @@ value(page, V) ->
     end,
     takes(Fine, <<"a path or {Path, #{layout => false}}; guards are lines of their own">>);
 value(admin, V) ->
-    takes(V =:= true orelse is_text(V) orelse only([title, group, description], V), <<"a title, or a map with title, group and description">>);
+    takes(V =:= true orelse is_text(V) orelse only([title, group, description, type, icon, order, ability, fields, columns, confirm,
+                                                    danger, auto_load, submit_label, group_order, hidden], V),
+          <<"a title, or a map with title, group, description, type, icon, order, ability, fields, columns, confirm, danger, "
+            "auto_load, submit_label, group_order and hidden">>);
 value(service, V) ->
     takes(is_text_or_atom(V) andalso not is_boolean(V) orelse (only([name], V) andalso is_map_key(name, V)), <<"the name of the service that may call">>);
 value(_Marker, V) ->
@@ -307,7 +310,11 @@ twice(Metas) ->
         fun(#{module := Mod, file := File} = M, {Ps, Seen}) ->
             case Seen of
                 #{Mod := Other} ->
-                    {Ps ++ [problem([<<"-module(">>, to_bin(Mod), <<") is also the name of ">>, Other, <<": one would replace the other">>], M, 1)], Seen};
+                    Why = case lyn_source_file:path(File) =:= lyn_source_file:path(Other) of
+                        true -> [<<"This file is also there as ">>, Other, <<": keep one of them">>];
+                        false -> [<<"-module(">>, to_bin(Mod), <<") is also the name of ">>, Other, <<": one would replace the other">>]
+                    end,
+                    {Ps ++ [problem(Why, M, 1)], Seen};
                 _ -> {Ps, Seen#{Mod => File}}
             end
         end, {[], #{}}, Metas),

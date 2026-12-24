@@ -173,12 +173,16 @@ element(Tag0, Attrs, Children) ->
                 none ->
                     case {LowerTag, SelOrTaVal} of
                         {<<"textarea">>, V} when V =/= none ->
-                            escape(V);
+                            %% (browsers leave out the first line break after <textarea>)
+                            case control_text(V) of
+                                <<C, _/binary>> = Text when C =:= $\n; C =:= $\r -> <<"\n", (escape_bin(Text))/binary>>;
+                                Text -> escape_bin(Text)
+                            end;
                         {<<"select">>, V} when V =/= none ->
                             RawC = render_children(Children),
-                            mark_selected_option(RawC, to_bin(V));
+                            mark_selected_option(RawC, control_text(V));
                         {<<"style">>, _} ->
-                            re:replace(render_children(Children), <<"</style">>, <<"<\\/style">>, [global, caseless, {return, binary}]);
+                            re:replace(render_children(Children), <<"</style">>, <<"<\\\\/style">>, [global, caseless, {return, binary}]);
                         _ ->
                             render_children(Children)
                     end;
@@ -189,6 +193,11 @@ element(Tag0, Attrs, Children) ->
             end,
             #lyn_raw{html = <<"<", Tag/binary, AttrsHtml/binary, ">", Inner/binary, "</", Tag/binary, ">">>}
     end.
+
+%% What value={V} shows in a control, as the browser's runtime has it
+control_text(false) -> <<>>;
+control_text(true) -> <<"1">>;
+control_text(V) -> to_bin(V).
 
 fragment(Children) ->
     #lyn_raw{html = render_children(Children)}.
@@ -268,7 +277,7 @@ classes(_) ->
     <<>>.
 
 normalize_attrs(M) when is_map(M) ->
-    [{to_bin(K), V} || {K, V} <- maps:to_list(M)];
+    [{to_bin(K), V} || {K, V} <- lyn_maps:to_list(M)];
 normalize_attrs(L) when is_list(L) ->
     [{to_bin(K), V} || {K, V} <- L];
 normalize_attrs(_) ->
@@ -326,7 +335,7 @@ render_attr({RawName, Val}) ->
 render_normal_attr(<<"style">>, <<"style">>, Val) when is_map(Val) ->
     Css = iolist_to_binary([
         <<(css_escape(to_bin(K)))/binary, ":", (css_escape(to_bin(V)))/binary, ";">>
-        || {K, V} <- maps:to_list(Val),
+        || {K, V} <- lyn_maps:to_list(Val),
            V =/= undefined, V =/= nil, V =/= false, V =/= <<>>
     ]),
     case Css of
@@ -368,7 +377,7 @@ css_escape(Bin) ->
     re:replace(Bin, <<"[;{}\r\n]+">>, <<>>, [global, {return, binary}]).
 
 token_list_map(M) ->
-    Keys = [to_bin(K) || {K, V} <- maps:to_list(M), truthy_attr(V)],
+    Keys = [to_bin(K) || {K, V} <- lyn_maps:to_list(M), truthy_attr(V)],
     iolist_to_binary(lists:join(<<" ">>, Keys)).
 
 truthy_attr(undefined) -> false;

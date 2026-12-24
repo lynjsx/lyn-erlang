@@ -66,10 +66,10 @@ authorization_url(Provider0, Cfg0) ->
         {<<"code_challenge">>, Challenge},
         {<<"code_challenge_method">>, <<"S256">>}
     ],
-    Qs = uri_string:compose_query([{binary_to_list(K), binary_to_list(V)} || {K, V} <- Params]),
+    Qs = uri_string:compose_query(Params),
     AuthUrl = to_bin(maps:get(auth_url, Conf, maps:get(<<"auth_url">>, Conf, <<>>))),
     #{
-        url => <<AuthUrl/binary, "?", (list_to_binary(Qs))/binary>>,
+        url => <<AuthUrl/binary, "?", Qs/binary>>,
         state => State,
         verifier => Verifier
     }.
@@ -194,7 +194,7 @@ handle(Rest, #lyn_req{query = Q}, #lyn_config{oauth = OAuthCfg}) ->
                                             lyn_response:redirect(<<"/">>, 302)
                                     end;
                                 {error, Reason} ->
-                                    logger:error("Lyn: OAuth sign-in with ~s failed: ~p", [Provider, Reason]),
+                                    logger:error("Lyn: OAuth sign-in with ~s failed: ~ts", [Provider, lyn_mask:reason(Reason)]),
                                     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Sign-in with this provider failed">>}, 502)
                             end
                     end;

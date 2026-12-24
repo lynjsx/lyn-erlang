@@ -1,7 +1,8 @@
 -module(bootstrap).
 
 %% SprintFlow Kanban bootstrap:
-%%   - Connects SQLite database (respecting KANBAN_DATA_DIR or ./data)
+%%   - Connects SQLite database (database/app.sqlite, or kanban.sqlite in KANBAN_DATA_DIR); uploads and the
+%%     mail log go in storage/ (or KANBAN_DATA_DIR)
 %%   - Creates schema & indexes idempotently
 %%   - Seeds 6 team members, 3 projects, 15 columns, 5 sprints, 26 tasks, comments & activities
 %%   - Configures granular RBAC roles, durable Queue handlers, and Scheduled Cron tasks
@@ -23,11 +24,16 @@ init() ->
 
 init(Cfg) ->
     DataDir = resolve_data_dir(Cfg),
-    StorageDir = filename:join(DataDir, "storage"),
+    StorageDir = filename:join(DataDir, "uploads"),
     ok = filelib:ensure_dir(filename:join(DataDir, ".keep")),
     ok = filelib:ensure_dir(filename:join(StorageDir, ".keep")),
     lyn_state:put_global(kanban, data_dir, list_to_binary(DataDir)),
-    DbPath = list_to_binary(filename:join(DataDir, "kanban.sqlite")),
+    DbPath = case os:getenv("KANBAN_DATA_DIR") of
+        D when is_list(D), D =/= "" -> list_to_binary(filename:join(DataDir, "kanban.sqlite"));
+        _ when Cfg =:= undefined -> list_to_binary(filename:absname("database/app.sqlite"));
+        _ -> lyn_config:resolve_path(Cfg, <<"database/app.sqlite">>)
+    end,
+    ok = filelib:ensure_dir(DbPath),
     {ok, _Pid} = lyn_db:connect(DbPath),
     ensure_schema(),
     seed_if_empty(),
@@ -43,7 +49,7 @@ data_dir() ->
         _ ->
             case os:getenv("KANBAN_DATA_DIR") of
                 D when is_list(D), D =/= "" -> D;
-                _ -> filename:absname("data")
+                _ -> filename:absname("storage")
             end
     end.
 
@@ -52,8 +58,8 @@ resolve_data_dir(Cfg) ->
         D when is_list(D), D =/= "" -> D;
         _ ->
             case Cfg of
-                undefined -> filename:absname("data");
-                _ -> binary_to_list(lyn_config:resolve_path(Cfg, <<"data">>))
+                undefined -> filename:absname("storage");
+                _ -> binary_to_list(lyn_config:resolve_path(Cfg, <<"storage">>))
             end
     end.
 

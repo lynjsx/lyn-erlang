@@ -19,7 +19,7 @@ case lyn_service:call(<<"billing">>, <<"billing:charge_invoice">>, [42], lyn_aut
 end.
 ```
 
-`lyne services:start` starts every service of `"services"` in `lyn.json` on this computer: `{"services": {"billing": {"port": 9001}}}`.
+`lyne services:start` starts every service of `"services"` in `lyn.json` on this computer: `{"services": {"billing": {"port": 9001}}}`. The `port` is for that command only. For an app that runs beside it (`lyne serve`) to send its calls there, name the address too: `{"services": {"billing": {"port": 9001, "url": "http://127.0.0.1:9001"}}}`. Without it the function runs in the app itself. A service whose `url` is on another computer isn't started here.
 
 ## Who may call
 

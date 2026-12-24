@@ -2,6 +2,7 @@
 
 ## Core
 - [Getting Started](getting-started.md)
+- [Project Structure & lyn.json](project-structure.md)
 - [Components & Reactivity](components.md)
 - [Pages, Routing & Layouts](pages.md)
 - [Shared Context](context.md)

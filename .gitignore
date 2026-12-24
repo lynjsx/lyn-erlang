@@ -17,3 +17,4 @@ node_modules/
 /dist/
 examples/*/dist/
 examples/*/data/storage/
+examples/*/storage/

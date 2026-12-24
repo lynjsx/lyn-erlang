@@ -10,6 +10,7 @@
 -export([
     start_link/0,
     check/3,
+    visitor/1,
     reset/0,
     reset/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
@@ -39,6 +40,16 @@ check(Key, Max, WindowSec) ->
     case Used > Max of
         true -> {denied, max(1, ceil((Win - Now rem Win) / 1000))};
         false -> {ok, Max - Used}
+    end.
+
+%% Whom an address counts as: an IPv6 visitor has a whole /64 network of them, and may use another one for each request
+-spec visitor(binary()) -> binary().
+visitor(Ip) ->
+    case inet:parse_ipv6strict_address(binary_to_list(Ip)) of
+        {ok, {0, 0, 0, 0, 0, 16#FFFF, A, B}} -> list_to_binary(inet:ntoa({A bsr 8, A band 255, B bsr 8, B band 255}));
+        {ok, {0, 0, 0, 0, _, _, _, _}} -> Ip;
+        {ok, {A, B, C, D, _, _, _, _}} -> <<(list_to_binary(inet:ntoa({A, B, C, D, 0, 0, 0, 0})))/binary, "/64">>;
+        _ -> Ip
     end.
 
 make_room(Now) ->

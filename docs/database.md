@@ -17,6 +17,20 @@ end),
 
 - One statement at a time: a second one in the same text is an error. `lyn_db:exec_raw/1` runs a script of several, for text of your own.
 - As many values as `?` in the statement: one more or less is an error.
+- An error in a transaction takes back all of it and is what the caller gets. One transaction in another is a part of it: only that part is taken back. A lost connection to the database ends the transaction too: nothing of it is kept. After a `BEGIN` in SQL every statement is then an error until your `ROLLBACK`.
+- `lyn_db:after_commit/1` runs its function when the innermost open transaction is done, `after_commit/2` that of the connection it names, and at once without one. What was taken back runs none.
+- Use `lyn_db:transaction/1`, not `BEGIN` in SQL. A transaction that a request, job, task or statement of Studio's SQL Runner begins in SQL and never ends is taken back at its end, and that is an error of the job, task or statement (for a request: in the log). Until then nobody else can use the database.
+- Another file in the database's place, such as a backup that you moved there, is opened by the next statement; the server needn't be started again. Move `app.sqlite-wal` and `app.sqlite-shm` away with the old file.
+
+## Several databases
+
+```erlang
+{ok, _} = lyn_db:connect(reports, <<"database/reports.sqlite">>),
+Totals = lyn_db:query(reports, <<"SELECT * FROM totals WHERE year = ?">>, [2026]),
+Totals.
+```
+
+A name that was never connected, or that is closed, is an error (`No connection is called "reports": connect it first`), not the default database. Every process of the app may use a connection, also after the one that opened it is gone. [Studio](studio.md) shows them all.
 
 ## Query builder
 

@@ -20,7 +20,7 @@
 -define(MAX_JSON_DEPTH, 64).
 
 new(Map) when is_map(Map) ->
-    Method = string:uppercase(to_bin(maps:get(method, Map, <<"GET">>))),
+    Method = uppercase(to_bin(maps:get(method, Map, <<"GET">>))),
     RawPath = to_bin(maps:get(path, Map, <<"/">>)),
     {Path, QS0} = split_path_query(RawPath),
     QS = case maps:get(query_string, Map, <<>>) of <<>> -> QS0; Q -> to_bin(Q) end,
@@ -75,11 +75,11 @@ cookie(#lyn_req{cookies = C}, Key, Default) ->
     maps:get(to_bin(Key), C, Default).
 
 is_json(#lyn_req{} = Req) ->
-    CT = string:lowercase(to_bin(header(Req, <<"content-type">>, <<>>))),
+    CT = lyn_bytes:lowercase(to_bin(header(Req, <<"content-type">>, <<>>))),
     binary:match(CT, <<"application/json">>) =/= nomatch orelse binary:match(CT, <<"+json">>) =/= nomatch.
 
 wants_json(#lyn_req{} = Req) ->
-    Accept = string:lowercase(to_bin(header(Req, <<"accept">>, <<>>))),
+    Accept = lyn_bytes:lowercase(to_bin(header(Req, <<"accept">>, <<>>))),
     is_json(Req) orelse binary:match(Accept, <<"application/json">>) =/= nomatch.
 
 %% `X-Forwarded-For` and `X-Forwarded-Proto` count only when the connection comes from a proxy that `trustedProxies`
@@ -88,8 +88,8 @@ apply_proxies(#lyn_req{remote_ip = Peer} = Req, #lyn_config{trusted_proxies = Tr
     case Trusted =/= [] andalso trusted(Peer, Trusted) of
         false -> Req;
         true ->
-            Hops = lists:reverse([string:trim(P) || P <- binary:split(header(Req, <<"x-forwarded-for">>, <<>>), <<",">>, [global, trim_all])]),
-            Scheme = case string:lowercase(string:trim(lists:last([<<>> | binary:split(header(Req, <<"x-forwarded-proto">>, <<>>), <<",">>, [global])]))) of
+            Hops = lists:reverse([lyn_bytes:trim(P) || P <- binary:split(header(Req, <<"x-forwarded-for">>, <<>>), <<",">>, [global, trim_all])]),
+            Scheme = case lyn_bytes:lowercase(lyn_bytes:trim(lists:last([<<>> | binary:split(header(Req, <<"x-forwarded-proto">>, <<>>), <<",">>, [global])]))) of
                 S when S =:= <<"https">>; S =:= <<"http">> -> S;
                 _ -> Req#lyn_req.scheme
             end,
@@ -134,7 +134,7 @@ ip_bits(T) when tuple_size(T) =:= 4 -> << <<B:8>> || B <- tuple_to_list(T) >>;
 ip_bits(T) -> << <<B:16>> || B <- tuple_to_list(T) >>.
 
 parse_ip(Bin) ->
-    case inet:parse_strict_address(binary_to_list(string:trim(Bin, both, "[]"))) of
+    case inet:parse_strict_address(binary_to_list(lyn_bytes:trim(Bin, "[]"))) of
         %% An IPv4 address that arrived on an IPv6 socket
         {ok, {0, 0, 0, 0, 0, 16#FFFF, A, B}} -> {ok, {A bsr 8, A band 255, B bsr 8, B band 255}};
         R -> R
@@ -146,11 +146,7 @@ split_path_query(Raw) ->
         [P] -> {decode_path(P), <<>>}
     end.
 
-decode_path(P) ->
-    case uri_string:percent_decode(P) of
-        Bin when is_binary(Bin) -> Bin;
-        _ -> P
-    end.
+decode_path(P) -> lyn_bytes:percent_decode(P).
 
 parse_query(<<>>) -> #{};
 parse_query(QS) ->
@@ -167,19 +163,15 @@ parse_query(QS) ->
     ).
 
 url_decode(Bin) ->
-    PlusSpace = binary:replace(Bin, <<"+">>, <<" ">>, [global]),
-    case uri_string:percent_decode(PlusSpace) of
-        D when is_binary(D) -> D;
-        _ -> PlusSpace
-    end.
+    lyn_bytes:percent_decode(binary:replace(Bin, <<"+">>, <<" ">>, [global])).
 
 parse_cookies(<<>>) -> #{};
 parse_cookies(Hdr) ->
     Parts = binary:split(Hdr, <<";">>, [global, trim_all]),
     lists:foldl(
         fun(Part, Acc) ->
-            case binary:split(string:trim(Part), <<"=">>) of
-                [K, V] -> Acc#{string:trim(K) => string:trim(V)};
+            case binary:split(lyn_bytes:trim(Part), <<"=">>) of
+                [K, V] -> Acc#{lyn_bytes:trim(K) => lyn_bytes:trim(V)};
                 _ -> Acc
             end
         end,
@@ -191,7 +183,7 @@ parse_body(_Headers, <<>>) ->
     {undefined, #{}, #{}};
 parse_body(Headers, Body) ->
     RawCT = maps:get(<<"content-type">>, Headers, <<>>),
-    CT = string:lowercase(RawCT),
+    CT = lyn_bytes:lowercase(RawCT),
     case binary:match(CT, <<"application/json">>) =/= nomatch orelse binary:match(CT, <<"+json">>) =/= nomatch of
         true ->
             Json = case lyn_json:within_depth(Body, ?MAX_JSON_DEPTH) andalso lyn_json:decode_safe(Body) of
@@ -262,7 +254,7 @@ parse_part_headers(Raw) ->
     lists:foldl(
         fun(Line, Acc) ->
             case binary:split(Line, <<":">>) of
-                [K, V] -> Acc#{string:lowercase(string:trim(K)) => string:trim(V)};
+                [K, V] -> Acc#{lyn_bytes:lowercase(lyn_bytes:trim(K)) => lyn_bytes:trim(V)};
                 _ -> Acc
             end
         end,
@@ -291,14 +283,14 @@ strip_trailing_crlf(Bin) ->
         true -> Bin
     end.
 
-%% A name sent more than once (Elli gives a list) keeps every value, joined as HTTP joins them: a proxy's
-%% X-Forwarded-For must not be lost behind the visitor's
+%% Names in lowercase. A name sent more than once (a list, as Elli gives them, or names that differ in case only) keeps
+%% every value, joined as HTTP joins them: a proxy's X-Forwarded-For must not be lost behind the visitor's.
 normalize_headers(Map) when is_map(Map) ->
-    normalize_headers(maps:to_list(Map));
+    normalize_headers(lists:sort(maps:to_list(Map)));
 normalize_headers(List) when is_list(List) ->
     lists:foldl(
         fun({K0, V0}, Acc) ->
-            K = string:lowercase(to_bin(K0)),
+            K = lyn_bytes:lowercase(to_bin(K0)),
             V = to_bin(V0),
             case Acc of
                 #{K := Prev} when K =:= <<"cookie">> -> Acc#{K => <<Prev/binary, "; ", V/binary>>};
@@ -309,6 +301,9 @@ normalize_headers(List) when is_list(List) ->
         #{},
         List
     ).
+
+%% (a method is ASCII)
+uppercase(B) -> << <<(case C of _ when C >= $a, C =< $z -> C - 32; _ -> C end)>> || <<C>> <= B >>.
 
 to_bin(undefined) -> <<>>;
 to_bin(B) when is_binary(B) -> B;

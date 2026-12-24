@@ -13,7 +13,7 @@
 
 -include("lyn.hrl").
 
--export([handle/2, try_static/3]).
+-export([answer/2, handle/2, try_static/3]).
 
 -define(MIME_TYPES, #{
     <<".html">> => <<"text/html; charset=utf-8">>,
@@ -36,10 +36,18 @@
     <<".csv">> => <<"text/csv; charset=utf-8">>
 }).
 
+%% What a server asks for: the project as it is now, or the page about what doesn't compile in it
+answer(#lyn_req{path = Path} = Req, #{config := Cfg} = Project0) ->
+    try lyn_project:for_request(Path, Project0) of
+        Project -> handle(Req, Project)
+    catch throw:{lyn_compile_error, Err} -> lyn_error_page:compile_error(Err, Req, Cfg)
+    end.
+
 handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
     Req0 = lyn_request:apply_proxies(ReqIn, Cfg),
     lyn_state:clear_req(),
-    lyn_profiler:start_request(Req0),
+    %% (Studio shows it: nothing is kept where there is no Studio)
+    lyn_config:is_prod(Cfg) orelse lyn_profiler:start_request(Req0),
     {Req1, OrigSid} = lyn_auth:hydrate_request(Req0, Cfg),
     lyn_page:set_request(Req1),
     Res0 = guarded(Req1, Cfg, fun() ->
@@ -50,6 +58,7 @@ handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
             _ -> lyn_pipeline:run(Cfg#lyn_config.middlewares, Req1, fun(R) -> dispatch(R, Project) end)
         end
     end),
+    [logger:error("Lyn: ~ts began a transaction (BEGIN) and never ended it: it was taken back", [Req1#lyn_req.path]) || _ <- lyn_db:left_open()],
     Res1 = lyn_auth:persist_request_session(Req1, Res0, OrigSid, Cfg),
     Res2 = lyn_response:with_security_headers(Res1, Req1#lyn_req.scheme, Cfg),
     lyn_profiler:finish_request(Req1, Res2),
@@ -58,27 +67,17 @@ handle(#lyn_req{} = ReqIn, #{config := Cfg} = Project) ->
 guarded(Req, Cfg, Fun) ->
     try Fun() of
         #lyn_res{} = Res ->
-            ok = lyn_response:valid_headers(Res),
-            Res;
+            lyn_response:sendable(Res);
         Other ->
             error({not_a_response, Other})
     catch
         throw:{lyn_rpc_error, Status, Msg, Errors} ->
             lyn_response:json(#{<<"ok">> => false, <<"error">> => Msg, <<"errors">> => Errors}, Status);
         throw:{lyn_compile_error, Err} ->
-            lyn_error_page:render_compile_error(Err, Cfg);
+            lyn_error_page:compile_error(Err, Req, Cfg);
         Class:Reason:Stack ->
-            logger:error("~s ~s failed: ~p:~p~n~p", [Req#lyn_req.method, Req#lyn_req.path, Class, Reason, Stack]),
-            case lyn_request:wants_json(Req) of
-                true ->
-                    Msg = case Cfg#lyn_config.debug of
-                        true -> iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]));
-                        false -> <<"Internal server error">>
-                    end,
-                    lyn_response:json(#{<<"ok">> => false, <<"error">> => Msg}, 500);
-                false ->
-                    lyn_error_page:render_exception(Class, Reason, Stack, Req, Cfg)
-            end
+            lyn_profiler:record_error(Class, Reason, Stack),
+            lyn_error_page:exception(Class, Reason, Stack, Req, Cfg)
     end.
 
 handle_hmr(Req, Cfg) ->
@@ -107,9 +106,6 @@ dispatch(#lyn_req{method = Method, path = Path} = Req, #{config := Cfg, router :
         <<"/_lyn/rpc">> ->
             lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Method not allowed">>}, 405);
 
-        <<"/_lyn/admin", _/binary>> ->
-            lyn_admin:handle(Req, Project);
-
         <<"/_lyn/oauth/", Rest/binary>> ->
             lyn_oauth:handle(Rest, Req, Cfg);
 
@@ -117,7 +113,10 @@ dispatch(#lyn_req{method = Method, path = Path} = Req, #{config := Cfg, router :
             lyn_storage:handle_signed_download(Key, Req, Cfg);
 
         _ ->
-            dispatch_app(Req, Project, Cfg, Router)
+            case lyn_admin:handles(Path) of
+                true -> lyn_admin:handle(Req, Project);
+                false -> dispatch_app(Req, Project, Cfg, Router)
+            end
     end.
 
 dispatch_app(#lyn_req{method = Method, path = Path} = Req, Project, Cfg, Router) ->
@@ -185,6 +184,7 @@ handle_rpc(#lyn_req{json = Payload} = Req, Cfg) ->
     end.
 
 call_fn(Via, #{<<"fn">> := Fqn} = Payload, Req) ->
+    lyn_profiler:set_route(<<"rpc">>, <<"/_lyn/rpc">>, Fqn, #{}),
     lyn_server_registry:respond(Via, Fqn, maps:get(<<"args">>, Payload, []), Req);
 call_fn(_, _, _) ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Invalid RPC payload">>}, 400).
@@ -202,6 +202,7 @@ handle_endpoint(Ep, Params, #lyn_req{method = Method} = Req) ->
     end.
 
 run_endpoint(Ep, Params, Req) ->
+    lyn_profiler:set_route(<<"endpoint">>, maps:get(pattern, Ep, null), maps:get(fqn, Ep, null), Params),
     Mws = maps:get(middleware, Ep, []),
     lyn_pipeline:run(Mws, Req#lyn_req{params = Params}, fun(R) ->
         case lyn_server_registry:dispatch_endpoint(Ep, Params, R) of
@@ -215,6 +216,7 @@ run_endpoint(Ep, Params, Req) ->
     end).
 
 handle_page(Route, Params, Req, #{router := Router} = Project) ->
+    lyn_profiler:set_route(<<"page">>, maps:get(pattern, Route, null), maps:get(fqn, Route, null), Params),
     %% The page's guards, and those of the layouts around it
     Parts = lyn_router:layouts_for(Route, Router) ++ [Route],
     case check_page_guards(Parts, Req) of
@@ -247,7 +249,7 @@ check_page_guards([Part | Rest], #lyn_req{user = User} = Req) ->
 
 %% Static files from `public/`: no `..`, NUL, backslash or dotfile, and nothing a symlink leads to outside of it
 try_static(Path, Cfg, HeadOnly) ->
-    PubDir = binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.public_dir)),
+    PubDir = unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.public_dir)),
     Segs = binary:split(Path, <<"/">>, [global, trim_all]),
     Fine = Segs =/= [] andalso binary:match(Path, [<<0>>, <<"\\">>]) =:= nomatch andalso not hidden(Segs),
     case Fine andalso real_file(PubDir, Segs) of

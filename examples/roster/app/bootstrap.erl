@@ -55,7 +55,12 @@ init(Cfg) ->
     DataDir = resolve_data_dir(Cfg),
     ok = filelib:ensure_dir(filename:join(DataDir, "x")),
     lyn_state:put_global(roster_cfg, data_dir, list_to_binary(DataDir)),
-    DbPath = list_to_binary(filename:join(DataDir, "roster.sqlite")),
+    DbPath = case os:getenv("ROSTER_DATA_DIR") of
+        D when is_list(D), D =/= "" -> list_to_binary(filename:join(DataDir, "roster.sqlite"));
+        _ when Cfg =:= undefined -> list_to_binary(filename:absname("database/app.sqlite"));
+        _ -> lyn_config:resolve_path(Cfg, <<"database/app.sqlite">>)
+    end,
+    ok = filelib:ensure_dir(DbPath),
     {ok, _Pid} = lyn_db:connect(DbPath),
     ensure_schema(),
     lyn_queue:ensure_table(),
@@ -72,9 +77,9 @@ resolve_data_dir(Cfg) ->
         _ ->
             case Cfg of
                 undefined ->
-                    filename:absname("data");
+                    filename:absname("storage");
                 _ ->
-                    binary_to_list(lyn_config:resolve_path(Cfg, <<"data">>))
+                    binary_to_list(lyn_config:resolve_path(Cfg, <<"storage">>))
             end
     end.
 
@@ -85,7 +90,7 @@ export_dir() ->
         _ ->
             case lyn_state:get_global(roster_cfg, data_dir) of
                 B when is_binary(B), B =/= <<>> -> binary_to_list(B);
-                _ -> filename:absname("data")
+                _ -> filename:absname("storage")
             end
     end,
     filename:join(Base, "exports").

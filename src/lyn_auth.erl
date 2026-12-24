@@ -32,6 +32,10 @@
     sign_token/2, sign_token/3,
     verify_token/2, verify_token/3,
     set_user_loader/1,
+    set_accounts_resolver/1,
+    accounts/1, accounts_with_role/2, with_id/1,
+    find_account/2,
+    impersonator_id/0,
     constant_time_eq/2
 ]).
 
@@ -267,9 +271,124 @@ verify_csrf(_, _) ->
 
 %% `Fun(Who)` gets a map with the user's `<<"id">>` (from the session, or the `sub` of an access token) and
 %% answers the user as it is now, or `undefined` if there is no such user any more. It runs on every request.
+set_user_loader(undefined) ->
+    lyn_state:delete_global(auth, user_loader),
+    ok;
 set_user_loader(Fun) when is_function(Fun, 1) ->
     lyn_state:put_global(auth, user_loader, Fun),
     ok.
+
+%% The accounts that Studio offers to sign in as, and the Admin Console's quick sign-in on this computer:
+%% `fun(Limit) -> [#{<<"id">> => ..., <<"name">> => ..., <<"email">> => ..., <<"role">> => ...}] end`.
+%% Without one, the rows of a `users` table (never a password column).
+set_accounts_resolver(undefined) ->
+    lyn_state:delete_global(auth, accounts_resolver),
+    ok;
+set_accounts_resolver(Fun) when is_function(Fun, 1) ->
+    lyn_state:put_global(auth, accounts_resolver, Fun),
+    ok.
+
+accounts(Limit) ->
+    Rows = case lyn_state:get_global(auth, accounts_resolver) of
+        Fun when is_function(Fun, 1) -> Fun(Limit);
+        _ ->
+            case has_users() of
+                true ->
+                    {Column, Quoted} = id_column(),
+                    [with_id(R, Column) || Column =/= none, R <- lyn_db:query(<<"SELECT * FROM users ORDER BY ", Quoted/binary, " LIMIT ?">>, [Limit])];
+                false -> []
+            end
+    end,
+    %% (nobody can be told from another without an id)
+    [without_secrets(A) || R <- lists:sublist(Rows, Limit), is_map(R), A <- [with_id(R)], maps:get(<<"id">>, A, null) =/= null].
+
+%% Those with one of these roles (lower case; an account may have it in any case), however many others there are
+accounts_with_role(Roles, Limit) ->
+    Resolver = lyn_state:get_global(auth, accounts_resolver),
+    Rows = case is_function(Resolver, 1) of
+        true -> accounts(1000000);
+        false ->
+            HasRole = has_users() andalso lists:any(fun(#{<<"name">> := N}) -> N =:= <<"role">> end, lyn_db:columns(<<"users">>)),
+            {Column, _} = case HasRole of true -> id_column(); false -> {none, none} end,
+            Marks = lists:join(<<", ">>, [<<"?">> || _ <- Roles]),
+            [without_secrets(A) || Column =/= none,
+                R <- lyn_db:query(iolist_to_binary([<<"SELECT * FROM users WHERE LOWER(TRIM(role)) IN (">>, Marks, <<") LIMIT ?">>]), Roles ++ [Limit]),
+                A <- [with_id(R, Column)], maps:get(<<"id">>, A, null) =/= null]
+    end,
+    Has = fun(A) -> case maps:get(<<"role">>, A, maps:get(role, A, null)) of R when is_binary(R) -> lists:member(lyn_bytes:lowercase(lyn_bytes:trim(R)), Roles); _ -> false end end,
+    lists:sublist([A || A <- Rows, Has(A)], Limit).
+
+%% (asking a database that isn't there would make one. One that can't be read is an error, not "nobody".)
+has_users() -> lyn_db:is_connected() andalso lists:any(fun(T) -> string:lowercase(T) =:= <<"users">> end, lyn_db:tables()).
+
+%% The column that says who a row of the users table is: `id`, or its primary key by another name; and as SQL has it
+id_column() ->
+    Columns = lyn_db:columns(<<"users">>),
+    Name = case [N || #{<<"name">> := N} <- Columns, string:lowercase(N) =:= <<"id">>] of
+        [Id | _] -> Id;
+        [] -> case [N || #{<<"name">> := N, <<"pk">> := P} <- Columns, P > 0] of [Key] -> Key; _ -> none end
+    end,
+    %% (a name in quotes that is no column would be a text)
+    {Name, case Name of none -> <<"NULL">>; _ -> <<"\"", (binary:replace(Name, <<"\"">>, <<"\"\"">>, [global]))/binary, "\"">> end}.
+
+with_id(Row, none) -> Row;
+with_id(Row, Column) -> maps:merge(#{<<"id">> => maps:get(Column, Row, null)}, Row).
+
+%% A user as Studio and the Admin Console know them, by `id`: an app may have it as an atom, or as a token's `sub`
+-spec with_id(map()) -> map().
+with_id(#{<<"id">> := _} = User) -> User;
+with_id(#{id := Id} = User) -> (maps:remove(id, User))#{<<"id">> => Id};
+with_id(#{<<"sub">> := Id} = User) -> User#{<<"id">> => Id};
+with_id(User) -> User.
+
+without_secrets(Row) -> maps:filter(fun(K, _) -> not secret_key(K) end, Row).
+
+%% The account with this id (or, when it is `null`, this email address), wherever accounts/1 gets them, or the one the
+%% user loader knows. `undefined` when there is none: nobody is made up from what was asked for.
+find_account(Id, Email) ->
+    Known = case lyn_state:get_global(auth, accounts_resolver) of
+        Fun when is_function(Fun, 1) -> [A || A <- accounts(1000000), is_account(A, Id, Email)];
+        _ -> [without_secrets(R) || R <- account_rows(Id, Email)]
+    end,
+    case Known of
+        [Account | _] -> Account;
+        [] when Id =:= null -> undefined;
+        [] -> find_user(Id)
+    end.
+
+is_account(Account, null, Email) ->
+    case maps:get(<<"email">>, Account, null) of
+        E when is_binary(E) -> string:lowercase(E) =:= string:lowercase(Email);
+        _ -> false
+    end;
+is_account(Account, Id, _) -> lyn_dev_json:same_id(maps:get(<<"id">>, Account, null), Id).
+
+%% (as text on both sides: SQLite would take '7x' for the number 7)
+account_rows(Id, Email) ->
+    case has_users() of
+        false -> [];
+        true ->
+            {Column, Quoted} = id_column(),
+            Emails = [N || #{<<"name">> := N} <- lyn_db:columns(<<"users">>), string:lowercase(N) =:= <<"email">>],
+            Found = case Id of
+                null when Emails =:= [] -> [];
+                null -> lyn_db:query(<<"SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1">>, [Email]);
+                _ ->
+                    Value = case Id of N when is_integer(N) -> integer_to_binary(N); _ -> Id end,
+                    lyn_db:query(<<"SELECT * FROM users WHERE CAST(", Quoted/binary, " AS TEXT) = ? LIMIT 1">>, [Value])
+            end,
+            [with_id(R, Column) || R <- Found]
+    end.
+
+secret_key(K) ->
+    re:run(to_bin(K), <<"pass(word|wd)?|secret|token|api_?key|_hash$|^hash$|salt|two_factor|otp">>, [caseless]) =/= nomatch.
+
+%% While impersonating: the id of who started it
+impersonator_id() ->
+    case maps:get(<<"_impersonator">>, lyn_state:get_req(session_data, #{}), undefined) of
+        #{<<"id">> := Id} -> Id;
+        _ -> null
+    end.
 
 %% The user with this id as the app knows them now; needs set_user_loader/1
 find_user(Id) ->
@@ -291,7 +410,7 @@ load_user(Who) ->
                 _ -> undefined
             catch
                 Class:Reason ->
-                    logger:error("lyn_auth: the user loader failed, so the request has no user: ~p:~p", [Class, Reason]),
+                    logger:error("lyn_auth: the user loader failed, so the request has no user: ~ts", [lyn_mask:reason(Class, Reason)]),
                     undefined
             end;
         _ -> Who
@@ -419,7 +538,7 @@ resolve_user(Session, Req, Cfg) ->
             case lyn_request:header(Req, <<"authorization">>, <<>>) of
                 <<"Bearer ", Tok/binary>> ->
                     Key = lyn_config:key_for(Cfg, <<"access-token">>),
-                    case verify_token(string:trim(Tok), Key, #{typ => <<"access">>}) of
+                    case verify_token(lyn_bytes:trim(Tok), Key, #{typ => <<"access">>}) of
                         {ok, #{<<"sub">> := Sub} = Claims} when Sub =/= null -> load_user(Claims#{<<"id">> => Sub});
                         _ -> undefined
                     end;
@@ -448,7 +567,7 @@ is_hex(Bin) ->
     lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end, binary_to_list(Bin)).
 
 session_dir(Cfg) ->
-    binary_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.session_dir)).
+    unicode:characters_to_list(lyn_config:resolve_path(Cfg, Cfg#lyn_config.session_dir)).
 
 session_file_path(Sid, Cfg) ->
     filename:join(session_dir(Cfg), binary_to_list(Sid) ++ ".json").

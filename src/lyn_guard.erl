@@ -80,7 +80,7 @@ check_rate_limit(#{max := Max} = RL, Fqn, #lyn_req{remote_ip = Ip, user = User})
     Win = maps:get(window, RL, 60),
     Who = case maps:get(by, RL, ip) of
         user when is_map(User) -> <<"u:", (to_bin(maps:get(<<"id">>, User, maps:get(id, User, Ip))))/binary>>;
-        _ -> <<"ip:", Ip/binary>>
+        _ -> <<"ip:", (lyn_rate_limit:visitor(Ip))/binary>>
     end,
     case lyn_rate_limit:check(<<"fn:", Fqn/binary, ":", Who/binary>>, Max, Win) of
         {ok, _} -> ok;

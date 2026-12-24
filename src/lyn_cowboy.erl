@@ -15,13 +15,14 @@
 ]).
 
 %% Cowboy handler callback (`cowboy_handler`)
-init(CowboyReq0, State) ->
+init(CowboyReq0, #{project := #{config := Cfg}} = State) ->
+    lyn_activity:keep_in(Cfg),
     case read_cowboy_body(CowboyReq0, <<>>) of
         {ok, Body, CowboyReq1} -> answer(Body, CowboyReq1, State);
         {too_large, CowboyReq1} -> {ok, cowboy_req:reply(413, #{}, <<"Payload Too Large">>, CowboyReq1), State}
     end.
 
-answer(Body, CowboyReq0, #{project := Project0} = State) ->
+answer(Body, CowboyReq0, #{project := Project} = State) ->
     Method = cowboy_req:method(CowboyReq0),
     Path = cowboy_req:path(CowboyReq0),
     Qs = cowboy_req:qs(CowboyReq0),
@@ -36,9 +37,8 @@ answer(Body, CowboyReq0, #{project := Project0} = State) ->
         scheme => cowboy_req:scheme(CowboyReq0),
         remote_ip => list_to_binary(inet:ntoa(PeerIp))
     }),
-    Project = lyn_project:reload_if_changed(Project0),
     #lyn_res{status = Status, headers = Hdrs0, cookies = Cookies, body = RespBody} =
-        without_stream(lyn_http_app:handle(Req, Project)),
+        without_stream(lyn_http_app:answer(Req, Project)),
     %% Cowboy writes a list of cookies as one header line each
     Hdrs1 = case Cookies of
         [] -> Hdrs0;
@@ -60,7 +60,8 @@ read_cowboy_body(Req0, Acc) ->
     end.
 
 %% Elli handler helper
-handle_elli(ElliReq, Project0) ->
+handle_elli(ElliReq, #{config := Cfg} = Project) ->
+    lyn_activity:keep_in(Cfg),
     Method = elli_request:method(ElliReq),
     RawPath = elli_request:raw_path(ElliReq),
     Headers = elli_request:headers(ElliReq),
@@ -70,17 +71,17 @@ handle_elli(ElliReq, Project0) ->
         path => RawPath,
         headers => Headers,
         body => Body,
+        scheme => elli_scheme(ElliReq),
         remote_ip => elli_peer(ElliReq, Headers)
     }),
-    Project = lyn_project:reload_if_changed(Project0),
     #lyn_res{status = Status, headers = Hdrs, cookies = Cookies, body = RespBody} =
-        without_stream(lyn_http_app:handle(Req, Project)),
+        without_stream(lyn_http_app:answer(Req, Project)),
     OutHdrs = [{K, V} || {K, V} <- maps:to_list(Hdrs)] ++ [{<<"set-cookie">>, C} || C <- Cookies],
     {Status, OutHdrs, RespBody}.
 
 %% The address that connected, from the connection itself. Elli's own `peer/1` believes X-Forwarded-For in some
 %% versions, which anyone can send: it is asked only when the connection can't be, and not when a header names an
-%% address. One that it can't tell is 0.0.0.0, which keeps Studio shut and rate limits shared.
+%% address in any spelling. An address it can't tell is 0.0.0.0, which keeps Studio shut and rate limits shared.
 elli_peer(ElliReq, Headers) ->
     case socket_peer(ElliReq) of
         {ok, Ip} -> Ip;
@@ -92,11 +93,17 @@ elli_peer(ElliReq, Headers) ->
             end
     end.
 
+socket(ElliReq) -> try proplists:get_value(socket, elli_request:to_proplist(ElliReq)) catch _:_ -> undefined end.
+
+%% (a page's own calls and its session's cookie depend on it)
+elli_scheme(ElliReq) -> case socket(ElliReq) of {ssl, _} -> <<"https">>; _ -> <<"http">> end.
+
 socket_peer(ElliReq) ->
     try
-        Peer = case proplists:get_value(socket, elli_request:to_proplist(ElliReq)) of
+        Peer = case socket(ElliReq) of
             {plain, S} -> inet:peername(S);
-            {ssl, S} -> ssl:peername(S)
+            {ssl, S} -> ssl:peername(S);
+            S when is_port(S) -> inet:peername(S)
         end,
         {ok, {Address, _}} = Peer,
         {ok, list_to_binary(inet:ntoa(Address))}

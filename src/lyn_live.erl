@@ -14,7 +14,7 @@
 -export([
     start_link/0,
     publish/2,
-    latest_cursor/0,
+    latest_cursor/0, page_starts/0, page_cursor/0,
     events_since/2,
     subscribe/2,
     unsubscribe/1,
@@ -24,6 +24,7 @@
     sign_grant/1,
     allow_channel/2,
     may_listen/4,
+    overview/1, registered/1, pattern/1,
     init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2
 ]).
 
@@ -44,6 +45,13 @@ publish(Channel0, Payload) ->
 latest_cursor() ->
     ensure_started(),
     gen_server:call(?MODULE, latest_cursor).
+
+%% The number that all live values of a page start from is taken before any of its code runs. Taken after a value was read,
+%% it would leave out a change in between, and nothing would ever tell the page of it.
+page_starts() -> lyn_state:put_req(live_from, latest_cursor()), ok.
+
+page_cursor() ->
+    case lyn_state:get_req(live_from) of undefined -> latest_cursor(); Cursor -> Cursor end.
 
 events_since(Channels, Since) ->
     ensure_started(),
@@ -84,6 +92,36 @@ sign_grant(Channels) ->
     lyn_auth:sign_token(#{<<"ch">> => [to_bin(C) || C <- Channels], <<"u">> => user_key(lyn_auth:user())},
         lyn_config:key_for(lyn_auth:current_config(), <<"live">>), #{typ => <<"live">>, ttl => ?GRANT_TTL}).
 
+%% For Lyn Studio: the channels there are and the newest events, at most `Limit` of them. Reading changes nothing.
+%% #{transport, channels := [{Name, Pattern, Streams}], events := [Event]}: the app's own channels first, by name, then
+%% those of the newest events and those that somebody listens to.
+-spec overview(#{events := pos_integer(), channels := pos_integer()}) -> map().
+overview(#{events := MaxEvents, channels := MaxChannels}) ->
+    ensure_started(),
+    {Events, Seen, Subs} = gen_server:call(?MODULE, {overview, MaxEvents}),
+    Own = lists:sort([C || {C, _} <- lyn_state:list_global(live_channels)]),
+    Listened = lists:usort(lists:append(Subs)),
+    Others = uniq(Seen ++ Listened, maps:from_keys(Own, true)),
+    #{
+        transport => case mercure() of undefined -> <<"memory">>; _ -> <<"mercure">> end,
+        channels => [{C, pattern(C), length([S || S <- Subs, lists:any(fun(L) -> matches(C, L) end, S)])}
+                     || C <- lists:sublist(Own ++ Others, MaxChannels)],
+        events => Events
+    }.
+
+%% Each once, in the order they come
+uniq([], _) -> [];
+uniq([C | Rest], Seen) when is_map_key(C, Seen) -> uniq(Rest, Seen);
+uniq([C | Rest], Seen) -> [C | uniq(Rest, Seen#{C => true})].
+
+%% Does the name stand for many channels (`orders:*`)?
+-spec pattern(binary()) -> boolean().
+pattern(Channel) -> Channel =/= <<>> andalso binary:last(Channel) =:= $*.
+
+%% Did the app open this channel with allow_channel/2?
+-spec registered(binary()) -> boolean().
+registered(Channel) -> lists:any(fun({Pattern, _}) -> matches(Pattern, Channel) end, lyn_state:list_global(live_channels)).
+
 %% `Fun(User, Channel)` must answer `true` for who may listen; `Channel` may end in `*` (`orders:*`)
 allow_channel(Channel, Fun) when is_function(Fun, 2) ->
     lyn_state:put_global(live_channels, to_bin(Channel), Fun),
@@ -120,7 +158,7 @@ matches(Pattern, Channel) ->
     end.
 
 list_param(Key, Q) ->
-    [C || C0 <- binary:split(maps:get(Key, Q, <<>>), <<",">>, [global, trim_all]), C <- [string:trim(C0)], C =/= <<>>].
+    [C || C0 <- binary:split(maps:get(Key, Q, <<>>), <<",">>, [global, trim_all]), C <- [lyn_bytes:trim(C0)], C =/= <<>>].
 
 handle_http(#lyn_req{query = Q, user = User} = Req, Cfg) ->
     Asked = lists:usort(list_param(<<"channels">>, Q)),
@@ -129,7 +167,7 @@ handle_http(#lyn_req{query = Q, user = User} = Req, Cfg) ->
     %% Channels whose grant has run out, or was another user's, fall away; the others go on
     Channels = case TooMany of true -> []; false -> [C || C <- Asked, may_listen(C, Grants, User, Cfg)] end,
     Since = try binary_to_integer(maps:get(<<"since">>, Q, <<"0">>)) catch _:_ -> 0 end,
-    Accept = string:lowercase(to_bin(lyn_request:header(Req, <<"accept">>, <<>>))),
+    Accept = lyn_bytes:lowercase(to_bin(lyn_request:header(Req, <<"accept">>, <<>>))),
     WantsSse = binary:match(Accept, <<"text/event-stream">>) =/= nomatch orelse maps:get(<<"stream">>, Q, <<>>) =:= <<"1">>,
     case lyn_origin:cross_site(Req) of
         true -> lyn_origin:refuse();
@@ -151,7 +189,9 @@ handle_http(#lyn_req{query = Q, user = User} = Req, Cfg) ->
 sse_loop(Sock, Channels, Since) ->
     subscribe(self(), Channels),
     try
-        %% Flush missed events since cursor immediately
+        %% Flush missed events since cursor immediately. (The number before them: what comes while they are read is sent
+        %% after it, and a browser that has lost the connection by then asks for it again.)
+        Latest = latest_cursor(),
         Missed = events_since(Channels, Since),
         lists:foreach(
             fun(Ev) ->
@@ -159,7 +199,7 @@ sse_loop(Sock, Channels, Since) ->
             end,
             Missed
         ),
-        _ = lyn_http_server:sse_send(Sock, <<"connected">>, lyn_json:encode(#{<<"cursor">> => latest_cursor()})),
+        _ = lyn_http_server:sse_send(Sock, <<"connected">>, lyn_json:encode(#{<<"cursor">> => Latest})),
         sse_wait(Sock)
     after
         unsubscribe(self())
@@ -181,7 +221,8 @@ sse_wait(Sock) ->
 
 init([]) ->
     %% Numbers go on from the clock, so that after a restart they are still higher than what browsers have seen
-    {ok, #{cursor => erlang:system_time(millisecond), events => [], subs => #{}}}.
+    Start = erlang:system_time(millisecond),
+    {ok, #{cursor => Start, dropped => Start, events => [], subs => #{}}}.
 
 handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, subs := Subs} = State) ->
     C = C0 + 1,
@@ -191,7 +232,7 @@ handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, s
         <<"payload">> => Payload,
         <<"ts">> => erlang:system_time(millisecond)
     },
-    Evs1 = lists:sublist([Ev | Evs], ?MAX_EVENTS),
+    {Evs1, Old} = lists:split(min(?MAX_EVENTS, length(Evs) + 1), [Ev | Evs]),
     maps:foreach(
         fun(Pid, Chans) ->
             case lists:member(Channel, Chans) of
@@ -201,11 +242,18 @@ handle_call({publish, Channel, Payload}, _From, #{cursor := C0, events := Evs, s
         end,
         Subs
     ),
-    {reply, C, State#{cursor => C, events => Evs1}};
+    Dropped = case Old of [#{<<"id">> := Last} | _] -> Last; [] -> maps:get(dropped, State) end,
+    {reply, C, State#{cursor => C, events => Evs1, dropped => Dropped}};
+handle_call({overview, Max}, _From, #{events := Evs, subs := Subs} = State) ->
+    {reply, {lists:sublist(Evs, Max), uniq([C || #{<<"channel">> := C} <- Evs], #{}), maps:values(Subs)}, State};
 handle_call(latest_cursor, _From, #{cursor := C} = State) ->
     {reply, C, State};
-handle_call({events_since, Channels, Since}, _From, #{events := Evs} = State) ->
-    Matched = lists:reverse([
+handle_call({events_since, Channels, Since}, _From, #{events := Evs, dropped := Dropped} = State) ->
+    %% A page that has seen less than what is kept here (it slept, or the server was started again) can't be told what it
+    %% missed, only that there may be something: each of its channels changed, without a value.
+    Unknown = [#{<<"id">> => Dropped, <<"channel">> => Ch, <<"payload">> => null, <<"ts">> => Dropped}
+               || Since > 0, Since < Dropped, Ch <- Channels],
+    Matched = Unknown ++ lists:reverse([
         E || #{<<"id">> := Cur, <<"channel">> := Ch} = E <- Evs,
              Cur > Since,
              lists:member(Ch, Channels)
@@ -231,14 +279,17 @@ ensure_started() ->
         _ -> ok
     end.
 
-maybe_publish_mercure(Channel, Payload) ->
+mercure() ->
     case lyn_project:current() of
-        #{config := #lyn_config{mercure_url = Url, mercure_jwt = Jwt}} when Url =/= undefined ->
+        #{config := #lyn_config{mercure_url = Url, mercure_jwt = Jwt}} when Url =/= undefined -> {Url, Jwt};
+        _ -> undefined
+    end.
+
+maybe_publish_mercure(Channel, Payload) ->
+    case mercure() of
+        {Url, Jwt} ->
             spawn(fun() ->
-                Body = list_to_binary(uri_string:compose_query([
-                    {"topic", binary_to_list(Channel)},
-                    {"data", binary_to_list(lyn_json:encode(Payload))}
-                ])),
+                Body = uri_string:compose_query([{<<"topic">>, Channel}, {<<"data">>, lyn_json:encode(Payload)}]),
                 Hdrs0 = #{<<"content-type">> => <<"application/x-www-form-urlencoded">>},
                 Hdrs = case Jwt of
                     undefined -> Hdrs0;
@@ -247,7 +298,7 @@ maybe_publish_mercure(Channel, Payload) ->
                 _ = lyn_outbound:request(post, Url, Hdrs, Body, #{allow_private => true})
             end),
             ok;
-        _ ->
+        undefined ->
             ok
     end.
 

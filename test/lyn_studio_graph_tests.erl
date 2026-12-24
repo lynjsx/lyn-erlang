@@ -81,15 +81,35 @@ studio_has_the_graph_test() ->
     Client = lyn_test:new(<<"examples/board">>),
     Page = lyn_test:get(Client, <<"/_lyn/studio">>),
     ok = lyn_test:assert_status(Page, 200),
-    ok = lyn_test:assert_see(Page, <<"data-t=\"graph\"">>),
-    ok = lyn_test:assert_see(Page, <<"window.LynGraph">>),
-    %% Text outside ASCII is written as entities: in a binary it would break the link around the tabs
-    ok = lyn_test:assert_see(Page, <<"&larr; Back to App</a></header>">>),
+    ok = lyn_test:assert_see(Page, <<"data-tab=\"graph\"">>),
+    ok = lyn_test:assert_see(Page, <<"LynGraph.mount">>),
+    %% Text outside ASCII arrives as UTF-8, as written in the shared page
+    ok = lyn_test:assert_see(Page, <<"\x{2190}"/utf8>>),
     %% The view is the same file in every port
-    {ok, Js} = file:read_file("priv/studio-graph.js"),
+    {ok, Js} = file:read_file("priv/ui/studio-graph.js"),
     ok = lyn_test:assert_see(Page, Js),
     Api = lyn_test:get(Client, <<"/_lyn/studio/api/graph">>),
     ok = lyn_test:assert_status(Api, 200),
     #{<<"components">> := [_ | _], <<"contexts">> := _, <<"problems">> := []} = maps:get(json, Api),
     %% Only on this computer, as the rest of Studio
     ok = lyn_test:assert_status(lyn_test:get(Client, <<"/_lyn/studio/api/graph">>, #{remote_ip => <<"203.0.113.5">>}), 403).
+
+%% A project in a folder with letters that aren't ASCII: files are named as they are in the project, here and in Access
+%% Control
+folder_with_other_letters_test() ->
+    {ok, _} = application:ensure_all_started(lyn),
+    Dir = lyn_test:tmp_dir("grafů ž"),
+    Page = filename:join([Dir, "ui", "pages", "přehled.lyne"]),
+    ok = filelib:ensure_dir(Page),
+    ok = file:write_file(filename:join(Dir, "lyn.json"), <<"{}">>),
+    ok = file:write_file(Page, <<"-module(g_prehled).\n-page(\"/p\").\nprehled() -> <main><p permission=\"reports.see\">x</p></main>.\n">>),
+    try
+        #{project := #{config := Cfg} = Project} = lyn_test:new(Dir),
+        #{<<"components">> := Cs} = lyn_json:decode(lyn_json:encode(lyn_graph:build(Cfg))),
+        ?assertEqual([<<"ui/pages/přehled.lyne"/utf8>>], [F || #{<<"file">> := F} <- Cs]),
+        Permissions = lyn_rbac:discover(Project),
+        ?assertEqual([<<"ui/pages/přehled.lyne"/utf8>>], [F || #{<<"key">> := <<"reports.see">>, <<"sources">> := Src} <- Permissions, #{<<"file">> := F} <- Src])
+    after
+        lyn_state:clear_req(),
+        file:del_dir_r(Dir)
+    end.

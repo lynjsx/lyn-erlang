@@ -198,6 +198,56 @@ assignments_in_try_test() ->
     ">>),
     ?assertEqual([<<"got 7">>, <<"failed">>], Said).
 
+%% An attribute's text keeps its backslashes, on the server and in the browser; comments in markup are nothing, whatever
+%% they hold, and a line of text may start like an attribute of the module
+texts_and_comments_test() ->
+    application:ensure_all_started(lyn),
+    Field = <<"<input pattern=\"\\d+\" title=\"a\\nb, \\\"c\\\"\" />">>,
+    Src = <<"%% it's a comment above the module\n"
+            "-module(test_plain_texts). %% it's one behind it\n"
+            "%% and \"one\" below\n"
+            "-page(\"/plain-texts\").\n"
+            "plain_texts(\n"
+            "    Props %% it's (what the caller gives)\n"
+            ") ->\n"
+            "    Open = state(maps:get(<<\"open\">>, Props, false)),\n"
+            "    <main>{/* it's a \"comment */}{%% it's one\n%% as well\n}\n"
+            "-import(tea).\n"
+            "        ", Field/binary, "<button onClick={fun() -> Open := true end}>open</button>\n"
+            "        {case Open of true -> <i>{/* don't */}", Field/binary, "</i>; false -> <<>> end}</main>.\n">>,
+    _ = lyn_file_compiler:compile_and_load(Src, #{file => <<"plain_texts.lyne">>}),
+    lyn_component_registry:reset_page_usage(),
+    Rendered = iolist_to_binary(lyn_html:render_children(test_plain_texts:plain_texts(#{}))),
+    ?assertMatch({_, _}, binary:match(Rendered, <<"-import(tea).">>)),
+    ?assertEqual(nomatch, binary:match(Rendered, <<"it's">>)),
+    Doc = <<"<!DOCTYPE html><html><body>", Rendered/binary, "<script data-lyn-components>", (lyn_component_registry:page_js(#{}))/binary, "</script></body></html>">>,
+    {ok, #{<<"result">> := Seen}} = lyn_test:browser_eval(Doc, <<"
+        document.querySelector('button').click();
+        await flush();
+        return [...document.querySelectorAll('input')].map((i) => [i.getAttribute('pattern'), i.getAttribute('title')]);
+    ">>),
+    Texts = [<<"\\d+">>, <<"a\\nb, \"c\"">>],
+    ?assertEqual([Texts, Texts], Seen),
+    ?assertThrow({lyn_compile_error, #{message := <<"The value of title={...} is empty">>}},
+                 lyn_jsx_parser:extract(<<"a() -> <p title={%% none\n}>x</p>.">>, <<"empty.lyne">>)).
+
+%% `&amp;` is a `&` between tags and in quotes, as in HTML; a name that isn't known stays as written
+names_of_characters_test() ->
+    {_, #{0 := #{attrs := [#{value := Title}], children := [#{value := Text}]}}} =
+        lyn_jsx_parser:extract(<<"a() -> <p title='a &amp; b &quot;&#8364;&#x20ac;&nope;'>&copy; x &amp;lt; &#0;&#55296; & y</p>.">>, <<"names.lyne">>),
+    ?assertEqual({<<"a & b \"€€&nope;"/utf8>>, <<"© x &lt; &#0;&#55296; & y"/utf8>>}, {Title, Text}).
+
+%% The order of a map's keys that both sides have, also in what is written as JSON
+order_of_keys_test() ->
+    M = #{b => 1, <<"a">> => 2, 10 => 3, <<"9">> => 4, <<"-3">> => 5, <<"007">> => 6, 1.5 => 7},
+    ?assertEqual([<<"-3">>, <<"9">>, 10, <<"007">>, 1.5, <<"a">>, b], lyn_maps:keys(M)),
+    ?assertEqual([5, 4, 3, 6, 7, 2, 1], lyn_maps:values(M)),
+    ?assertEqual(<<"{\"-3\":5,\"9\":4,\"10\":3,\"007\":6,\"1.5\":7,\"a\":2,\"b\":1}">>, lyn_json:encode(M)),
+    ?assertEqual(lyn_maps:values(M), lists:reverse(lyn_maps:fold(fun(_, V, A) -> [V | A] end, [], M))),
+    ?assertEqual(1, lyn_maps:fold(fun(_, V, A) -> V + A end, 0, maps:iterator(#{x => 1}))),
+    ?assertError({badmap, []}, lyn_maps:keys([])),
+    ?assertError({badmap, x}, lyn_maps:to_list(x)).
+
 %% Text outside ASCII needs no /utf8, alone, beside other segments and in patterns, and both sides show the same
 text_is_utf8_test() ->
     application:ensure_all_started(lyn),

@@ -493,7 +493,11 @@ emit_expr({map, _, Assocs}, Env) ->
 emit_expr({map, _, Base, Assocs}, Env) ->
     BaseJs = emit_expr(Base, Env),
     PatchJs = emit_map_literal(Assocs, Env),
-    <<"__pe.php.erl_map_update(", BaseJs/binary, ", ", PatchJs/binary, ")">>;
+    Exact = case [map_key(K, Env) || {map_field_exact, _, K, _} <- Assocs] of
+        [] -> <<>>;
+        Keys -> [<<", [">>, lists:join(<<", ">>, [K || {_, K, _} <- Keys]), <<"]">>]
+    end,
+    iolist_to_binary([<<"__pe.php.erl_map_update(">>, BaseJs, <<", ">>, PatchJs, Exact, <<")">>]);
 emit_expr({op, _, Op, E}, Env) ->
     EJs = emit_expr(E, Env),
     case Op of
@@ -1105,19 +1109,32 @@ emit_guard({op, _, 'not', A}, Env) ->
 emit_guard(G, Env) ->
     <<"(", (emit_expr(G, Env))/binary, " === true)">>.
 
+%% The keys in the order the browser has them in all maps (runtime/erlang.js, keyCmp), when they are known here
 emit_map_literal(Assocs, Env) ->
-    Pairs = lists:map(
-        fun({_, _, K, V}) ->
-            KJs = case K of
-                {atom, _, A} -> lyn_json:encode(atom_to_binary(A, utf8));
-                {bin, _, [{bin_element, _, {string, _, S}, default, default}]} -> lyn_json:encode(unicode:characters_to_binary(S));
-                _ -> <<"[", (emit_expr(K, Env))/binary, "]">>
-            end,
-            <<KJs/binary, ": ", (emit_expr(V, Env))/binary>>
-        end,
-        Assocs
-    ),
-    <<"({", (iolist_to_binary(lists:join(<<", ">>, Pairs)))/binary, "})">>.
+    Fields = [{map_key(K, Env), emit_expr(V, Env)} || {_, _, K, V} <- Assocs],
+    Known = lists:all(fun({{Name, _, _}, _}) -> Name =/= unknown end, Fields),
+    Pairs = [<<Prop/binary, ": ", V/binary>> || {{_, _, Prop}, V} <- case Known of
+        true -> [{K, V} || {_, {K, V}} <- lyn_maps:to_list(maps:from_list([{element(1, K), {K, V}} || {K, V} <- Fields]))];
+        false -> Fields
+    end],
+    Literal = <<"({", (iolist_to_binary(lists:join(<<", ">>, Pairs)))/binary, "})">>,
+    case Known orelse length(Fields) =:= 1 of
+        true -> Literal;
+        false -> <<"__pe.php.erl_map_update({}, ", Literal/binary, ")">>
+    end.
+
+%% A key's text when it is written out, its JavaScript, and that as a property
+map_key({atom, _, A}, _Env) -> known_key(atom_to_binary(A, utf8));
+map_key({bin, _, [{bin_element, _, {string, _, S}, default, default}]}, _Env) -> known_key(unicode:characters_to_binary(S));
+map_key({bin, _, []}, _Env) -> known_key(<<>>);
+map_key({integer, _, N}, _Env) -> known_key(integer_to_binary(N));
+map_key(K, Env) ->
+    Js = emit_expr(K, Env),
+    {unknown, Js, <<"[", Js/binary, "]">>}.
+
+known_key(Name) ->
+    Js = lyn_json:encode(Name),
+    {Name, Js, Js}.
 
 proper_list({nil, _}, Acc) -> {proper, lists:reverse(Acc)};
 proper_list({cons, _, H, T}, Acc) -> proper_list(T, [H | Acc]);

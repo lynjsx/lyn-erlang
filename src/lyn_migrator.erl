@@ -2,17 +2,19 @@
 
 %% Migration runner supporting both module/map migrations and SQL/Erlang migration files:
 %%   migrate/1, rollback/1, rollback/2, status/1, fresh/1.
+%% On another connection than the default one: migrate/2, rollback/3.
 
 -export([
     ensure_table/0,
-    migrate/1,
-    rollback/1, rollback/2,
-    status/1,
+    migrate/1, migrate/2,
+    rollback/1, rollback/2, rollback/3,
+    status/1, ran/1, names/1, portable/1, file_name/1,
     fresh/1
 ]).
 
-ensure_table() ->
-    lyn_db:exec_raw(
+ensure_table() -> ensure_table(default).
+ensure_table(Conn) ->
+    lyn_db:exec_raw(Conn,
         <<"CREATE TABLE IF NOT EXISTS lyn_migrations ("
           "id INTEGER PRIMARY KEY AUTOINCREMENT, "
           "name TEXT NOT NULL UNIQUE, "
@@ -21,46 +23,84 @@ ensure_table() ->
     ).
 
 %% Migrations can be a directory path (binary/string) or a list of #{name, up, down} maps
-migrate(DirOrList) ->
-    ensure_table(),
+%% One run at a time in this app: two at once (two Studio tabs) would both apply the same file. For a run in another
+%% process (`lyne db:migrate`), each migration is looked up again once its transaction has the database.
+migrate(DirOrList) -> migrate(default, DirOrList).
+
+%% ...on another connection: a folder of `.sql` files only (portable/1). One written in Erlang calls lyn_db itself, which
+%% is the default connection; making another one stand in for it would send other requests there too.
+migrate(Conn, DirOrList) ->
+    locked(fun() -> do_migrate(Conn, loadable(Conn, DirOrList)) end).
+
+locked(Fun) ->
+    global:trans({?MODULE, self()}, Fun, [node()]).
+
+loadable(default, DirOrList) -> DirOrList;
+loadable(_, Dir) ->
+    portable(Dir) orelse error(default_connection_only),
+    Dir.
+
+%% Can these migrations run on another connection than the default one?
+-spec portable(term()) -> boolean().
+portable([M | _]) when is_map(M) -> false;
+portable(Dir) -> filelib:wildcard(filename:join(unicode:characters_to_list(Dir), "*.erl")) =:= [].
+
+do_migrate(Conn, DirOrList) ->
+    ensure_table(Conn),
     Migs = load_migrations(DirOrList),
-    Ran = ran_names(),
+    Ran = [maps:get(<<"name">>, R) || R <- ran(Conn)],
     Pending = [M || #{name := N} = M <- Migs, not lists:member(N, Ran)],
-    Batch = next_batch(),
-    Applied = lists:map(
-        fun(#{name := Name, up := UpFun}) ->
-            lyn_db:transaction(fun() ->
-                UpFun(),
-                lyn_db:execute(<<"INSERT INTO lyn_migrations (name, batch) VALUES (?, ?)">>, [Name, Batch])
-            end),
-            Name
+    Batch = next_batch(Conn),
+    Applied = lists:filter(
+        fun(#{name := Name} = M) ->
+            named(Name, fun() -> lyn_db:transaction(Conn, fun() ->
+                case lyn_db:query(Conn, <<"SELECT id FROM lyn_migrations WHERE name = ?">>, [Name]) of
+                    [] ->
+                        run(Conn, up, M),
+                        lyn_db:execute(Conn, <<"INSERT INTO lyn_migrations (name, batch) VALUES (?, ?)">>, [Name, Batch]),
+                        true;
+                    _ -> false
+                end
+            end) end)
         end,
         Pending
     ),
-    #{batch => Batch, applied => Applied}.
+    #{batch => Batch, applied => [N || #{name := N} <- Applied]}.
+
+%% An error of a migration says which one it was
+named(Name, Fun) ->
+    try Fun()
+    catch Class:Reason:Stack -> erlang:raise(error, {migration_failed, Name, Class, Reason}, Stack)
+    end.
+
+%% (a `.sql` file's statements name the connection; an Erlang function is only ever run for the default one)
+run(Conn, up, #{up_sql := Sql}) -> lyn_db:exec_raw(Conn, Sql);
+run(Conn, down, #{down_sql := Sql}) -> string:trim(Sql) =:= <<>> orelse lyn_db:exec_raw(Conn, Sql);
+run(default, up, #{up := Up}) -> Up();
+run(default, down, #{down := Down}) when is_function(Down, 0) -> Down();
+run(default, down, _) -> ok.
 
 rollback(DirOrList) ->
     rollback(DirOrList, 1).
 
-rollback(DirOrList, Steps) ->
-    ensure_table(),
+rollback(DirOrList, Steps) -> rollback(default, DirOrList, Steps).
+
+rollback(Conn, DirOrList, Steps) ->
+    locked(fun() -> do_rollback(Conn, loadable(Conn, DirOrList), Steps) end).
+
+do_rollback(Conn, DirOrList, Steps) ->
     Migs = load_migrations(DirOrList),
     ByName = maps:from_list([{maps:get(name, M), M} || M <- Migs]),
-    Batches = [maps:get(<<"batch">>, R) || R <- lyn_db:query(<<"SELECT DISTINCT batch FROM lyn_migrations ORDER BY batch DESC LIMIT ?">>, [Steps])],
+    Batches = lists:sublist(lists:reverse(lists:usort([maps:get(<<"batch">>, R) || R <- ran(Conn)])), Steps),
     Rolled = lists:flatmap(
         fun(B) ->
-            Rows = lyn_db:query(<<"SELECT name FROM lyn_migrations WHERE batch = ? ORDER BY id DESC">>, [B]),
+            Rows = lyn_db:query(Conn, <<"SELECT name FROM lyn_migrations WHERE batch = ? ORDER BY id DESC">>, [B]),
             lists:map(
                 fun(#{<<"name">> := Name}) ->
-                    case maps:find(Name, ByName) of
-                        {ok, #{down := DownFun}} when is_function(DownFun, 0) ->
-                            lyn_db:transaction(fun() ->
-                                DownFun(),
-                                lyn_db:execute(<<"DELETE FROM lyn_migrations WHERE name = ?">>, [Name])
-                            end);
-                        _ ->
-                            lyn_db:execute(<<"DELETE FROM lyn_migrations WHERE name = ?">>, [Name])
-                    end,
+                    named(Name, fun() -> lyn_db:transaction(Conn, fun() ->
+                        run(Conn, down, maps:get(Name, ByName, #{down_sql => <<>>})),
+                        lyn_db:execute(Conn, <<"DELETE FROM lyn_migrations WHERE name = ?">>, [Name])
+                    end) end),
                     Name
                 end,
                 Rows
@@ -70,13 +110,10 @@ rollback(DirOrList, Steps) ->
     ),
     #{rolled_back => Rolled}.
 
+%% Looks only: without a table of migrations, none has run
 status(DirOrList) ->
-    ensure_table(),
     Migs = load_migrations(DirOrList),
-    RanMap = maps:from_list([
-        {maps:get(<<"name">>, R), maps:get(<<"batch">>, R)}
-        || R <- lyn_db:query(<<"SELECT name, batch FROM lyn_migrations ORDER BY id">>)
-    ]),
+    RanMap = maps:from_list([{maps:get(<<"name">>, R), maps:get(<<"batch">>, R)} || R <- ran(default)]),
     [
         #{
             name => Name,
@@ -86,16 +123,36 @@ status(DirOrList) ->
         || #{name := Name} <- Migs
     ].
 
+%% The migrations that have run on a connection, in order: #{name, batch, ran_at}. Makes no table.
+-spec ran(term()) -> [map()].
+ran(Conn) ->
+    case lyn_db:query(Conn, <<"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lyn_migrations'">>, []) of
+        [] -> [];
+        _ -> lyn_db:query(Conn, <<"SELECT name, batch, ran_at FROM lyn_migrations ORDER BY id">>, [])
+    end.
+
+%% The file of a new migration: they run in the order of their names, so all are called after the time in the same way
+-spec file_name(iodata()) -> string().
+file_name(Name) ->
+    {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
+    lists:flatten(io_lib:format("~4..0B_~2..0B_~2..0B_~2..0B~2..0B~2..0B_~ts.sql", [Y, Mo, D, H, Mi, S, Name])).
+
+%% The names of a folder's migrations, in order, without compiling or reading them
+-spec names(binary() | string()) -> [binary()].
+names(Dir) ->
+    lists:sort([unicode:characters_to_binary(filename:basename(F)) || E <- ["*.sql", "*.erl"],
+                                                                      F <- filelib:wildcard(filename:join(unicode:characters_to_list(Dir), E))]).
+
 fresh(DirOrList) ->
-    lists:foreach(fun(T) -> lyn_schema:drop_table_if_exists(T) end, lyn_db:tables()),
+    %% (in whatever order they point at each other)
+    lyn_db:exec_raw(<<"PRAGMA foreign_keys = OFF">>),
+    try lists:foreach(fun(T) -> lyn_schema:drop_table_if_exists(T) end, lyn_db:tables())
+    after lyn_db:exec_raw(<<"PRAGMA foreign_keys = ON">>) end,
     migrate(DirOrList).
 
-ran_names() ->
-    [maps:get(<<"name">>, R) || R <- lyn_db:query(<<"SELECT name FROM lyn_migrations ORDER BY id">>)].
-
-next_batch() ->
-    case lyn_db:query_one(<<"SELECT COALESCE(MAX(batch), 0) AS b FROM lyn_migrations">>) of
-        #{<<"b">> := B} when is_integer(B) -> B + 1;
+next_batch(Conn) ->
+    case lyn_db:query(Conn, <<"SELECT COALESCE(MAX(batch), 0) AS b FROM lyn_migrations">>, []) of
+        [#{<<"b">> := B}] when is_integer(B) -> B + 1;
         _ -> 1
     end.
 
@@ -106,7 +163,7 @@ load_migrations(List) when is_list(List) ->
         _ -> load_from_dir(List)
     end;
 load_migrations(DirBin) when is_binary(DirBin) ->
-    load_from_dir(binary_to_list(DirBin)).
+    load_from_dir(unicode:characters_to_list(DirBin)).
 
 load_from_dir(Dir) ->
     case filelib:is_dir(Dir) of
@@ -120,21 +177,22 @@ load_from_dir(Dir) ->
     end.
 
 sql_file_migration(Path) ->
-    Name = list_to_binary(filename:basename(Path)),
+    Name = unicode:characters_to_binary(filename:basename(Path)),
     {ok, Bin} = file:read_file(Path),
     {UpSql, DownSql} = case binary:split(Bin, <<"-- down">>) of
         [U, D] -> {U, D};
         [U] -> {U, <<>>}
     end,
-    #{
-        name => Name,
-        up => fun() -> lyn_db:exec_raw(UpSql) end,
-        down => fun() -> case string:trim(DownSql) of <<>> -> ok; DownTrim -> lyn_db:exec_raw(DownTrim) end end
-    }.
+    #{name => Name, up_sql => UpSql, down_sql => DownSql}.
 
 erl_file_migration(Path) ->
-    Name = list_to_binary(filename:basename(Path)),
-    {ok, Mod, Bin} = compile:file(Path, [binary, return_errors, nowarn_unused_vars]),
+    Name = unicode:characters_to_binary(filename:basename(Path)),
+    {Mod, Bin} = case compile:file(Path, [binary, return_errors, nowarn_unused_vars]) of
+        {ok, M, B} -> {M, B};
+        {error, [{_, [{Loc, By, Why} | _]} | _], _} ->
+            Line = case Loc of {L, _} -> [integer_to_binary(L), ": "]; L when is_integer(L) -> [integer_to_binary(L), ": "]; none -> [] end,
+            error({migration_failed, Name, compile, iolist_to_binary(["line ", Line, unicode:characters_to_binary(By:format_error(Why))])})
+    end,
     _ = code:purge(Mod),
     {module, Mod} = code:load_binary(Mod, Path, Bin),
     #{

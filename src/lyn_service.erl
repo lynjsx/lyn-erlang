@@ -142,28 +142,50 @@ answer(Service, {ok, #{status := S, body := RBody}}) ->
             {error, 502, <<"Service call failed">>, #{}}
     end;
 answer(Service, {error, Reason}) ->
-    logger:error("Lyn: calling the service ~s failed: ~p", [Service, Reason]),
+    logger:error("Lyn: calling the service ~s failed: ~ts", [Service, lyn_mask:reason(Reason)]),
     {error, 502, <<"Service call failed">>, #{}}.
 
-%% Launch all configured services as supervised local Erlang HTTP listeners!
+%% Starts an HTTP listener for each configured service that runs on this computer. One whose `url` is another
+%% computer's isn't started: its calls go on going there.
 start_all(#lyn_config{services = Svcs} = Cfg) ->
     Project = lyn_project:load(Cfg),
+    Start = fun(SvcName, Port, Acc) ->
+        SvcCfg = Cfg#lyn_config{port = Port, hot_reload = false, studio = false},
+        {ok, Pid, ActualPort} = lyn_http_server:start_link(Project#{config => SvcCfg}),
+        Url = <<"http://", (Cfg#lyn_config.host)/binary, ":", (integer_to_binary(ActualPort))/binary>>,
+        register(SvcName, Url),
+        Acc#{SvcName => #{pid => Pid, port => ActualPort, url => Url}}
+    end,
     Started = maps:fold(
-        fun(SvcName, Spec, Acc) ->
-            Port = case Spec of
-                #{<<"port">> := P} -> P;
-                _ -> 0
-            end,
-            SvcCfg = Cfg#lyn_config{port = Port, hot_reload = false, studio = false},
-            {ok, Pid, ActualPort} = lyn_http_server:start_link(Project#{config => SvcCfg}),
-            Url = <<"http://", (Cfg#lyn_config.host)/binary, ":", (integer_to_binary(ActualPort))/binary>>,
-            register(SvcName, Url),
-            Acc#{SvcName => #{pid => Pid, port => ActualPort, url => Url}}
+        fun(SvcName, Spec, Acc) when is_binary(Spec); is_map_key(<<"url">>, Spec) ->
+            Url = case Spec of #{<<"url">> := U} -> U; _ -> Spec end,
+            case port_here(Url) of
+                {ok, UrlPort} -> Start(SvcName, case Spec of #{<<"port">> := P} -> P; _ -> UrlPort end, Acc);
+                elsewhere -> Acc
+            end;
+           (SvcName, #{<<"port">> := P}, Acc) -> Start(SvcName, P, Acc);
+           (SvcName, _, Acc) -> Start(SvcName, 0, Acc)
         end,
         #{},
         Svcs
     ),
     {ok, Started}.
+
+%% The port of an address (0 when it names none: any free one), when it is one of this computer's
+port_here(Url) ->
+    case uri_string:parse(to_bin(Url)) of
+        #{host := Host} = Parts when Host =/= <<>> ->
+            Name = unicode:characters_to_list(string:trim(Host, both, "[]")),
+            Of = [A || Family <- [inet, inet6], {ok, As} <- [inet:getaddrs(Name, Family)], A <- As],
+            {ok, Ifs} = inet:getifaddrs(),
+            Own = [A || {_, Opts} <- Ifs, {addr, A} <- Opts],
+            Here = lists:any(fun({127, _, _, _}) -> true; ({0, 0, 0, 0}) -> true; (A) -> lists:member(A, Own) end, Of),
+            case Here of
+                true -> {ok, maps:get(port, Parts, 0)};
+                false -> elsewhere
+            end;
+        _ -> elsewhere
+    end.
 
 hex(Bin) -> <<<<(hc(X bsr 4)), (hc(X band 15))>> || <<X>> <= Bin>>.
 hc(N) when N < 10 -> $0 + N;

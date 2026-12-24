@@ -9,7 +9,8 @@
 
 -export([
     render_page/4,
-    render_not_found/2
+    render_not_found/2,
+    render_component_document/5
 ]).
 
 render_page(Route, Params, #lyn_req{} = Req, #{config := Cfg, router := Router}) ->
@@ -28,6 +29,23 @@ render_page(Route, Params, #lyn_req{} = Req, #{config := Cfg, router := Router})
     case lyn_page:get_redirect() of
         undefined -> {ok, finalize_document(Html, Cfg, Req)};
         Redirect -> Redirect
+    end.
+
+%% One component as a whole page, without layouts and with the runtime in it: it has no server to ask (Lyn Studio's
+%% component demos)
+render_component_document(Mod, Name, Title, #lyn_req{} = Req, Cfg) ->
+    lyn_component_registry:reset_page_usage(),
+    lyn_page:reset(),
+    lyn_ui:z_reset(),
+    lyn_context:clear(),
+    lyn_page:set_request(Req),
+    lyn_page:title(Title),
+    Html = invoke_component(#{fqn => Name, module => Mod, name => Name}, #{}),
+    Page = finalize_document(lyn_raw_html:new(lyn_html:render_children(Html)), Cfg, Req),
+    Linked = <<"<script src=\"/_lyn/runtime.js?v=", (lyn_browser_runtime:version())/binary, "\"></script>">>,
+    case binary:split(Page, Linked) of
+        [Before, After] -> <<Before/binary, "<script>", (lyn_browser_runtime:script(<<"lyn">>))/binary, "</script>", After/binary>>;
+        [_] -> Page
     end.
 
 render_not_found(#lyn_req{} = Req, #{config := Cfg, router := Router}) ->
@@ -79,8 +97,7 @@ finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload
         rpc_url => <<"/_lyn/rpc">>,
         hmr_url => case Hot of true -> <<"/_lyn/hmr">>; false -> undefined end
     }),
-    HasJs = CompJs =/= <<>>,
-    MetaTags = build_meta_tags(Nav, Csrf, User, HasJs),
+    MetaTags = build_meta_tags(Nav, Csrf, User, CompJs),
     HeadTags = lyn_page:render_head_tags(),
     Scripts = build_scripts(Ver, CompJs, Nav, Hot),
     HasDoc = binary:match(string:lowercase(Html), <<"<html">>) =/= nomatch,
@@ -100,7 +117,8 @@ finalize_document(Html0, #lyn_config{navigation = Nav, debug = Debug, hot_reload
               "\n</body>\n</html>">>
     end.
 
-build_meta_tags(Nav, Csrf, User, HasJs) ->
+build_meta_tags(Nav, Csrf, User, CompJs) ->
+    HasJs = CompJs =/= <<>>,
     Parts0 = [],
     Parts1 = case Nav of
         <<"spa">> -> Parts0 ++ [<<"<meta name=\"lyn-navigation\" content=\"spa\">">>];
@@ -110,10 +128,13 @@ build_meta_tags(Nav, Csrf, User, HasJs) ->
         <<>> -> Parts1;
         _ -> Parts1 ++ [<<"<meta name=\"lyn-csrf\" content=\"", (lyn_html:escape(Csrf))/binary, "\">">>]
     end,
-    Perms = lyn_permissions:grants_for(User),
-    Parts3 = case Perms of
-        [] -> Parts2;
-        _ -> Parts2 ++ [<<"<meta name=\"lyn-permissions\" content=\"", (lyn_html:escape(lyn_json:encode(Perms)))/binary, "\">">>]
+    %% Only for browser code that asks (is_allowed, can, permission=""): the roles of the Admin Console are in the database.
+    %% An empty list goes out too: after a sign-out it takes the place of the one before
+    Parts3 = case binary:match(CompJs, <<"is_allowed(">>) of
+        nomatch -> Parts2;
+        _ ->
+            Perms = lyn_permissions:grants_for(User),
+            Parts2 ++ [<<"<meta name=\"lyn-permissions\" content=\"", (lyn_html:escape(lyn_json:encode(Perms)))/binary, "\">">>]
     end,
     CtxPayload = lyn_context:client_payload(),
     Parts4 = case HasJs andalso maps:size(CtxPayload) > 0 of
@@ -144,10 +165,13 @@ build_scripts(Ver, CompJs, Nav, Hot) ->
 
 maybe_update_title(Html, undefined) -> Html;
 maybe_update_title(Html, Title) ->
-    Esc = lyn_html:escape(Title),
-    case re:run(Html, <<"<title>[^<]*</title>">>, [caseless]) of
-        nomatch -> inject_before(Html, <<"</head>">>, <<"<title>", Esc/binary, "</title>">>);
-        {match, _} -> re:replace(Html, <<"<title>[^<]*</title>">>, <<"<title>", Esc/binary, "</title>">>, [caseless, {return, binary}])
+    Tag = <<"<title>", (lyn_html:escape(Title))/binary, "</title>">>,
+    case re:run(Html, <<"<title>[^<]*</title>">>, [caseless, {capture, first, index}]) of
+        nomatch -> inject_before(Html, <<"</head>">>, Tag);
+        %% (not re:replace: a `&` in the new title would stand for the old one there)
+        {match, [{At, Len}]} ->
+            <<Before:At/binary, _:Len/binary, After/binary>> = Html,
+            <<Before/binary, Tag/binary, After/binary>>
     end.
 
 inject_before(Html, <<>>, _) -> Html;

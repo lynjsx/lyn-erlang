@@ -34,7 +34,7 @@ may_change(Req, Token) ->
 has_session(#lyn_req{session_id = Sid}) -> Sid =/= undefined.
 
 same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
-    case parse(Origin) of
+    case lyn_bytes:parse_uri(Origin) of
         #{scheme := OS, host := OH} = O when OH =/= <<>> ->
             Default = case OS of <<"https">> -> 443; _ -> 80 end,
             (OS =:= <<"https">> orelse (OS =:= <<"http">> andalso Scheme =/= <<"https">>))
@@ -44,12 +44,13 @@ same_origin(Origin, #lyn_req{scheme = Scheme} = Req) ->
     end.
 
 host_port(#lyn_req{host = Host0}, Default) ->
-    case parse(<<"x://", (lyn_devguard:lowercase(Host0))/binary>>) of
+    case lyn_bytes:parse_uri(<<"x://", (lyn_bytes:lowercase(Host0))/binary>>) of
         #{host := H} = U -> {H, maps:get(port, U, Default)};
         _ -> none
     end.
 
-%% Tools for development (Studio, hot reload) answer only the developer at this computer, and not for another site's page
+%% Tools for development (hot reload) answer only this computer (lyn_devguard:local/1: not for a tunnel's or a proxy's
+%% visitors), under one of its names (not another one, as DNS rebinding would), and not for another site's page.
 -spec dev_access(#lyn_req{}) -> boolean().
 dev_access(Req) ->
     lyn_devguard:developer(Req) andalso not cross_site(Req).
@@ -58,7 +59,4 @@ refuse() ->
     lyn_response:json(#{<<"ok">> => false, <<"error">> => <<"Cross-site request refused">>}, 403).
 
 header(Req, Key) ->
-    lyn_devguard:lowercase(lyn_devguard:trim(lyn_request:header(Req, Key, <<>>))).
-
-%% (it stops with an error on bytes that aren't UTF-8)
-parse(Uri) -> try uri_string:parse(Uri) catch error:_ -> error end.
+    lyn_bytes:lowercase(lyn_bytes:trim(lyn_request:header(Req, Key, <<>>))).

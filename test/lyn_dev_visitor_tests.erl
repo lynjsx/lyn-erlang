@@ -90,9 +90,10 @@ hops_test() ->
     [?assertEqual({V, false}, {V, local(#{<<"forwarded">> => V})})
      || V <- [<<"for=unknown">>, <<"for=127.0.0.1;for=203.0.113.9">>, <<"for=127.0.0.1 203.0.113.9">>, <<"for=\"127.0.0.1\"x">>, <<"for=\"127.0.0.1\" 203.0.113.9">>,
               <<"for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost\"">>, <<"for=\"[::1], for=\"[2001:db8::7]:4711\"">>, <<"for=\"127.0.0.1, for=203.0.113.9">>,
-              <<"for=\"127.0.0.1;203.0.113.9\"">>, <<"for=\"127.0.0.1">>, <<"for=127.0.0.1, by=1.2.3.4;for=203.0.113.9">>, <<"for=", 255>>]],
+              <<"for=\"127.0.0.1;203.0.113.9\"">>, <<"for=\"127.0.0.1">>, <<"for=127.0.0.1, by=1.2.3.4;for=203.0.113.9">>, <<"for=", 255>>,
+              <<"for=">>, <<"for=\"\"">>]],
     [?assertEqual({V, true}, {V, local(#{<<"forwarded">> => V})})
-     || V <- [<<"proto=https">>, <<"for=">>, <<"for=\"\"">>, <<"FOR=127.0.0.1">>, <<"by=203.0.113.9;for=\"[::1]:80\"">>, <<"xfor=203.0.113.9">>]],
+     || V <- [<<"proto=https">>, <<"FOR=127.0.0.1">>, <<"by=203.0.113.9;for=\"[::1]:80\"">>, <<"xfor=203.0.113.9">>]],
     %% X-Forwarded-Host: a name of this computer, or the one asked for
     Name = fun(Host, V) -> local(#{<<"host">> => Host, <<"x-forwarded-host">> => V}) end,
     [?assertEqual({H, V, true}, {H, V, Name(H, V)})
@@ -174,11 +175,11 @@ the_tools_stay_here_test() ->
          || K <- [<<"origin">>, <<"sec-fetch-site">>, <<"x-forwarded-host">>]],
         %% The refusal names the header, as text
         Refused = Ask(<<"/_lyn/studio">>, #{<<"x-real-ip">> => <<"<b>">>}, <<"127.0.0.1">>),
-        ?assert(has(<<"(X-Real-Ip: &lt;b&gt;)">>, body(Refused))),
-        %% What changes something, with the right token
-        In = maps:get(client, lyn_test:get(C, <<"/_lyn/studio">>)),
-        Token = lyn_auth:csrf_token(),
-        Sql = fun(H) -> status(lyn_test:post_json(In, <<"/_lyn/studio/api/sql">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H#{<<"x-csrf-token">> => Token}})) end,
+        ?assert(has(<<"(X-Real-Ip: <b>)">>, body(Refused))),
+        ?assertMatch(<<"application/json", _/binary>>, maps:get(<<"content-type">>, maps:get(headers, Refused))),
+        %% What changes something, as Studio's page asks for it
+        {ok, _} = lyn_db:connect(<<":memory:">>),
+        Sql = fun(H) -> status(lyn_test:post_json(C, <<"/_lyn/studio/api/db/query">>, #{<<"sql">> => <<"SELECT 1">>}, #{headers => H#{<<"x-lyn-studio">> => <<"1">>}})) end,
         ?assertEqual(200, Sql(#{})),
         ?assertEqual(403, Sql(#{<<"true-client-ip">> => ?REMOTE}))
     end).

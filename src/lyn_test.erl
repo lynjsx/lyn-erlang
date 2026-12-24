@@ -16,6 +16,7 @@
     post_json/3, post_json/4,
     rpc/3, rpc/4,
     upload/4,
+    dispatch/5,
     assert_status/2,
     assert_see/2,
     assert_dont_see/2,
@@ -38,9 +39,7 @@ get(Client, Path, Opts) ->
 
 post(Client, Path, FormMap) -> post(Client, Path, FormMap, #{}).
 post(Client, Path, FormMap, Opts) ->
-    Qs = list_to_binary(uri_string:compose_query([
-        {binary_to_list(to_bin(K)), binary_to_list(to_bin(V))} || {K, V} <- maps:to_list(FormMap)
-    ])),
+    Qs = iolist_to_binary(uri_string:compose_query([{to_bin(K), to_bin(V)} || {K, V} <- maps:to_list(FormMap)])),
     Hdrs = maps:merge(#{<<"content-type">> => <<"application/x-www-form-urlencoded">>}, maps:get(headers, Opts, #{})),
     dispatch(Client, <<"POST">>, Path, Qs, Opts#{headers => Hdrs}).
 

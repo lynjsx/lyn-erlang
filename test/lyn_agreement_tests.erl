@@ -8,7 +8,10 @@
 values() ->
     [<<"undefined">>, <<"true">>, <<"false">>, <<"0">>, <<"1">>, <<"2">>, <<"-3">>, <<"1.5">>, <<"10">>, <<"65">>, <<"<<>>">>, <<"<<\"a\">>">>,
      <<"<<\"b & <i>c</i>\">>">>, <<"<<\"ä€\"/utf8>>"/utf8>>, <<"[]">>, <<"[1]">>, <<"[1, 2, 3]">>, <<"[<<\"x\">>, <<\"y\">>]">>, <<"#{}">>,
-     <<"#{<<\"k\">> => 1}">>, <<"#{<<\"k\">> => <<\"t\">>, <<\"n\">> => [5]}">>].
+     <<"#{<<\"k\">> => 1}">>, <<"#{<<\"k\">> => <<\"t\">>, <<\"n\">> => [5]}">>,
+     %% (keys of every kind, and more of them than Erlang keeps sorted)
+     <<"#{<<\"zeta\">> => 1, 10 => 2, beta => 3, 9 => 4, <<\"-5\">> => 5, <<\"05\">> => 6, alpha => 7}">>,
+     <<"maps:from_list([{<<\"k\", (integer_to_binary(I))/binary>>, I} || I <- lists:seq(1, 40)])">>, <<"maps:from_list([{integer_to_binary(I * 7), I} || I <- lists:seq(1, 40)])">>].
 
 forms() ->
     [
@@ -63,6 +66,15 @@ forms() ->
         <<"<ul>{[<li>{K}={W}</li> || {K, W} <- [{1, V =:= 1}, nope, {2, 3}], K > 0]}{[<li>{X}{Y}</li> || X <- [1, 2], Y <- [V =:= X, <<\"e\">>], Y =/= false, Y =/= true]}</ul>">>,
         %% Local funs with clauses, and one that calls itself through another
         <<"begin Size = fun(0) -> <<\"nil\">>; (N) when is_number(N), N > 1 -> <<\"many\">>; (N) when is_number(N) -> <<\"few\">>; (_) -> <<\"?\">> end, <p>{Size(V)}</p> end">>,
+        %% Names for characters
+        <<"<p title=\"a &amp; b &lt;i&gt; &amp;lt; &quot;&#39;&#x20AC; &nope; &\" class={V =:= 1 andalso <<\"x\">>}>&copy; a &amp; b &amp;copy; &lt;b&gt; &hellip;&#8364;&#0; &nope; & {V =:= 1}</p>">>,
+        %% The order of a map's keys, wherever it shows
+        <<"if is_map(V) -> <p>{json_encode(V)} {[[to_string(K), <<\",\">>] || K <- maps:keys(V)]} {json_encode(maps:values(V))} {[to_string(K) || {K, _} <- maps:to_list(V)]} {maps:fold(fun(K, X, A) -> <<A/binary, (to_string(K))/binary, \"=\", (json_encode(X))/binary, \";\">> end, <<>>, V)}</p>; true -> undefined end">>,
+        <<"if is_map(V) -> More = maps:merge(V#{<<\"m\">> => 0, 100 => 1}, #{a => 2}), <p>{json_encode(More)} {json_encode(maps:remove(<<\"zeta\">>, More))} {json_encode(maps:map(fun(_, X) -> [X] end, maps:put(<<\"b\">>, 1, V)))} {lists:map(fun(X) -> to_string(X) end, maps:keys(More))}</p>; true -> undefined end">>,
+        <<"<p style={#{width => <<\"1px\">>, color => <<\"red\">>, 'border-top' => if is_number(V) -> V; true -> 1 end, border => 0}} class={#{zeta => true, <<\"alpha\">> => V =/= 1, mid => true}}>{classes([#{y => true, x => true}])}</p>">>,
+        %% What isn't a map or a list is refused with Erlang's reason
+        <<"<p>{try json_encode(maps:put(<<\"x\">>, 3, V)) catch error:{badmap, _} -> <<\"no map\">> end} {try json_encode(V#{y => 1}) catch error:{badmap, _} -> <<\"no map\">> end} {try maps:keys(V), 1 catch error:{badmap, _} -> <<\"no map\">> end} {try maps:get(<<\"k\">>, V), 1 catch error:{badmap, _} -> <<\"no map\">>; error:{badkey, W} -> W end} {try json_encode(V#{<<\"k\">> := 2}) catch error:{badmap, _} -> <<\"no map\">>; error:{badkey, W2} -> W2 end}</p>">>,
+        <<"if is_binary(V) -> undefined; true -> <p>{try json_encode(V ++ [3]) catch error:badarg -> <<\"no list\">> end} {try json_encode([3] -- V) catch error:badarg -> <<\"no list\">> end} {try lists:map(fun(X) -> X end, V), 1 catch error:_ -> <<\"no list\">> end} {json_encode(maps:get(<<\"none\">>, #{}, V))}</p> end">>,
         <<"try case V of 1 -> error(one); X when is_number(X) -> <b>{10 / X}</b>; _ -> <i>none</i> end catch error:_ -> <u>caught</u> end">>
     ].
 
@@ -109,7 +121,7 @@ case_and_if_agree_test_() ->
             N = length(forms()),
             Script = [
                 "const pages = ", lyn_json:encode(Pages), ";\n"
-                "const clean = (html) => html.replace(/<script[^]*?<\\/script>/g, '').replace(/<!--[^]*?-->/g, '').replace(/ (data-pe-[a-z]+)(=\"[^\"]*\")?/g, '')\n"
+                "const clean = (html) => html.replace(/<script[^]*?<\\/script>/g, '').replace(/<!--[^]*?-->/g, '').replace(/ (data-pe-[a-z]+)(=\"[^\"]*\")?/g, '').replace(/;\"/g, '\"')\n"
                 "  .replace(/<([a-z0-9]+)((?: [a-z-]+(?:=\"[^\"]*\")?)+)/g, (m, tag, attrs) => '<' + tag + attrs.match(/ [a-z-]+(?:=\"[^\"]*\")?/g).sort().join(''));\n"
                 "const server = pages.map((html) => { const d = document.createElement('div'); d.innerHTML = html; return d; });\n"
                 "const buttons = document.querySelectorAll('.to');\n"

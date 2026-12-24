@@ -188,17 +188,20 @@ is_size_rule({between, _, _}) -> true;
 is_size_rule(_) -> false.
 
 measure(V, true) when is_binary(V) ->
-    try binary_to_integer(V) catch _:_ -> try binary_to_float(V) catch _:_ -> string:length(V) end end;
-measure(V, _) when is_binary(V) -> string:length(V);
+    try binary_to_integer(V) catch _:_ -> try binary_to_float(V) catch _:_ -> characters(V) end end;
+measure(V, _) when is_binary(V) -> characters(V);
 measure(V, _) when is_number(V) -> V;
 measure(V, _) when is_list(V) -> length(V);
 measure(_, _) -> 0.
+
+%% (a form can send bytes that aren't text: each counts)
+characters(V) -> try string:length(V) catch error:_ -> byte_size(V) end.
 
 is_empty(undefined) -> true;
 is_empty(nil) -> true;
 is_empty(null) -> true;
 is_empty(<<>>) -> true;
-is_empty(B) when is_binary(B) -> string:trim(B) =:= <<>>;
+is_empty(B) when is_binary(B) -> lyn_bytes:trim(B) =:= <<>>;
 is_empty([]) -> true;
 is_empty(_) -> false.
 

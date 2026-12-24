@@ -49,7 +49,7 @@ cowboy_test() ->
     stand_in(cowboy_req, "method(#{m := M}) -> M. path(#{p := P}) -> P. qs(_) -> <<>>. headers(#{h := H}) -> H. peer(_) -> {{127,0,0,1}, 5}. scheme(_) -> <<\"http\">>."
         " read_body(#{b := []} = R) -> {ok, <<>>, R}; read_body(#{b := [B]} = R) -> {ok, B, R}; read_body(#{b := [B | T]} = R) -> {more, B, R#{b := T}}."
         " reply(S, H, B, R) -> self() ! {reply, S, H, iolist_to_binary(B)}, R."),
-    app(fun(Dir, _) ->
+    app(fun(Dir, Write) ->
         Project = lyn_project:load(Dir),
         Ask = fun(M, P, H, Parts) ->
             {ok, _, _} = lyn_cowboy:init(#{m => M, p => P, h => H, b => Parts}, #{project => Project}),
@@ -66,17 +66,21 @@ cowboy_test() ->
         lyn_live:allow_channel(<<"host">>, fun(_, _) -> true end),
         ?assertMatch({406, _, _}, Ask(<<"GET">>, <<"/_lyn/live?channels=host">>, #{<<"accept">> => <<"text/event-stream">>}, [])),
         ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/live?channels=host">>, #{}, [])),
-        %% Studio: Cowboy's peer is the connection's, and a header names the visitor in any spelling
-        Studio = fun(H) -> element(1, Ask(<<"GET">>, <<"/_lyn/studio">>, H#{<<"host">> => <<"localhost">>}, [])) end,
-        ?assertEqual(200, Studio(#{})),
-        ?assertEqual(200, Studio(#{<<"x-forwarded-for">> => <<"127.0.0.1">>})),
-        ?assertEqual(403, Studio(#{<<"x_forwarded_for">> => <<"203.0.113.9">>})),
-        ?assertEqual(403, Studio(#{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.9">>}))
+        %% Studio: Cowboy's peer is the connection's; a header names the visitor in any spelling
+        Studio = #{<<"host">> => <<"localhost">>, <<"x-lyn-studio">> => <<"1">>},
+        ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio, [])),
+        ?assertMatch({403, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio#{<<"x_forwarded_for">> => <<"203.0.113.9">>}, [])),
+        ?assertMatch({403, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio#{<<"x-forwarded-for">> => <<"127.0.0.1, 203.0.113.9">>}, [])),
+        %% A file that doesn't compile: its page of the error, and Studio goes on
+        Write("ui/api/broken.lyne", <<"-module(host_not_whole).\n-rpc.\nf( -> 1.\n">>),
+        {500, _, Why} = Ask(<<"GET">>, <<"/">>, #{}, []),
+        ?assertMatch({_, _}, binary:match(Why, <<"broken.lyne">>)),
+        ?assertMatch({200, _, _}, Ask(<<"GET">>, <<"/_lyn/studio/api/overview">>, Studio, []))
     end).
 
 %% Elli's `peer/1` may believe X-Forwarded-For: the stand-in's says what `peer` holds, as if a header had told it
 elli_test() ->
-    stand_in(elli_request, "method(#{m := M}) -> M. raw_path(#{p := P}) -> P. headers(#{h := H}) -> H. body(_) -> <<>>."
+    stand_in(elli_request, "method(#{m := M}) -> M. raw_path(#{p := P}) -> P. headers(#{h := H}) -> H. body(#{b := B}) -> B; body(_) -> <<>>."
                            " peer(#{peer := P}) -> P; peer(_) -> <<\"127.0.0.1\">>."
                            " to_proplist(#{s := S}) -> [{method, 'GET'}, {socket, S}]; to_proplist(_) -> [{method, 'GET'}]."),
     app(fun(Dir, _) ->
@@ -100,11 +104,20 @@ elli_test() ->
         try
             Sock = #{s => {plain, S}, peer => <<"203.0.113.9">>},
             ?assertEqual(200, Studio(Sock, [])),
+            ?assertEqual(200, Studio(#{s => S, peer => <<"203.0.113.9">>}, [])),
             ?assertEqual(200, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}])),
             %% Every line of a name counts, whichever comes first
             ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"203.0.113.9">>}, {<<"X-Forwarded-For">>, <<"127.0.0.1">>}])),
             ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}, {<<"x-forwarded-for">>, <<"203.0.113.9">>}])),
             ?assertEqual(403, Studio(Sock, [{<<"X-Forwarded-For">>, <<"127.0.0.1">>}, {<<"X_Forwarded_For">>, <<"203.0.113.9">>}])),
+            %% Over TLS the page's address is https: its own calls are, and its cookie is for that only
+            Echo = fun(Socket) ->
+                Own = [Host, {<<"Origin">>, <<"https://127.0.0.1:8080">>}, {<<"Content-Type">>, <<"application/json">>}],
+                {Status, Out1, _} = lyn_cowboy:handle_elli(#{m => 'POST', p => <<"/echo">>, h => Own, b => <<"{\"text\": \"x\"}">>, s => Socket}, Project),
+                {Status, [ok || {<<"set-cookie">>, C} <- Out1, binary:match(C, <<"; Secure">>) =/= nomatch]}
+            end,
+            ?assertEqual({200, [ok]}, Echo({ssl, S})),
+            ?assertEqual({200, []}, Echo({plain, S})),
             %% A connection that can't be asked: as without one
             ?assertEqual(403, Studio(#{s => {ssl, not_a_socket}, peer => <<"203.0.113.9">>}, [])),
             ok = gen_tcp:close(S),

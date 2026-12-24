@@ -64,7 +64,7 @@ run_checks([F | Rest]) ->
     end.
 
 save_to(#lyn_upload{data = Data}, DestPath) ->
-    Dest = binary_to_list(to_bin(DestPath)),
+    Dest = unicode:characters_to_list(to_bin(DestPath)),
     ok = filelib:ensure_dir(Dest),
     file:write_file(Dest, Data).
 

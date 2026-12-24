@@ -12,16 +12,16 @@ init() ->
 
 init(Cfg) ->
     DbPath = case os:getenv("FORUM_DATA_DIR") of
-        false -> lyn_config:resolve_path(Cfg, <<"data/forum.sqlite">>);
-        "" -> lyn_config:resolve_path(Cfg, <<"data/forum.sqlite">>);
+        false -> lyn_config:resolve_path(Cfg, <<"database/app.sqlite">>);
+        "" -> lyn_config:resolve_path(Cfg, <<"database/app.sqlite">>);
         Dir -> list_to_binary(filename:join(Dir, "forum.sqlite"))
     end,
     setup(DbPath).
 
 default_db_path(Root) ->
     case os:getenv("FORUM_DATA_DIR") of
-        false -> list_to_binary(filename:join([binary_to_list(Root), "data", "forum.sqlite"]));
-        "" -> list_to_binary(filename:join([binary_to_list(Root), "data", "forum.sqlite"]));
+        false -> list_to_binary(filename:join([binary_to_list(Root), "database", "app.sqlite"]));
+        "" -> list_to_binary(filename:join([binary_to_list(Root), "database", "app.sqlite"]));
         Dir -> list_to_binary(filename:join(Dir, "forum.sqlite"))
     end.
 

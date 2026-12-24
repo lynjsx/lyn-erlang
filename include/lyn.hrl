@@ -1,7 +1,7 @@
 -ifndef(LYN_HRL).
 -define(LYN_HRL, true).
 
--define(LYN_VERSION, <<"0.2.3">>).
+-define(LYN_VERSION, <<"0.3.0">>).
 
 -record(lyn_raw, {
     html = <<>> :: binary()
@@ -95,7 +95,14 @@
     middlewares = [] :: list(),
     trusted_proxies = [] :: [binary()],
     csp = undefined :: binary() | undefined,
-    extra = #{} :: map()
+    extra = #{} :: map(),
+    %% (added at the end: some code reads fields by position)
+    name = undefined :: binary() | undefined,
+    components = <<"ui/components">> :: binary(),
+    %% What is wrong in lyn.json, one text per key whose default is used instead
+    problems = [] :: [binary()],
+    %% What the generators name source files: <<"lyne">> or <<"lerl">> (lyn_source_file)
+    extension = <<"lyne">> :: binary()
 }).
 
 -endif.

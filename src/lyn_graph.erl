@@ -15,7 +15,7 @@
 -export([build/1]).
 
 build(#lyn_config{} = Cfg) ->
-    Root = filename:absname(binary_to_list(Cfg#lyn_config.root)),
+    Root = filename:absname(unicode:characters_to_list(Cfg#lyn_config.root)),
     Display = fun(F) -> display(F, Root) end,
     {Parsed, Problems0} = lists:foldl(
         fun(F, {Ok, Bad}) ->
@@ -227,7 +227,7 @@ server_uses(Clauses, Jsx) ->
 bootstrap(#lyn_config{bootstrap = undefined}, _, Ctx) -> Ctx;
 bootstrap(#lyn_config{bootstrap = Boot} = Cfg, Display, Ctx) ->
     Path = lyn_config:resolve_path(Cfg, Boot),
-    case filelib:is_regular(Path) andalso epp:parse_file(binary_to_list(Path), []) of
+    case filelib:is_regular(Path) andalso epp:parse_file(unicode:characters_to_list(Path), []) of
         {ok, Forms} ->
             Uses = server_uses([C || {function, _, _, _, Cs} <- Forms, C <- Cs], #{}),
             lists:foldl(fun({K, A}, C) -> use_context(K, Display(Path), A, null, C) end, Ctx, Uses);

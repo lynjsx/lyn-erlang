@@ -17,13 +17,17 @@ Open http://127.0.0.1:8080, and http://127.0.0.1:8080/_lyn/studio for [Studio](s
 
 ```text
 hello_app/
-├── lyn.json              settings
-├── bootstrap.erl         optional: init/1 runs once at the start ("bootstrap" in lyn.json)
-├── database/migrations/
-├── lib/                  your own .erl modules, loaded at the start
+├── lyn.json              settings (see project-structure.md)
+├── .env                  APP_KEY (random), APP_NAME; not committed
+├── app/
+│   └── bootstrap.erl     init/1 runs once at the start; your other .erl modules go here too
+├── database/
+│   ├── app.sqlite        the default database, made on first use
+│   └── migrations/
 ├── public/style.css      served from /
 └── ui/
     ├── components/
+    │   └── counter.lyne  <Counter />
     └── pages/
         ├── layout.lyne   around every page
         └── index.lyne    /
@@ -54,4 +58,4 @@ export LYN_SECRET="$(openssl rand -hex 32)"     # keep it: a new one signs every
 ./dist/server --port=8080
 ```
 
-`dist/server` starts the app in its folder with the copy of Lyn that built it; `LYN_PACKAGE_ROOT` names another. Put a proxy with HTTPS in front, and read [security](security.md).
+`dist/server` starts the app it was built from, from whatever folder you start it, with the copy of Lyn that built it; `LYN_PACKAGE_ROOT` names another. Put a proxy with HTTPS in front, and read [security](security.md).
