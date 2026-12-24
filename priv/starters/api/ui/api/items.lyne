@@ -1,0 +1,23 @@
+%% Everybody may call these: put -auth(true). above them (docs/auth-and-middleware.md) before anything private is in
+%% the table.
+
+-route({get, "/api/items"}).
+-rate_limit({60, 60}).
+list_items() ->
+    lyn_db:query(<<"SELECT id, name, created_at FROM items ORDER BY id DESC LIMIT 100">>).
+
+-route({get, "/api/items/:id::int"}).
+-rate_limit({60, 60}).
+one_item(#{<<"id">> := Id}) ->
+    case lyn_db:query_one(<<"SELECT id, name, created_at FROM items WHERE id = ?">>, [Id]) of
+        undefined -> lyn_rpc_error:not_found(<<"No such item">>);
+        Item -> Item
+    end.
+
+-route({post, "/api/items"}).
+-rate_limit({60, 60}).
+add_item(Input) when not is_map(Input) -> add_item(#{});
+add_item(Input) ->
+    Clean = lyn_validation:validate_or_throw(Input, #{<<"name">> => <<"required|string|max:200">>}),
+    #{last_insert_rowid := Id} = lyn_db:execute(<<"INSERT INTO items (name) VALUES (?)">>, [maps:get(<<"name">>, Clean)]),
+    lyn_response:json(#{<<"id">> => Id, <<"name">> => maps:get(<<"name">>, Clean)}, 201).

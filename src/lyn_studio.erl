@@ -843,6 +843,7 @@ ui_crud(Req, #{config := Cfg}) ->
         fields => lyn_dev_json:trimmed(<<"fields">>, Body),
         virtual => lyn_dev_json:flag(<<"virtual">>, Body),
         auth => lyn_dev_json:flag(<<"auth">>, Body),
+        public => lyn_dev_json:flag(<<"public">>, Body),
         force => lyn_dev_json:flag(<<"force">>, Body)
     },
     case lyn_dev_json:trimmed(<<"model">>, Body) of

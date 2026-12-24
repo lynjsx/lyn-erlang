@@ -1,0 +1,8 @@
+-page("/").
+
+index() ->
+    <main class="app">
+        <h1>Welcome to {{name}}</h1>
+        <p>Server-first reactive JSX with zero Node.js build step.</p>
+        <Counter start={2} />
+    </main>.

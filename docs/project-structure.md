@@ -13,7 +13,7 @@ are named after their file unless the file says `-module(...)`.
 my-app/
 ├── lyn.json              the project's settings (below)
 ├── .env                  APP_ENV, APP_KEY (random), APP_NAME; never committed
-├── .gitignore            .env, the cache, database/*.sqlite
+├── .gitignore            .env, the cache, builds, database/*.sqlite
 ├── ui/
 │   ├── pages/            pages: ui/pages/index.lyne is /, ui/pages/layout.lyne wraps them
 │   └── components/       components the pages use
@@ -119,10 +119,17 @@ Projects made before this layout keep working unchanged:
 
 `lyn.json` with every key above, `.env` with a random `APP_KEY` (64 hex digits), `.gitignore`,
 `app/bootstrap.erl`, `ui/pages/layout.lyne`, `ui/pages/index.lyne`, `ui/components/counter.lyne`,
-(or their `.lerl` with `--ext=lerl`), `public/style.css` and `database/migrations/` (with a `.gitkeep`). lyn-erlang has one preset.
+(or their `.lerl` with `--ext=lerl`), `public/style.css` and `database/migrations/` (with a `.gitkeep`). The preset adds:
+
+- without an option: `app/accounts.erl`, the migration for `users`, `/register`, `/login` and `/dashboard`;
+- `--saas`: those, `/projects` with its migration, and `/settings`;
+- `--api`: `ui/api/items.lyne` with its migration;
+- `--minimal`: nothing.
+
+`.env` can be read by you alone (mode 0600).
 
 The app's name comes from its folder: `lyne new my-shop` names it "My Shop" in `lyn.json` and `.env`.
-`lyne new` makes a new folder, or fills an empty one; it never writes into a folder that has files in it.
+`lyne new` makes a new folder, or fills an empty one; it never writes into a folder that has files in it (`.git` alone is fine).
 
 ## Upgrading an existing project
 
@@ -134,6 +141,16 @@ Nothing has to change. To use the standard layout:
 3. Rename `"title"` to `"name"`, and add the keys you want: `components`, `database`, `migrations`, `port`.
 4. A database under `data/` can stay where it is (`"database": "data/app.sqlite"`), or move to
    `database/app.sqlite`.
+
+What behaves differently from version 0.3:
+
+- **A page without a title** has the app's name (lyn.json's `name`, else `.env`'s `APP_NAME`, else the folder's). It was "Lyn Erlang".
+- **Commands** refuse options that they don't have (some were taken and did nothing), and a folder without an app: `lyne check` in
+  an empty folder was "0 problems", and `lyne dev nowhere` made the folder. In a folder below the app's they work on the app.
+- **`lyne make:crud`**: an unknown type in `--fields` is an error (it became `string`), and new pages of tables with a `_` are at
+  `/log-entries` instead of `/log_entries`. Pages that are there stay as they are.
+- **`lyne migrate`, `migrate:rollback` and `migrate:status`** print a line for each migration instead of Erlang terms.
+- **The log** of the `lyne` command has one line where Erlang wrote `=ERROR REPORT====`.
 
 What behaves differently from version 0.2:
 

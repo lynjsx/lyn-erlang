@@ -1,0 +1,50 @@
+%% The signed-in person's own account: whose it is comes from the session, never from the browser
+
+-rpc.
+-auth(true).
+save_name(Name) -> answer(accounts:rename(me(), Name), <<"Saved">>).
+
+-rpc.
+-auth(true).
+-rate_limit({10, 300}).
+save_password(Old, New) -> answer(accounts:change_password(me(), Old, New), <<"The password was changed">>).
+
+answer(ok, Said) -> Said;
+answer({error, Message}, _) -> lyn_rpc_error:raise(Message, 422).
+
+me() -> maps:get(<<"id">>, lyn_auth:user()).
+my_name() -> maps:get(<<"name">>, lyn_auth:user()).
+
+-page("/settings").
+-auth(true).
+settings() ->
+    lyn_page:title(<<"Settings">>),
+    Name = state(my_name()),
+    Old = state(<<>>),
+    New = state(<<>>),
+    Message = state(<<>>),
+    <main class="app">
+        <h1>Settings</h1>
+        <form class="form" onSubmit={fun(E) ->
+            E.preventDefault(),
+            try Message := save_name(Name) catch _:Why -> Message := Why end
+        end}>
+            <label>Name <input autocomplete="name" value={Name} onInput={fun(E) -> Name := E.target.value end} required /></label>
+            <button type="submit">Save</button>
+        </form>
+        <form class="form" onSubmit={fun(E) ->
+            E.preventDefault(),
+            try
+                Message := save_password(Old, New),
+                Old := <<>>,
+                New := <<>>
+            catch _:Why -> Message := Why
+            end
+        end}>
+            <label>Current password <input type="password" autocomplete="current-password" value={Old} onInput={fun(E) -> Old := E.target.value end} required /></label>
+            <label>New password, at least 8 characters <input type="password" autocomplete="new-password" minlength="8" value={New} onInput={fun(E) -> New := E.target.value end} required /></label>
+            <button type="submit">Change the password</button>
+        </form>
+        <p role="status">{Message}</p>
+        <p><a href="/dashboard">Dashboard</a></p>
+    </main>.
