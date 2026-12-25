@@ -58,6 +58,7 @@ forms() ->
         {k12, "", "lists:foldl(fun(R, Sum) -> case maps:get(<<\"open\">>, R) andalso N < 5 of true -> <<Sum/binary, A/binary>>; false -> Sum end end, <<>>, Rows)", "A", ""},
         {k13, "", "[case maps:get(<<\"open\">>, R) andalso N < 5 of true -> <b>{A}</b>; false -> <<>> end || R <- case N of 0 -> Rows ++ Rows; _ -> Rows end]", "A", ""},
         {z2, "X = case May andalso N < 5 of true -> <b>{A}</b>; false -> <u>{N}</u> end,", "X", "A", ""},
+        {k15, "", "[case maps:get(<<\"open\">>, R) of true -> <b>{A}</b>; false -> <i>{N}</i> end || R <- case N < 5 of true -> Rows; false -> [] end]", "A", ""},
         {k14, "", "[case N < 5 of true -> <b>{A}</b>; false -> <<>> end || _ <- Rows]", "A", "A"}
     ].
 
