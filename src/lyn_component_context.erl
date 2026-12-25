@@ -17,6 +17,7 @@
     call_hook/3,
     capture/3,
     send_reads/4,
+    holds/3,
     handler/2,
     reactive_text/3,
     reactive_block/3,
@@ -186,6 +187,10 @@ send_reads(Ref, Nodes, Decisions, Reads) ->
         C#{captured => Captured}
     end),
     ok.
+
+%% The same for one row of a list (see lyn_flow:leave_rows/4)
+holds(Guard, Nodes, Decisions) ->
+    element(1, holds(Guard, Nodes, Decisions, #{})).
 
 holds(1, _Nodes, _Decs, Ans) -> {true, Ans};
 holds(0, _Nodes, _Decs, Ans) -> {false, Ans};

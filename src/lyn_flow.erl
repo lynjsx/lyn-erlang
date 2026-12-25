@@ -26,6 +26,8 @@
 ]).
 
 -define(FLOW_KEY, lyn_flow_state).
+-define(NAMES_KEY, lyn_flow_names).
+-define(NODES_KEY, lyn_flow_nodes).
 
 analyze_component(BodyExprs, ParamVars, JsxNodes, ServerFns, CompMap) ->
     lyn_bdd:reset(),
@@ -375,14 +377,23 @@ el_is_browser(#{attrs := Attrs, children := Children}, Scope) ->
         Children
     ).
 
-%% Can Ast produce JSX markup?
+%% Can Ast produce JSX markup? (Also through a local fun that makes it, or a name for it.)
 is_markup(Ast, Scope) ->
     JsxNodes = maps:get(jsx_nodes, Scope, #{}),
-    walk_any(Ast, fun(Node) ->
-        case jsx_id(Node) of
-            {ok, Id} -> maps:is_key(Id, JsxNodes);
-            none -> false
-        end
+    walk_any(Ast, fun
+        ({var, _, V}) when V =/= '_' ->
+            Bound = maps:is_key(name(V), maps:get(bound, Scope, #{})),
+            not Bound andalso lists:any(fun(Kind) ->
+                case maps:take(name(V), maps:get(Kind, Scope, #{})) of
+                    {Made, Others} -> is_markup(Made, Scope#{Kind => Others});
+                    error -> false
+                end
+            end, [derived, hoisted]);
+        (Node) ->
+            case jsx_id(Node) of
+                {ok, Id} -> maps:is_key(Id, JsxNodes);
+                none -> false
+            end
     end).
 
 %% A `case`/`if` (or `A andalso B`) that the server alone decides: nothing the browser can change is in its
@@ -432,19 +443,24 @@ enter(Choice, I, Pats, Scope) ->
         within => [{Choice, I, New} | maps:get(within, Scope, [])]
     }.
 
-%% Expr, which may use what the patterns of the branches around it bind, as an expression that works outside them
+%% Expr, which may use what the patterns of the branches around it bind, as an expression that works outside them. What
+%% a row of a list decides stays about that row, up to where the list is left (see leave_rows/4).
 outside(Expr, Scope, Default) ->
-    lists:foldl(
-        fun({Choice, I, Vars}, E) ->
-            Used = collect_vars(E),
-            case lists:any(fun(V) -> lists:member(V, Used) end, Vars) of
-                true -> in_branch(Choice, I, E, Default);
-                false -> E
-            end
-        end,
-        Expr,
-        maps:get(within, Scope, [])
-    ).
+    outside_of(maps:get(within, Scope, []), Expr, Default).
+
+outside_of([], Expr, _Default) ->
+    Expr;
+outside_of([Around | Rest], Expr, Default) ->
+    Vars = element(tuple_size(Around), Around),
+    case {uses_any(Expr, Vars), Around} of
+        {false, _} -> outside_of(Rest, Expr, Default);
+        {true, {rows, _}} -> Expr;
+        {true, {Choice, I, _}} -> outside_of(Rest, in_branch(Choice, I, Expr, Default), Default)
+    end.
+
+uses_any(Expr, Vars) ->
+    Used = collect_vars(Expr),
+    lists:any(fun(V) -> lists:member(V, Used) end, Vars).
 
 in_branch({block, L, Stmts}, _I, Expr, _Default) ->
     {block, L, Stmts ++ [Expr]};
@@ -493,10 +509,33 @@ fails(A, B) -> lyn_bdd:f_and(A, lyn_bdd:f_not(B)).
 record_read(_Ast, _Scope, 0) ->
     ok;
 record_read(Ast, Scope, Guard) ->
-    Found = [R || R <- reads(Ast, Scope, Guard, []), element(tuple_size(R), R) =/= 0],
+    Found = [R || R <- all_reads(Ast, Scope, Guard), element(tuple_size(R), R) =/= 0],
     St = get(?FLOW_KEY),
     put(?FLOW_KEY, St#{reads => Found ++ maps:get(reads, St)}),
     ok.
+
+all_reads(Ast, Scope, Guard) ->
+    put(?NAMES_KEY, 0),
+    [setelement(5, R, whatever_state(element(5, R))) || R <- reads(Ast, Scope, Guard, [])].
+
+%% A test that only the browser can answer. While the page is drawn the same test has the same answer; a handler can
+%% change state in between.
+browser_test(_Test, #{later := true}) ->
+    1;
+browser_test(Test, _Scope) ->
+    St = #{next_dec := Next, dec_by_ast := Known, decisions := All} = get(?FLOW_KEY),
+    Key = {browser, strip_lines(Test)},
+    case Known of
+        #{Key := Id} -> lyn_bdd:var(Id);
+        _ ->
+            put(?FLOW_KEY, St#{next_dec => Next + 1, dec_by_ast => Known#{Key => Next}, decisions => All#{Next => browser}}),
+            lyn_bdd:var(Next)
+    end.
+
+%% A condition as far as the server's answers go: is there any state for which it holds?
+whatever_state(Condition) ->
+    #{decisions := All} = get(?FLOW_KEY),
+    lyn_bdd:exists(Condition, fun(Id) -> maps:get(Id, All) =:= browser end).
 
 %% Only the fields that are asked for are sent, not the whole map
 reads({call, _, {remote, _, {atom, _, maps}, {atom, _, Fn}}, [KeyAst, {var, _, V} = Var | Rest]}, Scope, Guard, Acc)
@@ -504,6 +543,27 @@ reads({call, _, {remote, _, {atom, _, maps}, {atom, _, Fn}}, [KeyAst, {var, _, V
     reads(Rest, Scope, Guard, field_read(KeyAst, V, Var, Scope, Guard, Acc));
 reads({call, _, {remote, _, {atom, _, lyn}, {atom, _, prop}}, [{var, _, V} = Var, KeyAst]}, Scope, Guard, Acc) ->
     field_read(KeyAst, V, Var, Scope, Guard, Acc);
+%% `lists:map(fun(Row) -> ... end, Rows)`: like the comprehension
+reads({call, _, {remote, _, {atom, _, lists}, {atom, _, Fn}}, [Fun | Args]} = Call, Scope, Guard, Acc)
+  when Args =/= [], (Fn =:= map orelse Fn =:= flatmap orelse Fn =:= filtermap orelse Fn =:= foreach orelse Fn =:= filter orelse Fn =:= any
+       orelse Fn =:= all orelse Fn =:= partition orelse Fn =:= search orelse Fn =:= foldl orelse Fn =:= foldr) ->
+    Row = {var, 0, fresh_name(<<"LynRow">>)},
+    Given = {var, 0, fresh_name(<<"LynGiven">>)},
+    Params = [Row | [Given || _ <- tl(Args)]],
+    case {sources(Row, lists:last(Args), Scope), called(Fun, Params, Scope)} of
+        {none, _} -> reads_each(Call, Scope, Guard, Acc);
+        {_, none} -> reads_each(Call, Scope, Guard, Acc);
+        {Sources, {Choice, In}} ->
+            Inside = in_rows(Row, In#{bound => maps:merge(maps:get(bound, In, #{}), #{name(Given) => true})}),
+            leave_rows(reads(Choice, Inside, 1, []), Row, Sources, Guard, reads(Args, Scope, Guard, Acc))
+    end;
+%% A local fun reads what it reads with what it is called with
+reads({call, _, {var, _, F} = Fun, Args} = Call, Scope, Guard, Acc) when F =/= '_' ->
+    case called(Fun, Args, Scope) of
+        none -> reads_each(Call, Scope, Guard, Acc);
+        {{'case', _, Scrut, Clauses} = Choice, In} -> reads_branches(Choice, In, Guard, scrutinee_reads(Scrut, Clauses, Scope, Guard, Acc));
+        {Body, In} -> reads(Body, In, Guard, Acc)
+    end;
 reads({var, _, V}, Scope, Guard, Acc) when V =/= '_' ->
     VB = atom_to_binary(V, utf8),
     Derived = maps:get(derived, Scope, #{}),
@@ -516,8 +576,8 @@ reads({var, _, V}, Scope, Guard, Acc) when V =/= '_' ->
                 true -> Acc;
                 false ->
                     case {maps:find(VB, Derived), maps:take(VB, Hoisted)} of
-                        {{ok, DExpr}, _} -> reads(DExpr, Scope, Guard, Acc);
-                        {_, {FunAst, Others}} -> reads(FunAst, Scope#{hoisted => Others}, Guard, Acc);
+                        {{ok, DExpr}, _} -> reads(DExpr, Scope#{bound => #{}}, Guard, Acc);
+                        {_, {FunAst, Others}} -> reads(FunAst, Scope#{hoisted => Others, bound => #{}}, Guard, Acc);
                         _ -> Acc
                     end
             end
@@ -534,7 +594,7 @@ reads({atom, _, _} = Node, Scope, Guard, Acc) ->
 reads({'fun', _, {clauses, Clauses}}, Scope, Guard, Acc) ->
     lists:foldl(
         fun({clause, _, Params, Guards, Body}, A) ->
-            Inner = bind(Params, Scope),
+            Inner = (bind(Params, Scope))#{later => true},
             reads_body(Body, Inner, Guard, reads(Guards, Inner, Guard, A))
         end,
         Acc,
@@ -548,24 +608,15 @@ reads({clause, _, Pats, Guards, Body}, Scope, Guard, Acc) ->
     Inner = bind_new(Pats, Scope),
     reads_body(Body, Inner, Guard, reads([Pats, Guards], Inner, Guard, Acc));
 reads({lc, _, Expr, Quals}, Scope, Guard, Acc) ->
-    {S2, Acc1} = lists:foldl(
-        fun({generate, _, Pat, ListExpr}, {S, A}) -> {bind(Pat, S), reads(ListExpr, S, Guard, A)};
-           (Filter, {S, A}) -> {S, reads(Filter, S, Guard, A)}
-        end,
-        {Scope, Acc},
-        Quals
-    ),
-    reads(Expr, S2, Guard, Acc1);
+    reads_rows(Quals, Expr, Scope, Guard, Acc);
 reads({'case', _, Scrut, Clauses} = Ast, Scope, Guard, Acc) ->
-    reads_branches(Ast, Clauses, Scope, Guard, scrutinee_reads(Scrut, Clauses, Scope, Guard, Acc));
-reads({'if', _, Clauses} = Ast, Scope, Guard, Acc) ->
-    reads_branches(Ast, Clauses, Scope, Guard, Acc);
+    reads_branches(Ast, Scope, Guard, scrutinee_reads(Scrut, Clauses, Scope, Guard, Acc));
+reads({'if', _, _} = Ast, Scope, Guard, Acc) ->
+    reads_branches(Ast, Scope, Guard, Acc);
 reads({op, _, 'andalso', A, B}, Scope, Guard, Acc) ->
-    Acc1 = reads(A, Scope, Guard, Acc),
-    case foreseen(A, Scope) of
-        true -> reads(B, Scope, both_hold(Guard, condition(A, Scope, Guard)), Acc1);
-        false -> reads(B, Scope, Guard, Acc1)
-    end;
+    reads(B, Scope, both_hold(Guard, may(A, truthy, Scope)), reads(A, Scope, Guard, Acc));
+reads({op, _, 'orelse', A, B}, Scope, Guard, Acc) ->
+    reads(B, Scope, both_hold(Guard, may(A, false, Scope)), reads(A, Scope, Guard, Acc));
 reads(Tuple, Scope, Guard, Acc) when is_tuple(Tuple) ->
     reads(tuple_to_list(Tuple), Scope, Guard, Acc);
 reads(List, Scope, Guard, Acc) when is_list(List) ->
@@ -573,34 +624,253 @@ reads(List, Scope, Guard, Acc) when is_list(List) ->
 reads(_, _Scope, _Guard, Acc) ->
     Acc.
 
-%% Branches of a choice the server decides are read only by visitors for whom it takes that branch
-reads_branches(Ast, Clauses, Scope, Guard, Acc0) ->
-    ByServer = foreseen_choice(Ast, Scope),
+reads_each(Tuple, Scope, Guard, Acc) ->
+    reads(tuple_to_list(Tuple), Scope, Guard, Acc).
+
+%% What a branch reads goes to visitors for whom the choice can take that branch
+reads_branches(Choice, Scope, Guard, Acc0) ->
     lists:foldl(
-        fun({I, {clause, _, Pats, Guards, Body}}, A) ->
-            {G, Inner} = case ByServer of
-                true -> {both_hold(Guard, condition({branch, Ast, I}, Scope, Guard)), bind_foreseen(Ast, I, Pats, Scope)};
-                false -> {Guard, bind_new(Pats, Scope)}
-            end,
-            reads_body(Body, Inner, G, reads(Guards, Inner, Guard, reads(Pats, Inner, Guard, A)))
+        fun({{clause, _, Pats, Guards, Body}, Reached, Matched, Taken, Inner}, Acc) ->
+            Acc1 = reads(Pats, Inner, both_hold(Guard, Reached), Acc),
+            Acc2 = reads_guards(Guards, Inner, both_hold(Guard, Matched), Acc1),
+            reads_body(Body, Inner, both_hold(Guard, Taken), Acc2)
         end,
         Acc0,
-        lists:enumerate(Clauses)
+        branches_of(Choice, Scope)
     ).
+
+%% A guard is asked for only when those before it don't settle it
+reads_guards(Groups, Scope, Guard, Acc) ->
+    {_, Reads} = lists:foldl(
+        fun(Group, {Open, A}) ->
+            {_, A1} = lists:foldl(
+                fun(G, {Held, A2}) -> {both_hold(Held, may(G, true, Scope)), reads(G, Scope, Held, A2)} end,
+                {Open, A}, Group),
+            {both_hold(Open, element(2, guards_hold([Group], Scope))), A1}
+        end,
+        {Guard, Acc}, Groups),
+    Reads.
+
+%% The branches of a choice: [{Clause, Reached, Matched, Taken, ScopeInside}]. State can change any time, so what
+%% depends on it counts as possible; what the server knows by itself (a prop, a permission, the case of a value) doesn't
+%% change with state, and rules a branch out for good: `May andalso N < 5` can't be true when May isn't.
+branches_of(Choice, Scope) ->
+    Clauses = element(tuple_size(Choice), Choice),
+    case {foreseen_choice(Choice, Scope), Clauses, Choice} of
+        {_, [{clause, _, Pats, [], _} = Only], {'case', _, Scrut, _}} ->
+            [{Only, 1, 1, 1, bind_matched(hd(Pats), Scrut, Scope)}];
+        {true, _, _} ->
+            [{C, 1, 1, condition({branch, Choice, I}, Scope, 1), bind_foreseen(Choice, I, Pats, Scope)}
+             || {I, {clause, _, Pats, _, _} = C} <- lists:enumerate(Clauses)];
+        {false, _, _} ->
+            Values = case Choice of {'case', _, Of, _} -> leaves(Of, Scope); _ -> [] end,
+            {Branches, _} = lists:mapfoldl(
+                fun({clause, _, Pats, Guards, _} = C, Before) ->
+                    {{Fits, Misses}, Inner} = case {Choice, Pats} of
+                        {{'case', _, S, _}, [Pat]} -> {matches(Values, Pat, Scope), bind_matched(Pat, S, Scope)};
+                        _ -> {{1, 0}, Scope}
+                    end,
+                    {Holds, Fails} = guards_hold(Guards, Inner),
+                    Matched = both_hold(Before, Fits),
+                    {{C, Before, Matched, both_hold(Matched, Holds), Inner}, both_hold(Before, either(Misses, Fails))}
+                end,
+                1, Clauses),
+            Branches
+    end.
+
+%% {may hold, may not hold}
+guards_hold([], _Scope) ->
+    {1, 0};
+guards_hold(Groups, Scope) ->
+    {any_of([all_of([may(G, true, Scope) || G <- Group]) || Group <- Groups]),
+     all_of([any_of([may(G, not_true, Scope) || G <- Group]) || Group <- Groups])}.
+
+either(A, B) -> lyn_bdd:f_or(A, B).
+any_of(Conditions) -> lists:foldl(fun lyn_bdd:f_or/2, 0, Conditions).
+all_of(Conditions) -> lists:foldl(fun lyn_bdd:f_and/2, 1, Conditions).
+
+%% {may match, may not match} for the values an expression can have
+matches(Values, Pat, Scope) ->
+    Each = [{G, match_one(A, Pat, S, Scope)} || {G, A, S} <- Values],
+    Vars = [V || V <- all_vars(Pat)],
+    Misses = case length(Vars) =:= length(lists:usort(Vars)) of
+        true -> any_of([both_hold(G, No) || {G, {_, No}} <- Each]);
+        false -> 1
+    end,
+    {any_of([both_hold(G, Yes) || {G, {Yes, _}} <- Each]), Misses}.
+
+match_one(_, {var, _, '_'}, _, _) ->
+    {1, 0};
+match_one(Ast, {match, _, P1, P2}, S, Scope) ->
+    {Y1, N1} = match_one(Ast, P1, S, Scope),
+    {Y2, N2} = match_one(Ast, P2, S, Scope),
+    {both_hold(Y1, Y2), either(N1, N2)};
+match_one(Ast, {atom, _, B}, S, _) when is_boolean(B) ->
+    {may(Ast, B, S), may(Ast, case B of true -> not_true; false -> not_false end, S)};
+match_one(Ast, Pat, S, Scope) ->
+    New = case Pat of {var, _, _} -> unknown([Pat], Scope) =/= []; _ -> false end,
+    case New orelse (foreseen(Ast, S) andalso server_only(Pat, Scope)) of
+        true when New ->
+            {1, 0};
+        true ->
+            %% (of the two places in the code, the one further in knows the names of both)
+            At = case length(maps:get(within, S, [])) > length(maps:get(within, Scope, [])) of true -> S; false -> Scope end,
+            Yes = condition({'case', 0, Ast, [{clause, 0, [Pat], [], [{atom, 0, true}]}, {clause, 0, [{var, 0, '_'}], [], [{atom, 0, false}]}]}, At, 1),
+            {Yes, lyn_bdd:f_not(Yes)};
+        false ->
+            match_parts(Ast, Pat, S, Scope)
+    end.
+
+match_parts({tuple, _, As}, {tuple, _, Ps}, S, Scope) when length(As) =:= length(Ps) ->
+    Parts = [matches(leaves(A, S), P, Scope) || {A, P} <- lists:zip(As, Ps)],
+    {all_of([Y || {Y, _} <- Parts]), any_of([N || {_, N} <- Parts])};
+match_parts({tuple, _, _}, {tuple, _, _}, _, _) ->
+    {0, 1};
+match_parts({cons, L, A, As}, {cons, _, P, Ps}, S, Scope) ->
+    match_parts({tuple, L, [A, As]}, {tuple, L, [P, Ps]}, S, Scope);
+match_parts(Ast, Pat, S, _) ->
+    case browser_test({Pat, Ast}, S) of
+        1 -> {1, 1};
+        Test -> {Test, lyn_bdd:f_not(Test)}
+    end.
+
+%% The scope after `Pat = Ast`, or in a branch with that pattern: what is known of the names in it
+bind_matched({var, _, '_'}, _Ast, Scope) ->
+    Scope;
+bind_matched({match, _, P1, P2}, Ast, Scope) ->
+    bind_matched(P2, Ast, bind_matched(P1, Ast, Scope));
+bind_matched({tuple, _, Ps}, {tuple, _, As}, Scope) when length(Ps) =:= length(As) ->
+    lists:foldl(fun({P, A}, S) -> bind_matched(P, A, S) end, Scope, lists:zip(Ps, As));
+bind_matched(Pat, Ast, Scope) ->
+    case {unknown([Pat], Scope), foreseen(Ast, Scope) andalso server_only(Pat, Scope), Pat} of
+        {[], _, _} -> Scope;
+        {_, true, _} -> bind_foreseen({'case', 0, Ast, [{clause, 0, [Pat], [], [{atom, 0, true}]}]}, 1, [Pat], Scope);
+        {[V], false, {var, _, _}} -> bind_all([V], {expr, Ast, Scope}, Scope);
+        {New, false, _} -> bind_all(New, Scope)
+    end.
+
+%% The expressions whose value Ast can have, and when: [{Condition, Ast, Scope}]
+leaves(Ast, Scope) ->
+    case foreseen(Ast, Scope) of
+        true -> [{1, Ast, Scope}];
+        false -> open_leaves(Ast, Scope)
+    end.
+
+open_leaves({var, _, V} = Var, Scope) ->
+    VB = name(V),
+    case {maps:get(VB, maps:get(bound, Scope, #{}), none), maps:get(VB, maps:get(derived, Scope, #{}), none)} of
+        {{expr, Ast, At}, _} -> leaves(Ast, At);
+        {none, Ast} when Ast =/= none -> leaves(Ast, Scope#{bound => #{}});
+        _ -> [{1, Var, Scope}]
+    end;
+open_leaves(Choice, Scope) when element(1, Choice) =:= 'case'; element(1, Choice) =:= 'if' ->
+    [{both_hold(Taken, G), A, S}
+     || {{clause, _, _, _, Body}, _, _, Taken, Inner} <- branches_of(Choice, Scope), Taken =/= 0,
+        {G, A, S} <- open_leaves({block, 0, Body}, Inner)];
+open_leaves({block, _, Stmts}, Scope) ->
+    leaves(lists:last(Stmts), lists:foldl(fun after_statement/2, Scope, lists:droplast(Stmts)));
+open_leaves({match, _, _, Rhs}, Scope) ->
+    leaves(Rhs, Scope);
+open_leaves({call, _, Fun, Args} = Call, Scope) when element(1, Fun) =:= var; element(1, Fun) =:= 'fun' ->
+    case called(Fun, Args, Scope) of
+        none -> [{1, Call, Scope}];
+        {Body, In} -> leaves(Body, In)
+    end;
+open_leaves(Ast, Scope) ->
+    [{1, Ast, Scope}].
+
+after_statement({match, _, Pat, Rhs}, Scope) -> bind_matched(Pat, Rhs, Scope);
+after_statement(_, Scope) -> Scope.
+
+%% May the browser find Ast to be true (or false, or anything but true, ...), as far as the server knows? An error counts
+%% as `not_true` and `not_false`: a guard with one doesn't hold.
+may(Ast, Is, Scope) ->
+    any_of([both_hold(G, may_be(A, Is, S)) || {G, A, S} <- leaves(Ast, Scope)]).
+
+may_be({atom, _, B}, Is, _) when is_boolean(B) ->
+    case Is of
+        true when B -> 1;
+        truthy when B -> 1;
+        false when not B -> 1;
+        not_true when not B -> 1;
+        not_false when B -> 1;
+        _ -> 0
+    end;
+may_be(Ast, Is, Scope) ->
+    case foreseen(Ast, Scope) of
+        true when Is =:= truthy -> condition(Ast, Scope, 1);
+        true when Is =:= not_true -> lyn_bdd:f_not(may_be(Ast, true, Scope));
+        true when Is =:= not_false -> lyn_bdd:f_not(may_be(Ast, false, Scope));
+        true -> condition({op, 0, '=:=', Ast, {atom, 0, Is}}, Scope, 1);
+        false -> may_come(Ast, Is, Scope)
+    end.
+
+may_come({op, _, 'not', A}, Is, S) ->
+    may(A, case Is of true -> false; truthy -> false; false -> true; not_true -> not_false; not_false -> not_true end, S);
+may_come({op, _, 'andalso', A, B}, Is, S) ->
+    case Is of
+        true -> both_hold(may(A, true, S), may(B, true, S));
+        truthy -> both_hold(may(A, truthy, S), may(B, truthy, S));
+        false -> either(may(A, false, S), both_hold(may(A, true, S), may(B, false, S)));
+        not_true -> either(may(A, not_true, S), may(B, not_true, S));
+        not_false -> either(both_hold(may(A, true, S), may(B, not_false, S)), may_fail(A, S))
+    end;
+may_come({op, _, 'orelse', A, B}, Is, S) ->
+    case Is of
+        false -> both_hold(may(A, false, S), may(B, false, S));
+        not_true -> either(both_hold(may(A, false, S), may(B, not_true, S)), may_fail(A, S));
+        not_false -> either(may(A, not_false, S), may(B, not_false, S));
+        _ -> either(may(A, Is, S), both_hold(may(A, false, S), may(B, Is, S)))
+    end;
+may_come({op, _, 'and', A, B}, Is, S) ->
+    case Is of
+        false -> either(may(A, false, S), may(B, false, S));
+        not_true -> either(may(A, not_true, S), may(B, not_true, S));
+        not_false -> any_of([both_hold(may(A, not_false, S), may(B, not_false, S)), may_fail(A, S), may_fail(B, S)]);
+        _ -> both_hold(may(A, true, S), may(B, true, S))
+    end;
+may_come({op, _, 'or', A, B}, Is, S) ->
+    case Is of
+        false -> both_hold(may(A, false, S), may(B, false, S));
+        not_true -> any_of([both_hold(may(A, not_true, S), may(B, not_true, S)), may_fail(A, S), may_fail(B, S)]);
+        not_false -> either(may(A, not_false, S), may(B, not_false, S));
+        _ -> either(may(A, true, S), may(B, true, S))
+    end;
+may_come({op, L, Op, {atom, _, B} = Known, A}, Is, S) when is_boolean(B), element(1, A) =/= atom ->
+    may_come({op, L, Op, A, Known}, Is, S);
+may_come({op, _, Op, A, {atom, _, B}}, Is, S) when is_boolean(B), (Op =:= '=:=' orelse Op =:= '==') ->
+    Other = case B of true -> not_true; false -> not_false end,
+    may(A, case Is of true -> B; truthy -> B; not_false -> case B of true -> not_false; false -> not_true end; _ -> Other end, S);
+may_come({op, L, Op, A, {atom, _, B} = Known}, Is, S) when is_boolean(B), (Op =:= '=/=' orelse Op =:= '/=') ->
+    may_come({op, L, 'not', {op, L, '=:=', A, Known}}, Is, S);
+may_come(Ast, Is, S) ->
+    Test = browser_test(Ast, S),
+    case {Is, may_fail(Ast, S)} of
+        _ when Test =:= 1 -> 1;
+        {true, _} -> Test;
+        {_, _} when Is =:= false; Is =:= not_true -> lyn_bdd:f_not(Test);
+        {_, 0} -> Test;
+        _ -> 1
+    end.
+
+%% May it end in an error, or give neither true nor false?
+may_fail({op, _, Op, A, B}, _) when Op =:= '<'; Op =:= '>'; Op =:= '=<'; Op =:= '>='; Op =:= '=='; Op =:= '=:='; Op =:= '/='; Op =:= '=/=' ->
+    case lists:all(fun(E) -> lists:member(element(1, E), [var, atom, integer, float, char, bin, string, nil]) end, [A, B]) of true -> 0; false -> 1 end;
+may_fail({op, _, Op, A, B}, S) when Op =:= 'andalso'; Op =:= 'orelse'; Op =:= 'and'; Op =:= 'or' ->
+    either(may_fail(A, S), may_fail(B, S));
+may_fail({op, _, 'not', A}, S) ->
+    may_fail(A, S);
+may_fail(A, S) ->
+    case foreseen(A, S) of
+        true -> both_hold(may(A, not_true, S), may(A, not_false, S));
+        false -> 1
+    end.
 
 %% Statements: what one binds the next ones know
 reads_body(Stmts, Scope0, Guard, Acc0) ->
     {_, Reads} = lists:foldl(
         fun(Stmt, {Scope, Acc}) ->
-            After = case Stmt of
-                {match, _, {var, _, _} = Var, Rhs} ->
-                    case foreseen(Rhs, Scope) of
-                        true -> bind_foreseen({block, 0, [Stmt]}, 0, [Var], Scope);
-                        false -> bind_new([Var], Scope)
-                    end;
-                {match, _, Pat, _} -> bind_new([Pat], Scope);
-                _ -> Scope
-            end,
+            After = after_statement(Stmt, Scope),
             %% (the pattern after it: a name that is already bound is compared with)
             {After, reads(case Stmt of {match, _, P, _} -> P; _ -> [] end, After, Guard,
                 reads(case Stmt of {match, _, _, R} -> R; _ -> Stmt end, Scope, Guard, Acc))}
@@ -610,15 +880,270 @@ reads_body(Stmts, Scope0, Guard, Acc0) ->
     ),
     Reads.
 
-%% `case User of #{<<"name">> := N} -> ...`: the keys of the patterns, not all of User
+%% ---- Calls of a fun that is in sight: its body, with what it is called with in place of its parameters
+
+%% none | {Ast, Scope}. Plain arguments go where the parameter was, so they are read where the fun reads them.
+called(Fun, Args, Scope) ->
+    case in_sight(Fun, Scope) of
+        {Clauses, In, Internal} ->
+            case lists:all(fun({clause, _, Ps, _, _}) -> length(Ps) =:= length(Args) end, Clauses) of
+                true ->
+                    put(?NODES_KEY, maps:get(jsx_nodes, In, #{})),
+                    Renamed = [put_in(C, Args, Internal) || C <- Clauses],
+                    In1 = In#{jsx_nodes => erase(?NODES_KEY)},
+                    {as_choice(Renamed, Args), In1};
+                false ->
+                    none
+            end;
+        none ->
+            none
+    end.
+
+in_sight({'fun', _, {clauses, Clauses}}, Scope) ->
+    {Clauses, Scope, fun(Ps, _) -> [V || V <- collect_vars(Ps), is_known(V, Scope)] end};
+in_sight({var, _, F}, Scope) ->
+    Bound = maps:get(bound, Scope, #{}),
+    case maps:is_key(name(F), Bound) of
+        true -> none;
+        false ->
+            case maps:take(name(F), maps:get(hoisted, Scope, #{})) of
+                {{'fun', _, {clauses, Clauses}}, Others} ->
+                    Outer = fun(V) -> is_known(V, Scope#{bound => #{}}) andalso maps:get(V, maps:get(locals, Scope, #{}), true) =/= branch end,
+                    Internal = fun(Ps, Body) -> lists:usort(collect_vars(Ps) ++ [V || V <- deep_vars(Body, Scope), not Outer(V)]) end,
+                    Free = [V || {clause, _, Ps, Gs, Body} <- Clauses, V <- deep_vars([Gs, Body], Scope), not lists:member(V, collect_vars(Ps)), Outer(V)],
+                    %% (a name that means something else where it is called)
+                    case lists:any(fun(V) -> maps:is_key(V, Bound) end, Free) of
+                        true -> none;
+                        false -> {Clauses, Scope#{hoisted => Others}, Internal}
+                    end;
+                _ -> none
+            end
+    end;
+in_sight(_, _) ->
+    none.
+
+is_known(V, Scope) ->
+    lists:any(fun(K) -> maps:is_key(V, maps:get(K, Scope, #{})) end, [locals, states, derived, hoisted, setters, bound]).
+
+put_in({clause, L, Ps, Gs, Body}, Args, Internal) ->
+    Names = maps:from_list([{V, {var, 0, fresh_name(<<V/binary, "__">>)}} || V <- Internal(Ps, [Gs, Body])]),
+    {Pats, Given} = lists:mapfoldl(
+        fun({{var, _, V} = P, A}, M) when V =/= '_' ->
+                case is_plain(A) andalso not is_shadowed(name(V), Body) of
+                    true -> {{var, 0, '_'}, M#{name(V) => A}};
+                    false -> {P, M}
+                end;
+           ({P, _}, M) -> {P, M}
+        end,
+        Names, lists:zip(Ps, Args)),
+    {clause, L, rename(Pats, Names), rename(Gs, Given), rename(Body, Given)}.
+
+%% Is the name bound once more further in, by a fun or a comprehension?
+is_shadowed(V, Body) ->
+    walk_any(Body, fun
+        ({'fun', _, {clauses, Clauses}}) -> lists:any(fun({clause, _, Ps, _, _}) -> lists:member(V, collect_vars(Ps)) end, Clauses);
+        ({generate, _, Pat, _}) -> lists:member(V, collect_vars(Pat));
+        ({atom, _, _} = Node) ->
+            case jsx_id(Node) of {ok, Id} -> is_shadowed(V, maps:to_list(maps:get(Id, get(?NODES_KEY)))); none -> false end;
+        (M) when is_map(M) -> is_shadowed(V, maps:values(M));
+        (_) -> false
+    end).
+
+is_plain({var, _, V}) -> V =/= '_';
+is_plain({bin, _, [{bin_element, _, {string, _, _}, default, default}]}) -> true;
+is_plain(Ast) -> lists:member(element(1, Ast), [atom, integer, float, char, nil]).
+
+as_choice([{clause, _, Pats, [], Body}] = Clauses, Args) ->
+    case kept(Clauses, Args) of
+        [] -> {block, 0, Body};
+        Columns -> {'case', 0, columns(Columns, Args), [{clause, 0, [columns(Columns, Pats)], [], Body}]}
+    end;
+as_choice(Clauses, Args) ->
+    Columns = kept(Clauses, Args),
+    {'case', 0, columns(Columns, Args), [{clause, L, [columns(Columns, Pats)], Gs, Body} || {clause, L, Pats, Gs, Body} <- Clauses]}.
+
+%% The arguments that a pattern looks at, or that take work
+kept(Clauses, Args) ->
+    [I || {I, A} <- lists:enumerate(Args),
+          not (is_plain(A) andalso lists:all(fun({clause, _, Ps, _, _}) -> element(3, lists:nth(I, Ps)) =:= '_' end, Clauses))].
+
+columns([], _) -> {atom, 0, ok};
+columns([I], List) -> lists:nth(I, List);
+columns(Is, List) -> {tuple, 0, [lists:nth(I, List) || I <- Is]}.
+
+rename({var, _, V} = Var, Names) ->
+    maps:get(name(V), Names, Var);
+rename({atom, L, _} = Node, Names) ->
+    case jsx_id(Node) of
+        {ok, Id} ->
+            El = rename(maps:get(Id, get(?NODES_KEY)), Names),
+            New = 1000000 + fresh_number(),
+            put(?NODES_KEY, (get(?NODES_KEY))#{New => El}),
+            {atom, L, binary_to_atom(<<"__lyn_jsx_", (integer_to_binary(New))/binary, "__">>, utf8)};
+        none -> Node
+    end;
+rename(T, Names) when is_tuple(T) -> list_to_tuple(rename(tuple_to_list(T), Names));
+rename([H | T], Names) -> [rename(H, Names) | rename(T, Names)];
+rename(M, Names) when is_map(M) -> maps:map(fun(_, V) -> rename(V, Names) end, M);
+rename(Other, _) -> Other.
+
+%% The names in Ast, in its markup too
+deep_vars(Ast, Scope) ->
+    lists:usort(all_vars(Ast) ++ lists:append(collect(Ast, fun(Node) ->
+        case jsx_id(Node) of
+            {ok, Id} -> [deep_vars(el_code(maps:get(Id, maps:get(jsx_nodes, Scope, #{}))), Scope)];
+            none -> []
+        end
+    end))).
+
+el_code(#{attrs := Attrs, children := Children}) ->
+    [E || #{kind := expr, value := #{ast := E}} <- Attrs] ++
+        lists:append([case C of #{type := element} -> el_code(C); #{type := expr, ast := E} -> [E]; _ -> [] end || C <- Children]).
+
+all_vars(Ast) ->
+    collect(Ast, fun({var, _, V}) when V =/= '_' -> [name(V)]; (_) -> [] end).
+
+fresh_name(Base) ->
+    binary_to_atom(<<Base/binary, (integer_to_binary(fresh_number()))/binary>>, utf8).
+
+fresh_number() ->
+    N = get(?NAMES_KEY) + 1,
+    put(?NAMES_KEY, N),
+    N.
+
+name({var, _, V}) -> name(V);
+name(V) -> atom_to_binary(V, utf8).
+
+%% ---- Lists: what stands behind a condition about a row goes to visitors who have such a row
+
+reads_rows([], Expr, Scope, Guard, Acc) ->
+    reads(Expr, Scope, Guard, Acc);
+reads_rows([{generate, L, Pat0, List} | Rest0], Expr0, Scope, Guard, Acc0) ->
+    Acc = reads(List, Scope, Guard, Acc0),
+    %% (a generator's names are new ones)
+    {Pat, Rest, Expr, In} = case [V || V <- collect_vars(Pat0), is_known(V, Scope)] of
+        [] -> {Pat0, Rest0, Expr0, Scope};
+        Known ->
+            put(?NODES_KEY, maps:get(jsx_nodes, Scope, #{})),
+            {P, R, E} = rename({Pat0, Rest0, Expr0}, maps:from_list([{V, {var, 0, fresh_name(<<V/binary, "__">>)}} || V <- Known])),
+            {P, R, E, Scope#{jsx_nodes => erase(?NODES_KEY)}}
+    end,
+    Row = case Pat of {var, _, V1} when V1 =/= '_' -> Pat; _ -> {var, 0, fresh_name(<<"LynRow">>)} end,
+    case {sources(Row, List, In), Pat, leaves(List, In)} of
+        {none, {tuple, _, [Number, Item]}, [{1, {call, _, {remote, _, {atom, _, lists}, {atom, _, enumerate}}, Of}, At}]} ->
+            Numbered = At#{bound => maps:merge(maps:get(bound, At, #{}), maps:get(bound, bind([Number], In), #{})), jsx_nodes => maps:get(jsx_nodes, In)},
+            reads_rows([{generate, L, Item, lists:last(Of)} | Rest], Expr, Numbered, Guard, Acc);
+        {none, _, _} ->
+            reads_rows(Rest, Expr, bind([Pat], In), Guard, Acc);
+        {Sources, _, _} ->
+            Inside = in_rows(Row, In),
+            {Fits, _} = case Pat of Row -> {1, 0}; _ -> matches([{1, Row, Inside}], Pat, Inside) end,
+            leave_rows(reads_rows(Rest, Expr, bind_matched(Pat, Row, Inside), Fits, []), Row, Sources, Guard, Acc)
+    end;
+reads_rows([Filter | Rest], Expr, Scope, Guard, Acc) ->
+    reads_rows(Rest, Expr, Scope, both_hold(Guard, may(Filter, true, Scope)), reads(Filter, Scope, Guard, Acc)).
+
+in_rows(Row, Scope) ->
+    Vars = [name(Row)],
+    S = bind_all(Vars, server, Scope),
+    S#{within => [{rows, Vars} | maps:get(within, Scope, [])]}.
+
+%% Where the rows come from, if the server has them all: [{Condition, List, Scope, What a row must be to be there}], or
+%% `none`. The browser may leave some out, turn them round or cut them off.
+sources(Row, List, Scope) ->
+    lists:foldl(
+        fun(_, none) -> none;
+           ({G, Ast, S}, Acc) ->
+            case source(Row, Ast, S) of
+                none -> none;
+                Found -> [{both_hold(G, G1), L, S1, Conds} || {G1, L, S1, Conds} <- Found] ++ Acc
+            end
+        end,
+        [], leaves(List, Scope)).
+
+source(_Row, {nil, _}, _S) ->
+    [];
+source(Row, {op, _, '++', A, B}, S) ->
+    case {sources(Row, A, S), sources(Row, B, S)} of
+        {none, _} -> none;
+        {_, none} -> none;
+        {X, Y} -> X ++ Y
+    end;
+source(Row, {op, _, '--', A, _}, S) ->
+    sources(Row, A, S);
+source(Row, {call, _, {remote, _, {atom, _, lists}, {atom, _, Fn}}, Args} = Call, S) ->
+    Of = case {Fn, Args} of
+        {filter, [F, L]} -> {L, [{call, 0, F, [Row]}]};
+        {_, [_, L]} when Fn =:= takewhile; Fn =:= dropwhile; Fn =:= sort; Fn =:= usort; Fn =:= keysort; Fn =:= nthtail -> {L, []};
+        {_, [L]} when Fn =:= reverse; Fn =:= sort; Fn =:= usort; Fn =:= droplast; Fn =:= uniq -> {L, []};
+        {sublist, [L | _]} -> {L, []};
+        _ -> none
+    end,
+    case Of of
+        none -> known_rows(Call, S);
+        {From, Conds} ->
+            case sources(Row, From, S) of
+                none -> none;
+                Found -> [{G, L1, S1, [{C, S} || C <- Conds] ++ Cs} || {G, L1, S1, Cs} <- Found]
+            end
+    end;
+source(Row, {lc, _, {var, _, X} = Item, [{generate, _, Pat, L} | Quals]} = List, S) ->
+    Whole = case Pat of {var, _, X} -> true; {match, _, {var, _, X}, _} -> true; {match, _, _, {var, _, X}} -> true; _ -> false end,
+    case foreseen(List, S) orelse not Whole of
+        true -> known_rows(List, S);
+        false ->
+            case sources(Row, L, S) of
+                none -> none;
+                Found ->
+                    Filters = lists:takewhile(fun(Q) -> element(1, Q) =/= generate end, Quals),
+                    Test = lists:foldr(fun(Q, T) -> {op, 0, 'andalso', Q, T} end, {atom, 0, true}, Filters),
+                    Cond = {call, 0, {'fun', 0, {clauses, [{clause, 0, [Pat], [], [Test]}, {clause, 0, [{var, 0, '_'}], [], [{atom, 0, false}]}]}}, [Row]},
+                    _ = Item,
+                    [{G, L1, S1, [{Cond, S} | Cs]} || {G, L1, S1, Cs} <- Found]
+            end
+    end;
+source(_Row, List, S) ->
+    known_rows(List, S).
+
+known_rows(List, S) ->
+    case foreseen(List, S) of true -> [{1, List, S, []}]; false -> none end.
+
+%% What was read for a row, as reads of the whole list: for visitors with a row for which that condition holds
+leave_rows(Found, Row, Sources, Guard, Acc) ->
+    From = [{G, List, S, all_of([may(C, true, in_rows(Row, CS)) || {C, CS} <- Conds])} || {G, List, S, Conds} <- Sources],
+    {Reads, _} = lists:mapfoldl(
+        fun({local, V, Path, Value, G}, Known) ->
+            Outside = case Known of
+                #{G := O} -> O;
+                _ -> any_of([both_hold(SG, some_row(whatever_state(both_hold(G, C)), Row, List, S)) || {SG, List, S, C} <- From])
+            end,
+            {{local, V, Path, Value, both_hold(Guard, Outside)}, Known#{G => Outside}}
+        end,
+        #{}, Found),
+    [R || R <- Reads, element(5, R) =/= 0] ++ Acc.
+
+some_row(Holds, Row, List, Scope) ->
+    #{decisions := All} = get(?FLOW_KEY),
+    Ids = lyn_bdd:support(Holds),
+    case lists:any(fun(Id) -> uses_any(maps:get(Id, All), [name(Row)]) end, Ids) of
+        false ->
+            Holds;
+        true ->
+            Nodes = erl_parse:abstract(maps:from_list(lyn_bdd:reachable(Holds)), 0),
+            Tests = {map, 0, [{map_field_assoc, 0, {integer, 0, Id}, {'fun', 0, {clauses, [{clause, 0, [], [], [maps:get(Id, All)]}]}}} || Id <- Ids]},
+            Test = {call, 0, {remote, 0, {atom, 0, lyn_component_context}, {atom, 0, holds}}, [{integer, 0, Holds}, Nodes, Tests]},
+            condition({call, 0, {remote, 0, {atom, 0, lists}, {atom, 0, any}}, [{'fun', 0, {clauses, [{clause, 0, [Row], [], [Test]}]}}, List]}, Scope, 1)
+    end.
+
+%% `case User of #{<<"name">> := N} -> ...`: the keys of the patterns, not all of User. What a pattern only gives a name
+%% goes to visitors for whom that pattern matches.
 scrutinee_reads({var, _, V} = Var, Clauses, Scope, Guard, Acc) ->
     Keys = [pattern_keys(Pats) || {clause, _, Pats, _, _} <- Clauses],
-    case Keys =/= [] andalso not lists:member(none, Keys) andalso is_server_var(atom_to_binary(V, utf8), Scope) of
+    case Keys =/= [] andalso not lists:member(none, Keys) andalso is_server_var(name(V), Scope) of
         true ->
-            VB = atom_to_binary(V, utf8),
-            case lists:usort(lists:append(Keys)) of
+            case lists:append(Keys) of
                 [] -> reads(Var, Scope, Guard, Acc);
-                Ks -> [read(VB, [K], Scope, Guard) || K <- Ks] ++ Acc
+                _ -> lists:append([keys_read(Var, Pat, Ks, Scope, Guard) || {{clause, _, [Pat], _, _}, Ks} <- lists:zip(Clauses, Keys), Ks =/= []]) ++ Acc
             end;
         false ->
             reads(Var, Scope, Guard, Acc)
@@ -626,10 +1151,16 @@ scrutinee_reads({var, _, V} = Var, Clauses, Scope, Guard, Acc) ->
 scrutinee_reads(Scrut, _Clauses, Scope, Guard, Acc) ->
     reads(Scrut, Scope, Guard, Acc).
 
+keys_read({var, _, V} = Var, Pat, Keys, Scope, Guard) ->
+    {Fits, _} = matches([{1, Var, Scope}], Pat, Scope),
+    [read(name(V), [K], Scope, case New andalso unknown([Of], Scope) =/= [] of true -> both_hold(Guard, Fits); false -> Guard end)
+     || {K, Of} <- Keys, New <- [element(1, Of) =:= var]].
+
+%% [{Key, Pattern of its value}] | none
 pattern_keys([{var, _, '_'}]) -> [];
 pattern_keys([{map, _, Fields}]) ->
-    Ks = [case F of {map_field_exact, _, K, _} -> static_key(K); _ -> none end || F <- Fields],
-    case lists:member(none, Ks) of true -> none; false -> [K || {ok, K} <- Ks] end;
+    Ks = [case F of {map_field_exact, _, K, Of} -> {static_key(K), Of}; _ -> none end || F <- Fields],
+    case [x || K <- Ks, K =:= none orelse element(1, K) =:= none] of [] -> [{K, Of} || {{ok, K}, Of} <- Ks]; _ -> none end;
 pattern_keys(_) -> none.
 
 field_read(KeyAst, V, Var, Scope, Guard, Acc) ->
@@ -658,10 +1189,8 @@ reads_el(#{attrs := Attrs, children := Children}, Scope, Guard0, Acc) ->
             Perm = {bin, 0, [{bin_element, 0, {string, 0, unicode:characters_to_list(P)}, default, default}]},
             both_hold(Guard0, permission_condition(Perm, Scope, Guard0));
         [#{kind := expr, value := #{ast := E}} | _] ->
-            case foreseen(E, Scope) of
-                true -> both_hold(Guard0, permission_condition(E, Scope, Guard0));
-                false -> Guard0
-            end;
+            Held = [case foreseen(P, S) of true -> both_hold(G, permission_condition(P, S, G)); false -> G end || {G, P, S} <- leaves(E, Scope)],
+            both_hold(Guard0, any_of(Held));
         _ -> Guard0
     end,
     Acc1 = lists:foldl(
@@ -805,5 +1334,13 @@ strip_lines({T, _L, A}) -> {T, 0, strip_lines(A)};
 strip_lines({T, _L, A, B}) -> {T, 0, strip_lines(A), strip_lines(B)};
 strip_lines({T, _L, A, B, C}) -> {T, 0, strip_lines(A), strip_lines(B), strip_lines(C)};
 strip_lines({T, _L, A, B, C, D}) -> {T, 0, strip_lines(A), strip_lines(B), strip_lines(C), strip_lines(D)};
+strip_lines({clauses, Clauses}) -> {clauses, strip_lines(Clauses)};
 strip_lines(L) when is_list(L) -> [strip_lines(E) || E <- L];
 strip_lines(X) -> X.
+
+collect(Ast, F) ->
+    F(Ast) ++ case Ast of
+        _ when is_tuple(Ast) -> collect(tuple_to_list(Ast), F);
+        [H | T] -> collect(H, F) ++ collect(T, F);
+        _ -> []
+    end.
