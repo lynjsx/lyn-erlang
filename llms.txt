@@ -11,7 +11,7 @@
 - Live: `Tasks = live(list_tasks())` with an `-rpc` function; `P = live(<<"job:7">>, job_percent(7))` for a channel, `lyn_live:publish(<<"job:7">>, 40)`.
 - HTTP state: `{Data, Loading, Err, Run} = call(<<"/api/data">>, #{initial => #{}})`.
 - Handlers: `onClick={fun() -> ... end}`, `onInput={fun(E) -> Draft := E.target.value end}`, `onSubmit={fun(E) -> E.preventDefault(), Rows := add_row(Draft) end}`.
-- Lists: `{[<li key={maps:get(<<"id">>, X)}>{maps:get(<<"name">>, X)}</li> || X <- Items]}`. `case` and `if` work anywhere in markup.
+- Lists: `{[<li key={maps:get(<<"id">>, X)}>{maps:get(<<"name">>, X)}</li> || X <- Items]}`. `case` and `if` work anywhere in markup. A value that only a refused branch reads isn't sent, also in `case May andalso Open of ...` with state in it; a list that the browser draws is sent whole.
 
 ## Rules
 - A browser can call a function only if it is marked `-rpc.` and browser code calls it. Check the user inside it or with a guard: anybody can send the request.

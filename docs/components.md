@@ -44,7 +44,33 @@ size_hint() ->
     end.
 ```
 
-A branch that the server rules out (`case IsAdmin of ...`, `can(...)`, `permission="..."`) isn't sent at all, and neither is its data.
+A branch that the server rules out (`case IsAdmin of ...`, `can(...)`, `permission="..."`) isn't drawn, and its data isn't sent. That holds when state is in the same condition too: the server works out the part that it knows, and state never changes what that part says.
+
+```erlang
+-module(salary).
+
+-component.
+salary(#{<<"staff">> := Staff, <<"may">> := May, <<"budget">> := Budget}) ->
+    Open = state(false),
+    <section>
+        <button onClick={fun() -> Open := not Open end}>Details</button>
+        {case May andalso Open of true -> <p>{Budget}</p>; false -> undefined end}
+        <ul>{[case maps:get(<<"leaver">>, P) andalso Open of
+                true -> <li>{maps:get(<<"name">>, P)}: of {Budget}</li>;
+                false -> <li>{maps:get(<<"name">>, P)}</li>
+              end || P <- Staff]}</ul>
+    </section>.
+```
+
+`Budget` is in the page of a visitor who may see it, or when one of the staff is a leaver; in every other page it is nowhere, whatever `Open` is. The same goes for `orelse`, `if`, guards, patterns (`case {May, Open} of {true, true} -> ...`), a name for the condition (`Show = May andalso Open`), local funs, filters of a list, attributes and handlers.
+
+What is sent, also when a condition hides it:
+
+- **A list that the browser draws**, with everything its rows hold: `Staff` above goes out whole, `leaver` included. Take out what a visitor may not see in the function that loads the rows, or give the component only the fields it needs.
+- **What a component is given**, where it is drawn: `<Card secret={S} open={Open} />` sends `S` even if `card` doesn't show it. Put the condition around `<Card>`.
+- **What depends on state alone**: `Open andalso Budget` sends `Budget`, for the browser has to show it without asking. Fetch it with a [server function](#server-functions) when it is asked for.
+- **Rows that are in state**, or that `maps:map/2`, `maps:fold/3` and the like go through: the server doesn't know what a row will be, so a condition about the row counts as "maybe". One about `May` still holds.
+- **Text written in the component** (`<<"like this">>`) is part of its code, which every visitor gets. A secret comes from the server's settings or its database.
 
 ## Lists
 

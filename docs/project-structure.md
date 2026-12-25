@@ -142,6 +142,16 @@ Nothing has to change. To use the standard layout:
 4. A database under `data/` can stay where it is (`"database": "data/app.sqlite"`), or move to
    `database/app.sqlite`.
 
+What version 0.4.1 changes:
+
+- **What a condition refuses isn't sent when state is in it too**: `case May andalso Open of true -> Secret; ...` had `Secret` in the
+  page's JSON for everybody, though nobody saw it; so had `if Open, May -> ...`, `case {May, Open} of ...`, a list with such a
+  condition, and an early answer (`case Open orelse not May of true -> <p>no</p>; false -> ...`). Only `case May of ...` by itself
+  kept it back. Look for such places in your app: what stood there may have been read
+  ([what is sent](components.md#conditions)).
+- **Markup made by a local fun or held in a name** (`Row = fun(R) -> <li>...</li> end`, `X = case N of 0 -> <b>...</b>; ... end`)
+  follows state in the browser; it stayed as it was, or showed `[object Object]`.
+
 What behaves differently from version 0.3:
 
 - **A page without a title** has the app's name (lyn.json's `name`, else `.env`'s `APP_NAME`, else the folder's). It was "Lyn Erlang".
